@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: Apache-2.0
+// Cold-ONLY Exact 640-Bit Kulisch Failover Shader: `cold_kulisch_gptq_int4_core3.comp`
+//   - Format 13 (`GptqInt4SplitThreeBitCore`): decodes exact [16 x 64] tiles from Buffer 1 (core3,
+//     scales, qzeros, bias) + Buffer 2 (esc_dir, esc_stream), multiplies against exact Stage-A
+//     verify activation blocks (`activation_buf` = `scratch.sliced_act_buf`), adds optional FP16
+//     bias, and writes a single final IEEE-754 RNE cast (`BF16`, `FP16`, or `FP32`) via atomics.
+//   - Product exponent range: [-157..+160], strictly inside `KULISCH_BASE_EXP2 = -298`.
+//   - Triggered strictly via GPU-resident ping-pong `vkCmdDispatchIndirect` (`0` D2H sync).
+//   - 100% Pure Integer Core Vulkan 1.3 (`0 OpTypeFloat`, `0 OpUDiv`, `0 shaderInt64`, `SpecId 0..5`).
+//   - Layout D (5 SSBOs):
+//       0 = primary_weight_buf, 1 = secondary_weight_buf, 2 = activation_buf,
+//       3 = out_buf (read-modify-write atomics for 16-bit), 4 = worklist_buf.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "gptq_int4_split_core_abi.glsl"
+#include "exact_kulisch_dynamic.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly buffer PrimaryWeightBuffer   { uint  data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly buffer SecondaryWeightBuffer { uint  data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly buffer SlicedActBuffer       { uint  data[]; } activation_buf;
+layout(std430, binding = 3)          buffer OutputBuffer          { uint  data[]; } out_buf;
+layout(std430, binding = 4) readonly buffer WorklistBuffer        { uvec4 data[]; } worklist_buf;
+
+#include "gptq_int4_tile_decode.glsl"
+
+// 128 B LDS for half-row escape counts inside a 32-lane row-group (total LDS ~1,372 B << 16 KB)
+shared uint s_esc_cnt[32];
+
+void kulisch_add_s64_exp(uvec2 val_s64, int exp2_val, uint top_word) {
+    if ((val_s64.x | val_s64.y) == 0u) return;
+    uint is_neg = val_s64.y >> 31u;
+    uvec2 mag = val_s64;
+    if (is_neg != 0u) {
+        uint c;
+        mag.x = uaddCarry(~mag.x, 1u, c);
+        mag.y = (~mag.y) + c;
+    }
+    kulisch_add_mag64_exp(mag, is_neg, exp2_val, top_word);
+}
+
+void main() {
+    uint local_tid = gl_LocalInvocationID.x;
+    uvec4 job      = worklist_buf.data[gl_WorkGroupID.x];
+    uint row_idx   = job.x;
+    uint tok_idx   = job.y;
+    uint top_word  = kulisch_top_word_from_max_exp(job.z);
+    if (row_idx >= gpc.num_rows || tok_idx >= gpc.num_tokens) return;
+
+    kulisch_init(local_tid);
+
+    uint row_tile_idx    = row_idx >> 4u;
+    uint row_local       = row_idx & 15u;
+    uint group_blk_shift = uint(findLSB(max(gpc.group_size >> 6u, 1u)));
+    bool uniform_qz      = (gpc.flags & GPTQ_PC_FLAG_UNIFORM_QZEROS) != 0u;
+    bool qz_plus1        = (gpc.flags & GPTQ_PC_FLAG_QZEROS_PLUS_ONE) != 0u;
+    bool is_fp16_act     = (gptq_act_dtype() == DTYPE_FP16);
+
+    uint core_row_base  = gpc.core3_tiles_word_off + row_tile_idx * gpc.num_blk64 * GPTQ_CORE3_TILE_WORDS_U32;
+    uint scale_row_base = gpc.scales_fp16_word_off + row_tile_idx * gpc.num_groups * GPTQ_SCALE_GROUP_TILE_WORDS_U32;
+    uint qz_row_base    = gpc.qzeros_word_off + row_tile_idx * gpc.num_groups * GPTQ_QZERO_GROUP_TILE_WORDS_U32;
+    uint dir_row_base   = gpc.tile_esc_dir_word_off + row_tile_idx * gpc.num_blk64;
+
+    [[dont_unroll]] for (uint blk = 0u; blk < gpc.num_blk64; ++blk) {
+        uint act_base  = (tok_idx * gpc.num_blk64 + blk) * GPTQ_VERIFY_ACT_BLK_STRIDE_U32;
+        uint act_flags = activation_buf.data[act_base + GPTQ_VERIFY_ACT_OFF_FLAGS];
+        if ((act_flags & GPTQ_ACT_FLAG_ALL_ZERO) != 0u) continue;
+
+        uint tile_base = core_row_base + blk * GPTQ_CORE3_TILE_WORDS_U32;
+        // All 32 logical lanes compute exact escape counts for the tile.
+        if (local_tid < 32u) {
+            uint w0 = primary_weight_buf.data[tile_base +  0u + local_tid];
+            uint w1 = primary_weight_buf.data[tile_base + 32u + local_tid];
+            uint w2 = primary_weight_buf.data[tile_base + 64u + local_tid];
+            s_esc_cnt[local_tid] = count_lane32_escapes(w0, w1, w2);
+        }
+        barrier();
+
+        if (local_tid < 2u) {
+            uint half_idx = local_tid;
+            uint lane32   = (half_idx << 4u) + row_local;
+            uint esc_pref = 0u;
+            [[dont_unroll]] for (uint i = 0u; i < lane32; ++i) esc_pref += s_esc_cnt[i];
+
+            uint grp_idx    = blk >> group_blk_shift;
+            uint scale_word = primary_weight_buf.data[scale_row_base + grp_idx * GPTQ_SCALE_GROUP_TILE_WORDS_U32 + (row_local >> 1u)];
+            uint scale_fp16 = (scale_word >> ((row_local & 1u) << 4u)) & 0xFFFFu;
+            int scale_m11, scale_exp2;
+            decode_fp16_exact(scale_fp16, scale_m11, scale_exp2);
+
+            if (scale_m11 != 0 || (act_flags & GPTQ_ACT_FLAG_HAS_DEEP) != 0u) {
+                int zero_point = int(gpc.uniform_zero_point);
+                if (!uniform_qz) {
+                    uint qz_word = primary_weight_buf.data[qz_row_base + grp_idx * GPTQ_QZERO_GROUP_TILE_WORDS_U32 + (row_local >> 3u)];
+                    zero_point = int((qz_word >> ((row_local & 7u) << 2u)) & 0xFu) + (qz_plus1 ? 1 : 0);
+                }
+                uint w0 = primary_weight_buf.data[tile_base +  0u + lane32];
+                uint w1 = primary_weight_buf.data[tile_base + 32u + lane32];
+                uint w2 = primary_weight_buf.data[tile_base + 64u + lane32];
+                uint esc_base  = gpc.esc_stream_word_off + secondary_weight_buf.data[dir_row_base + blk];
+                uint bit_cur   = esc_pref * 3u;
+                uvec4 ew       = preload_lane_esc_words(esc_base, bit_cur, s_esc_cnt[lane32]);
+                uint rel_bit   = bit_cur & 31u;
+                uint zp_packed = uint(zero_point) * 0x01010101u;
+
+                uint a0_base   = act_base + GPTQ_VERIFY_ACT_OFF_A0_S8 + (half_idx << 3u);
+                uint a1_base   = act_base + GPTQ_VERIFY_ACT_OFF_A1_S8 + (half_idx << 3u);
+                uint a2_base   = act_base + GPTQ_VERIFY_ACT_OFF_A2_S8 + (half_idx << 3u);
+                uint a3_base   = act_base + GPTQ_VERIFY_ACT_OFF_A3_S8 + (half_idx << 3u);
+                bool has_a23   = (act_flags & GPTQ_ACT_FLAG_HAS_A23) != 0u;
+                bool has_deep  = (act_flags & GPTQ_ACT_FLAG_HAS_DEEP) != 0u;
+                uint deep_mask = has_deep
+                    ? activation_buf.data[act_base + ((half_idx == 0u) ? GPTQ_VERIFY_ACT_OFF_DEEP_LO : GPTQ_VERIFY_ACT_OFF_DEEP_HI)]
+                    : 0u;
+
+                int dot_a0 = 0, dot_a1 = 0, dot_a2 = 0, dot_a3 = 0;
+                [[dont_unroll]] for (uint q = 0u; q < 8u; ++q) {
+                    uint src_w   = (q < 4u) ? w0 : w1;
+                    uint shift_s = q & 3u;
+                    uint q3_quad = ((src_w >> (shift_s << 1u)) & 0x03030303u) | (((w2 >> q) & 0x01010101u) << 2u);
+                    uint w_quad  = decode_quad_exact_s8_preloaded(q3_quad, zp_packed, zero_point, ew, rel_bit);
+
+                    dot_a0 += swar_dot_4x8_s8(w_quad, activation_buf.data[a0_base + q]);
+                    dot_a1 += swar_dot_4x8_s8(w_quad, activation_buf.data[a1_base + q]);
+                    if (has_a23) {
+                        dot_a2 += swar_dot_4x8_s8(w_quad, activation_buf.data[a2_base + q]);
+                        dot_a3 += swar_dot_4x8_s8(w_quad, activation_buf.data[a3_base + q]);
+                    }
+
+                    uint quad_deep = (deep_mask >> (q << 2u)) & 0xFu;
+                    [[dont_unroll]] while (quad_deep != 0u) {
+                        uint byte_idx   = uint(findLSB(quad_deep));
+                        quad_deep      &= (quad_deep - 1u);
+                        uint col_in_blk = (half_idx << 5u) + (q << 2u) + byte_idx;
+                        int  weight_s8  = bitfieldExtract(int(w_quad), int(byte_idx << 3u), 8);
+                        uint raw_word   = activation_buf.data[act_base + GPTQ_VERIFY_ACT_OFF_DEEP_BF16 + (col_in_blk >> 1u)];
+                        uint raw16      = (raw_word >> ((col_in_blk & 1u) << 4u)) & 0xFFFFu;
+                        bool is_nf      = is_fp16_act ? (((raw16 >> 10u) & 0x1Fu) == 31u) : (((raw16 >> 7u) & 0xFFu) == 255u);
+                        if (is_nf) {
+                            bool is_nan = is_fp16_act ? ((raw16 & 0x3FFu) != 0u) : ((raw16 & 0x7Fu) != 0u);
+                            if (is_nan || weight_s8 == 0 || scale_m11 == 0) {
+                                atomicOr(s_kulisch_nonfin, 4u);
+                            } else {
+                                uint neg = (uint(weight_s8 < 0) ^ uint(scale_m11 < 0) ^ ((raw16 >> 15u) & 1u)) & 1u;
+                                atomicOr(s_kulisch_nonfin, (neg != 0u) ? 2u : 1u);
+                            }
+                        } else {
+                            int act_mant, act_exp2;
+                            decode_act16_signed_exact(raw16, is_fp16_act, act_mant, act_exp2);
+                            int deep_term = weight_s8 * act_mant * scale_m11;
+                            if (deep_term != 0) {
+                                kulisch_add_i32_exp(deep_term, act_exp2 + scale_exp2, top_word);
+                            }
+                        }
+                    }
+                }
+
+                int act_exp  = int(activation_buf.data[act_base + GPTQ_VERIFY_ACT_OFF_EXP]);
+                int dot_01   = (dot_a0 << 7) + dot_a1;
+                int dot_all  = has_a23 ? ((dot_01 << (is_fp16_act ? 4u : 7u)) + (dot_a2 << 7) + dot_a3) : dot_01;
+                int exp_bias = is_fp16_act ? (has_a23 ? -32 : -28) : (has_a23 ? -147 : -140);
+                if (dot_all != 0 && scale_m11 != 0) {
+                    uvec2 prod64 = s64_mul_i32_i32(dot_all, scale_m11);
+                    kulisch_add_s64_exp(prod64, (act_exp + exp_bias) + scale_exp2, top_word);
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (local_tid == 0u && (gpc.flags & GPTQ_PC_FLAG_HAS_NONZERO_BIAS) != 0u) {
+        uint bias_word = primary_weight_buf.data[gpc.bias_fp16_word_off + (row_idx >> 1u)];
+        uint bias_fp16 = (bias_word >> ((row_idx & 1u) << 4u)) & 0xFFFFu;
+        int bm, be;
+        decode_fp16_exact(bias_fp16, bm, be);
+        if (bm != 0) {
+            kulisch_add_i32_exp(bm, be, top_word);
+        }
+    }
+
+    uint out_dt   = gptq_out_dtype();
+    uint mode_id  = (out_dt == DTYPE_FP32) ? 2u : ((out_dt == DTYPE_FP16) ? 1u : 0u);
+    uint out_bits = kulisch_finalize_rne(local_tid, top_word, mode_id);
+    if (local_tid == 0u) {
+        uint out_tok_base = (gpc.token_offset + tok_idx) * gpc.out_row_stride_u32;
+        if (out_dt == DTYPE_FP32) {
+            out_buf.data[out_tok_base + row_idx] = out_bits;
+        } else {
+            uint word_idx = out_tok_base + (row_idx >> 1u);
+            uint shift    = (row_idx & 1u) << 4u;
+            atomicAnd(out_buf.data[word_idx], ~(0xFFFFu << shift));
+            atomicOr(out_buf.data[word_idx], (out_bits & 0xFFFFu) << shift);
+        }
+    }
+}

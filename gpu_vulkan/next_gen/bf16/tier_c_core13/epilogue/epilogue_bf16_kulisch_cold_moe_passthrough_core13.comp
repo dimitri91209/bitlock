@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+// Cold-ONLY Exact 640-Bit Kulisch Failover Shader: `cold_kulisch_bf16_moe_passthrough.comp`
+//   - Triggered strictly via GPU-resident ping-pong `vkCmdDispatchIndirect` (`0` D2H sync).
+//   - `0` workgroups launched when clean; overwrites only flagged `(row, a_idx)` outputs in place.
+//   - 100% Pure Integer Core Vulkan 1.3 (`0 OpTypeFloat`, `0 shaderInt64`, `SpecId 0..5`).
+//   - Layout B (6 SSBOs):
+//       0 = w_buf [E, M, K] BF16, 1 = worklist_buf, 2 = act_buf, 3 = bias_buf,
+//       4 = out_buf (atomicAnd/atomicOr for 16-bit halfwords), 5 = aux_routes_buf.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "exact_kulisch_dynamic.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly buffer WeightRawBuf   { uint  data[]; } w_buf;
+layout(std430, binding = 1) readonly buffer WorklistBuffer { uvec4 data[]; } worklist_buf;
+layout(std430, binding = 2) readonly buffer ActRawBuf      { uint  data[]; } act_buf;
+layout(std430, binding = 3) readonly buffer BiasScaleBuf   { uint  data[]; } bias_buf;
+layout(std430, binding = 4)          buffer OutputBuf      { uint  data[]; } out_buf;
+layout(std430, binding = 5) readonly buffer AuxIdxBuf      { uint  data[]; } aux_buf;
+
+void main() {
+    uint local_tid = gl_LocalInvocationID.x;
+    uvec4 job      = worklist_buf.data[gl_WorkGroupID.x];
+    uint row_idx   = job.x;
+    uint a_idx     = job.y;
+    uint top_word  = kulisch_top_word_from_max_exp(job.z);
+
+    if (row_idx >= pc.M || a_idx >= pc.N) return;
+
+    kulisch_init(local_tid);
+
+    uint aux_base  = pc.aux_word_offset + (a_idx << 1u);
+    uint act_tok   = aux_buf.data[aux_base + 0u];
+    uint expert_id = aux_buf.data[aux_base + 1u];
+
+    uint w_row_stride_u32 = (pc.K + 1u) >> 1u;
+    uint a_row_stride_u32 = (pc.act_xT_u32 != 0u) ? pc.act_xT_u32 : w_row_stride_u32;
+    uint w_base = pc.buf1_tiles_data_u32 + (expert_id * pc.M + row_idx) * w_row_stride_u32;
+    uint a_base = (pc.token_offset + act_tok) * a_row_stride_u32;
+
+    [[dont_unroll]] for (uint col = local_tid; col < pc.K; col += SPEC_LOCAL_SIZE_X) {
+        uint w_pair = w_buf.data[w_base + (col >> 1u)];
+        uint a_pair = act_buf.data[a_base + (col >> 1u)];
+        uint w16 = (w_pair >> ((col & 1u) << 4u)) & 0xFFFFu;
+        uint a16 = (a_pair >> ((col & 1u) << 4u)) & 0xFFFFu;
+        if (w16 != 0u && a16 != 0u) {
+            kulisch_add_bf16_product(w16, a16, top_word);
+        }
+    }
+
+    uint out_dtype = pc_out_dtype();
+    if (local_tid == 0u && (pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+        uint b_row = expert_id * pc.M + row_idx;
+        if (out_dtype == DTYPE_FP32) {
+            kulisch_add_fp32_bias(bias_buf.data[pc.bias_word_offset + b_row], top_word);
+        } else {
+            uint b_pair = bias_buf.data[pc.bias_word_offset + (b_row >> 1u)];
+            kulisch_add_bf16_bias((b_pair >> ((b_row & 1u) << 4u)) & 0xFFFFu, top_word);
+        }
+    }
+
+    uint mode_id  = (out_dtype == DTYPE_FP32) ? 2u : ((out_dtype == DTYPE_FP16) ? 1u : 0u);
+    uint out_bits = kulisch_finalize_rne(local_tid, top_word, mode_id);
+    if (local_tid == 0u) {
+        uint out_row_base = a_idx * pc.out_row_stride_u32;
+        if (out_dtype == DTYPE_FP32) {
+            out_buf.data[out_row_base + row_idx] = out_bits;
+        } else {
+            uint word_idx = out_row_base + (row_idx >> 1u);
+            uint shift    = (row_idx & 1u) << 4u;
+            uint mask     = ~(0xFFFFu << shift);
+            atomicAnd(out_buf.data[word_idx], mask);
+            atomicOr(out_buf.data[word_idx], (out_bits & 0xFFFFu) << shift);
+        }
+    }
+}

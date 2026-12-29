@@ -12,6 +12,7 @@
 
 use super::types::{
     EngineStatusSnapshot, LoadModelRequest, ServeEngine, ServerVersions, UpdateCkptConfigRequest,
+    UpdateRuntimeConfigRequest,
 };
 use crate::serve::http::{
     check_password, detect_lan_ip, HttpRequest, HttpResponse, ListenerRebindRequest,
@@ -175,6 +176,10 @@ impl ServeState {
             let _ = resp.write_to(&mut stream);
             return;
         }
+        if req.method == "GET" && req.path == "/favicon.ico" {
+            let _ = HttpResponse::new(204, "image/x-icon", Vec::new()).write_to(&mut stream);
+            return;
+        }
 
         // Optional Bearer server password check for all API endpoints (fail-closed if lock poisoned).
         let current_password = match self.access.password.read() {
@@ -241,6 +246,7 @@ impl ServeState {
                     "cancel_requested": self.cancel_flag.load(Ordering::Acquire),
                     "versions": self.versions,
                     "access": access_info,
+                    "runtime_config": snap.runtime_config,
                 });
                 let _ = HttpResponse::json(200, &payload).write_to(&mut stream);
             }
@@ -298,9 +304,14 @@ impl ServeState {
             ("POST", "/api/unload") => self.handle_unload(&mut stream),
             ("GET", "/api/ckpt-config") => self.handle_get_ckpt_config(&mut stream),
             ("POST", "/api/ckpt-config") => self.handle_update_ckpt_config(&req, &mut stream),
+            ("GET", "/api/runtime-config") => self.handle_get_runtime_config(&mut stream),
+            ("POST", "/api/runtime-config") => self.handle_update_runtime_config(&req, &mut stream),
+            ("GET", "/api/chats") => self.handle_get_chats(&mut stream),
+            ("POST", "/api/chats") => self.handle_save_chats(&req, &mut stream),
             ("GET", "/api/model-dirs") => self.handle_get_model_dirs(&mut stream),
             ("POST", "/api/model-dirs") => self.handle_update_model_dirs(&req, &mut stream),
             ("GET", "/api/browse-dirs") => self.handle_browse_dirs(&req, &mut stream),
+            ("GET", "/api/scan-models") => self.handle_scan_models(&req, &mut stream),
             ("GET", "/api/quant-options") => self.handle_get_quant_options(&req, &mut stream),
             ("POST", "/api/quantize") => self.handle_start_quantize(&req, &mut stream),
             ("GET", "/api/quantize/status") => self.handle_quantize_status(&mut stream),
@@ -414,6 +425,54 @@ impl ServeState {
         }
     }
 
+    fn handle_get_runtime_config(&self, stream: &mut TcpStream) {
+        let Ok(engine) = self.runner.lock() else {
+            let _ = HttpResponse::openai_error(500, "runner lock poisoned", "server_error", None)
+                .write_to(stream);
+            return;
+        };
+        let snap_val =
+            serde_json::to_value(engine.runtime_config_snapshot()).unwrap_or(Value::Null);
+        let _ = HttpResponse::json(200, &snap_val).write_to(stream);
+    }
+
+    fn handle_update_runtime_config(&self, req: &HttpRequest, stream: &mut TcpStream) {
+        let upd: UpdateRuntimeConfigRequest = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = HttpResponse::openai_error(
+                    400,
+                    &format!("invalid /api/runtime-config JSON: {}", e),
+                    "invalid_request_error",
+                    Some("invalid_json"),
+                )
+                .write_to(stream);
+                return;
+            }
+        };
+        let Ok(mut engine) = self.runner.lock() else {
+            let _ = HttpResponse::openai_error(500, "runner lock poisoned", "server_error", None)
+                .write_to(stream);
+            return;
+        };
+        match engine.update_runtime_config(&upd) {
+            Ok(snap) => {
+                self.refresh_caches(&**engine);
+                let snap_val = serde_json::to_value(&snap).unwrap_or(Value::Null);
+                let _ = HttpResponse::json(200, &snap_val).write_to(stream);
+            }
+            Err(msg) => {
+                let _ = HttpResponse::openai_error(
+                    400,
+                    &msg,
+                    "invalid_request_error",
+                    Some("invalid_runtime_config"),
+                )
+                .write_to(stream);
+            }
+        }
+    }
+
     fn query_param(query: Option<&str>, key: &str) -> Option<String> {
         let q = query?;
         for pair in q.split('&') {
@@ -449,6 +508,91 @@ impl ServeState {
                     &msg,
                     "invalid_request_error",
                     Some("invalid_directory"),
+                )
+                .write_to(stream);
+            }
+        }
+    }
+
+    fn handle_scan_models(&self, req: &HttpRequest, stream: &mut TcpStream) {
+        let Some(path_param) = Self::query_param(req.query.as_deref(), "path")
+            .filter(|s| !s.trim().is_empty())
+        else {
+            let _ = HttpResponse::openai_error(
+                400,
+                "missing 'path' query parameter",
+                "invalid_request_error",
+                Some("missing_path"),
+            )
+            .write_to(stream);
+            return;
+        };
+        let show_hidden = Self::query_param(req.query.as_deref(), "show_hidden")
+            .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        match crate::serve::fs_browser::scan_safetensors_recursive(&path_param, show_hidden) {
+            Ok(payload) => {
+                let _ = HttpResponse::json(200, &payload).write_to(stream);
+            }
+            Err(msg) => {
+                let _ = HttpResponse::openai_error(
+                    400,
+                    &msg,
+                    "invalid_request_error",
+                    Some("invalid_directory"),
+                )
+                .write_to(stream);
+            }
+        }
+    }
+
+    fn handle_get_chats(&self, stream: &mut TcpStream) {
+        let Ok(engine) = self.runner.lock() else {
+            let _ = HttpResponse::openai_error(500, "runner lock poisoned", "server_error", None)
+                .write_to(stream);
+            return;
+        };
+        match engine.load_chats_json() {
+            Ok(payload) => {
+                let _ = HttpResponse::json(200, &payload).write_to(stream);
+            }
+            Err(msg) => {
+                let _ = HttpResponse::openai_error(500, &msg, "server_error", Some("chat_load_error"))
+                    .write_to(stream);
+            }
+        }
+    }
+
+    fn handle_save_chats(&self, req: &HttpRequest, stream: &mut TcpStream) {
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = HttpResponse::openai_error(
+                    400,
+                    &format!("invalid /api/chats JSON: {}", e),
+                    "invalid_request_error",
+                    Some("invalid_json"),
+                )
+                .write_to(stream);
+                return;
+            }
+        };
+        let Ok(mut engine) = self.runner.lock() else {
+            let _ = HttpResponse::openai_error(500, "runner lock poisoned", "server_error", None)
+                .write_to(stream);
+            return;
+        };
+        match engine.save_chats_json(&body) {
+            Ok(resp) => {
+                let _ = HttpResponse::json(200, &resp).write_to(stream);
+            }
+            Err(msg) => {
+                let status = if msg.contains("must be") || msg.contains("missing") { 400 } else { 500 };
+                let _ = HttpResponse::openai_error(
+                    status,
+                    &msg,
+                    if status == 400 { "invalid_request_error" } else { "server_error" },
+                    Some(if status == 400 { "invalid_chats" } else { "chat_save_error" }),
                 )
                 .write_to(stream);
             }

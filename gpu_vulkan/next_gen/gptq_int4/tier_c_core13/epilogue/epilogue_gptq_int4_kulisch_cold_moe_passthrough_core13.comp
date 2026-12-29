@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+// Cold-ONLY Exact 640-Bit Kulisch Failover Shader: `cold_kulisch_gptq_int4_moe_passthrough.comp`
+//   - Layout E (7 SSBOs):
+//       0 = qweight, 1 = scales, 2 = input_act, 3 = qzeros (+ optional g_idx),
+//       4 = out_buf (read-modify-write atomics for 16-bit), 5 = aux_routes_buf, 6 = worklist_buf.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "gptq_int4_split_core_abi.glsl"
+#include "exact_kulisch_dynamic.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly buffer RawQweightBuffer { uint  data[]; } raw_qweight_buf;
+layout(std430, binding = 1) readonly buffer RawScalesBuffer  { uint  data[]; } raw_scales_buf;
+layout(std430, binding = 2) readonly buffer RawInputBuffer   { uint  data[]; } raw_input_buf;
+layout(std430, binding = 3) readonly buffer RawQzerosBuffer  { uint  data[]; } raw_qzeros_buf;
+layout(std430, binding = 4)          buffer OutputBuffer     { uint  data[]; } out_buf;
+layout(std430, binding = 5) readonly buffer AuxRoutesBuffer  { uint  data[]; } aux_routes_buf;
+layout(std430, binding = 6) readonly buffer WorklistBuffer   { uvec4 data[]; } worklist_buf;
+
+void main() {
+    uint local_tid  = gl_LocalInvocationID.x;
+    uvec4 job       = worklist_buf.data[gl_WorkGroupID.x];
+    uint row_idx    = job.x;
+    uint assign_idx = job.y;
+    uint top_word   = kulisch_top_word_from_max_exp(job.z);
+    if (row_idx >= gpc.num_rows || assign_idx >= gpc.num_tokens) return;
+
+    kulisch_init(local_tid);
+
+    uint route_base    = gpc.aux_word_offset + (assign_idx << 1u);
+    uint act_tok       = aux_routes_buf.data[route_base + 0u];
+    uint expert_id     = aux_routes_buf.data[route_base + 1u];
+    uint num_rows      = gpc.num_rows;
+    uint num_cols      = gpc.num_cols;
+    uint num_groups    = gpc.num_groups;
+    uint group_shift   = uint(findLSB(max(gpc.group_size, 1u)));
+    bool uniform_qz    = (gpc.flags & GPTQ_PC_FLAG_UNIFORM_QZEROS) != 0u;
+    bool qz_plus1      = (gpc.flags & GPTQ_PC_FLAG_QZEROS_PLUS_ONE) != 0u;
+    bool has_gidx      = (gpc.flags & GPTQ_PC_FLAG_HAS_COL_PERM) != 0u;
+    bool is_fp16_act   = (gptq_act_dtype() == DTYPE_FP16);
+    uint qz_row_stride = (num_rows + 7u) >> 3u;
+    uint qw_exp_base   = expert_id * ((num_cols + 7u) >> 3u) * num_rows;
+    uint sc_exp_base   = expert_id * num_groups * num_rows;
+    uint qz_exp_base   = expert_id * num_groups * qz_row_stride;
+    uint gi_exp_base   = gpc.col_perm_word_off + expert_id * num_cols;
+    uint act_tok_base  = (gpc.token_offset + act_tok) * gpc.in_row_stride_u32;
+
+    [[dont_unroll]] for (uint col = local_tid; col < num_cols; col += SPEC_LOCAL_SIZE_X) {
+        uint qw_word = raw_qweight_buf.data[qw_exp_base + (col >> 3u) * num_rows + row_idx];
+        uint grp     = has_gidx ? raw_qzeros_buf.data[gi_exp_base + col] : (col >> group_shift);
+        uint sc_idx  = sc_exp_base + grp * num_rows + row_idx;
+        uint sc_fp16 = (raw_scales_buf.data[sc_idx >> 1u] >> ((sc_idx & 1u) << 4u)) & 0xFFFFu;
+        int  zp      = int(gpc.uniform_zero_point);
+        if (!uniform_qz) {
+            uint qz_word = raw_qzeros_buf.data[qz_exp_base + grp * qz_row_stride + (row_idx >> 3u)];
+            zp = int((qz_word >> ((row_idx & 7u) << 2u)) & 0xFu) + (qz_plus1 ? 1 : 0);
+        }
+        int  q_signed  = int((qw_word >> ((col & 7u) << 2u)) & 0xFu) - zp;
+        uint act_raw16 = (raw_input_buf.data[act_tok_base + (col >> 1u)] >> ((col & 1u) << 4u)) & 0xFFFFu;
+        uint s_exp = (sc_fp16 >> 10u) & 0x1Fu;
+        uint s_frc = sc_fp16 & 0x3FFu;
+        uint x_exp = is_fp16_act ? ((act_raw16 >> 10u) & 0x1Fu) : ((act_raw16 >> 7u) & 0xFFu);
+        uint x_frc = is_fp16_act ? (act_raw16 & 0x3FFu) : (act_raw16 & 0x7Fu);
+        uint x_max = is_fp16_act ? 31u : 255u;
+        if ((s_exp == 31u && s_frc != 0u) || (x_exp == x_max && x_frc != 0u)) {
+            atomicOr(s_kulisch_nonfin, 4u);
+        } else if (s_exp == 31u || x_exp == x_max) {
+            if (q_signed == 0 || (x_exp == 0u && x_frc == 0u) || (s_exp == 0u && s_frc == 0u)) atomicOr(s_kulisch_nonfin, 4u);
+            else {
+                uint neg = ((sc_fp16 >> 15u) ^ (act_raw16 >> 15u) ^ uint(q_signed < 0)) & 1u;
+                atomicOr(s_kulisch_nonfin, (neg != 0u) ? 2u : 1u);
+            }
+        } else if (q_signed != 0) {
+            int sm, se, xm, xe;
+            decode_fp16_exact(sc_fp16, sm, se);
+            decode_act16_signed_exact(act_raw16, is_fp16_act, xm, xe);
+            if (sm != 0 && xm != 0) {
+                kulisch_add_i32_exp(q_signed * sm * xm, se + xe, top_word);
+            }
+        }
+    }
+
+    uint out_dt   = gptq_out_dtype();
+    uint mode_id  = (out_dt == DTYPE_FP32) ? 2u : ((out_dt == DTYPE_FP16) ? 1u : 0u);
+    uint out_bits = kulisch_finalize_rne(local_tid, top_word, mode_id);
+    if (local_tid == 0u) {
+        if (out_dt == DTYPE_FP32) {
+            out_buf.data[assign_idx * gpc.out_row_stride_u32 + row_idx] = out_bits;
+        } else {
+            uint word_idx = assign_idx * gpc.out_row_stride_u32 + (row_idx >> 1u);
+            uint shift    = (row_idx & 1u) << 4u;
+            atomicAnd(out_buf.data[word_idx], ~(0xFFFFu << shift));
+            atomicOr(out_buf.data[word_idx], (out_bits & 0xFFFFu) << shift);
+        }
+    }
+}

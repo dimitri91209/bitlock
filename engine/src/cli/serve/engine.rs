@@ -28,8 +28,9 @@ use crate::serve::kv_disk_cache::{
 };
 use crate::serve::model_metadata::{ModelMetadata, NativeKvDtype};
 use crate::serve::openai_api::{
-    CkptConfigSnapshot, EngineStatusSnapshot, GenerationParams, GenerationStats, LoadModelRequest,
-    MediaPayload, NormalizedMessage, ServeEngine, UpdateCkptConfigRequest,
+    decode_media_for_spec, CkptConfigSnapshot, EngineStatusSnapshot, GenerationParams,
+    GenerationStats, LoadModelRequest, MediaPayload, NormalizedMessage, RuntimeConfigSnapshot,
+    ServeEngine, UpdateCkptConfigRequest, UpdateRuntimeConfigRequest,
 };
 use crate::serve::tokenizer::{ChatMessage, ChatTemplateOptions, ModelTokenizer};
 use serde_json::{json, Value};
@@ -78,29 +79,36 @@ fn validate_runner_sampling_params(
     Ok(())
 }
 
-/// Validate numeric multimodal tensors against the loaded runner backend and frontends.
+/// Validate and decode multimodal payloads against the loaded runner backend, frontends,
+/// and dynamic `MediaPreprocessorSpec` (fails fast instead of silently dropping encoded media).
 ///
 /// Used by: `BitLockServeEngine::validate_media_payload` and `BitLockServeEngine::generate_stream`.
-/// Calls: `MediaPayload::validate_numeric_media`, `BitLockModelRunner::multimodal_frontend_flags`.
-fn validate_runner_media_payload(
+/// Calls: `decode_media_for_spec`, `BitLockModelRunner::multimodal_frontend_flags`.
+fn decode_runner_media_payload(
     active: &ActiveLoadedModel,
     media: &MediaPayload,
-) -> Result<(), String> {
-    media.validate_numeric_media()?;
+) -> Result<
+    (
+        Option<crate::next_gen_runtime::multimodal_vlm::VlmMediaInput>,
+        Option<crate::next_gen_runtime::multimodal_audio::AudioMelInput>,
+    ),
+    String,
+> {
     let (supports_mm, has_vlm, has_aud) = active.runner.multimodal_frontend_flags();
-    if !supports_mm {
+    let has_any_vision = !media.images.is_empty() || !media.videos.is_empty();
+    let has_any_audio = !media.audios.is_empty();
+    if (has_any_vision || has_any_audio) && !supports_mm {
         return Err("multimodal media inputs require the NextGenVulkan backend".to_string());
     }
-    if media.has_vlm_tensor() && !has_vlm {
+    if has_any_vision && !has_vlm {
         return Err(
-            "loaded model does not have a vision frontend for image/video 'pixel_values'"
-                .to_string(),
+            "loaded model does not have a vision frontend for image/video inputs".to_string(),
         );
     }
-    if media.has_audio_tensor() && !has_aud {
-        return Err("loaded model does not have an audio frontend for 'mel' inputs".to_string());
+    if has_any_audio && !has_aud {
+        return Err("loaded model does not have an audio frontend for audio inputs".to_string());
     }
-    Ok(())
+    decode_media_for_spec(media, &active.meta.media_preprocessor)
 }
 
 /// Live `ServeEngine` backed by `BitLockModelRunner`, `ModelTokenizer`, and `DiskCkptManager`.
@@ -112,6 +120,8 @@ pub struct BitLockServeEngine {
     catalog: Vec<ModelMetadata>,
     active: Option<ActiveLoadedModel>,
     backend_code: u32,
+    gpu_name: String,
+    auto_compute_units: u32,
     last_free_vram_bytes: u64,
     last_total_vram_bytes: u64,
     prefs_path: PathBuf,
@@ -129,8 +139,22 @@ impl BitLockServeEngine {
     pub fn new(cli: ServeCliConfig) -> Result<Self, String> {
         let backend_code = resolve_backend_code(&cli.backend)?;
         let (free_vram, total_vram) = probe_gpu_vram_bytes();
+        let (gpu_name, auto_compute_units) =
+            crate::next_gen_runtime::vulkan_context::probe_default_gpu_compute_unit_info();
         let prefs_path = default_serve_prefs_path();
         let mut disk_cache_prefs = PersistedDiskCachePrefs::load_from(&prefs_path);
+        // Apply CLI --compute-units override when explicitly provided; otherwise apply persisted preference.
+        match cli.compute_units {
+            Some(cli_cu_override) => {
+                disk_cache_prefs.compute_units = cli_cu_override;
+                crate::common::hardware_specs::set_vulkan_compute_units_override(cli_cu_override);
+            }
+            None => {
+                crate::common::hardware_specs::set_vulkan_compute_units_override(
+                    disk_cache_prefs.compute_units,
+                );
+            }
+        }
         // Merge CLI --models-dir entries with persisted model_dirs (deduplicating canonically).
         let mut merged_dirs: Vec<PathBuf> = Vec::new();
         for p in cli.models_dirs.iter().cloned().chain(
@@ -170,6 +194,8 @@ impl BitLockServeEngine {
             catalog,
             active: None,
             backend_code,
+            gpu_name,
+            auto_compute_units,
             last_free_vram_bytes: free_vram,
             last_total_vram_bytes: total_vram,
             prefs_path,
@@ -297,6 +323,136 @@ impl BitLockServeEngine {
             active.flush_and_stop_ckpt();
         }
     }
+
+    fn canonical_dir_key(path: &Path) -> String {
+        let canon = crate::serve::fs_browser::strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        );
+        let raw = canon.to_string_lossy().into_owned();
+        if cfg!(target_os = "windows") {
+            raw.to_ascii_lowercase()
+        } else {
+            raw
+        }
+    }
+
+    fn add_model_dir_entry(&mut self, raw: &str) -> Result<(), String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let p = PathBuf::from(trimmed);
+        if !p.is_dir() {
+            return Err(format!("directory does not exist: '{}'", p.display()));
+        }
+        let canon = crate::serve::fs_browser::strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(&p).unwrap_or(p),
+        );
+        let canon_key = Self::canonical_dir_key(&canon);
+        if !self
+            .cli
+            .models_dirs
+            .iter()
+            .any(|existing| Self::canonical_dir_key(existing) == canon_key)
+        {
+            self.cli.models_dirs.push(canon.clone());
+        }
+        self.disk_cache_prefs.last_model_dir = canon.to_string_lossy().into_owned();
+        Ok(())
+    }
+    fn chats_file_path(ckpt_dir: &str) -> PathBuf {
+        let trimmed = ckpt_dir.trim();
+        let base = if trimmed.is_empty() {
+            default_ckpt_dir()
+        } else {
+            PathBuf::from(trimmed)
+        };
+        base.join("chats.json")
+    }
+
+    fn load_chats_from_path(path: &Path) -> Result<Value, String> {
+        let path_str = path.to_string_lossy().into_owned();
+        if !path.exists() {
+            return Ok(json!({
+                "version": 1,
+                "threads": {},
+                "activeThread": {},
+                "exists": false,
+                "path": path_str,
+            }));
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed reading chats file '{}': {}", path.display(), e))?;
+        let val: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed parsing chats file '{}': {}", path.display(), e))?;
+        let obj = val.as_object();
+        let threads = obj
+            .and_then(|o| o.get("threads"))
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let active_thread = obj
+            .and_then(|o| o.get("activeThread"))
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        Ok(json!({
+            "version": 1,
+            "threads": threads,
+            "activeThread": active_thread,
+            "exists": true,
+            "path": path_str,
+        }))
+    }
+
+    fn save_chats_to_path(path: &Path, payload: &Value) -> Result<Value, String> {
+        let Some(obj) = payload.as_object() else {
+            return Err("chats payload must be a JSON object".to_string());
+        };
+        let Some(threads) = obj.get("threads").filter(|v| v.is_object()) else {
+            return Err("chats payload missing 'threads' object".to_string());
+        };
+        let active_thread = obj
+            .get("activeThread")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| format!("invalid chats file path '{}'", path.display()))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating chats directory '{}': {}", parent.display(), e))?;
+        let out_obj = json!({
+            "version": 1,
+            "threads": threads,
+            "activeThread": active_thread,
+        });
+        let bytes = serde_json::to_vec(&out_obj)
+            .map_err(|e| format!("failed serializing chats JSON: {}", e))?;
+        let tmp_name = format!("chats.json.tmp.{}", std::process::id());
+        let tmp_path = parent.join(tmp_name);
+        std::fs::write(&tmp_path, &bytes)
+            .map_err(|e| format!("failed writing temp chats file '{}': {}", tmp_path.display(), e))?;
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            // Windows does not always overwrite existing targets via rename; retry after remove.
+            let _ = std::fs::remove_file(path);
+            if let Err(err2) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "failed saving chats file '{}' ({}; retry: {})",
+                    path.display(),
+                    err,
+                    err2
+                ));
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "version": 1,
+            "path": path.to_string_lossy(),
+        }))
+    }
 }
 
 impl Drop for BitLockServeEngine {
@@ -323,6 +479,8 @@ impl ServeEngine for BitLockServeEngine {
                     "head_dim": m.head_dim,
                     "hidden_size": m.hidden_size,
                     "vocab_size": m.vocab_size,
+                    "source_dtype": m.source_dtype,
+                    "source_dtypes": m.source_dtypes,
                     "native_kv_dtype": m.native_kv_dtype.as_str(),
                     "supported_kv_dtypes": m.supported_kv_dtypes,
                     "kv_bytes_per_token": m.kv_bytes_per_token,
@@ -355,6 +513,7 @@ impl ServeEngine for BitLockServeEngine {
                         "display_only_multimodal": m.multimodal.display_only_multimodal,
                         "detected_markers": m.multimodal.detected_markers,
                     },
+                    "media_preprocessor": m.media_preprocessor,
                     "template": {
                         "has_chat_template": m.template.has_chat_template,
                         "supports_thinking": m.template.supports_thinking,
@@ -384,6 +543,7 @@ impl ServeEngine for BitLockServeEngine {
     }
 
     fn status_snapshot(&self) -> EngineStatusSnapshot {
+        let runtime_config = self.runtime_config_snapshot();
         let Some(ref active) = self.active else {
             return EngineStatusSnapshot {
                 loaded: false,
@@ -394,6 +554,7 @@ impl ServeEngine for BitLockServeEngine {
                 ],
                 free_vram_bytes: self.last_free_vram_bytes,
                 total_vram_bytes: self.last_total_vram_bytes,
+                runtime_config,
                 ..Default::default()
             };
         };
@@ -433,6 +594,7 @@ impl ServeEngine for BitLockServeEngine {
                 "ckpt_slots": active.ckpt.as_ref().map(|c| c.slot_count()).unwrap_or(0),
                 "self_spec": active.runner.use_self_spec(),
             }),
+            runtime_config,
         }
     }
 
@@ -489,6 +651,9 @@ impl ServeEngine for BitLockServeEngine {
                 .map(|c| c.slot_count())
                 .unwrap_or(0),
             prefs_path: self.prefs_path.to_string_lossy().into_owned(),
+            chats_path: Self::chats_file_path(&self.disk_cache_prefs.ckpt_dir)
+                .to_string_lossy()
+                .into_owned(),
         }
     }
 
@@ -557,6 +722,35 @@ impl ServeEngine for BitLockServeEngine {
         Ok(self.ckpt_config_snapshot())
     }
 
+    fn runtime_config_snapshot(&self) -> RuntimeConfigSnapshot {
+        let compute_units_override =
+            crate::common::hardware_specs::vulkan_compute_units_override();
+        let effective_compute_units =
+            crate::common::hardware_specs::effective_vulkan_compute_units(self.auto_compute_units);
+        RuntimeConfigSnapshot {
+            compute_units_override,
+            effective_compute_units,
+            auto_compute_units: self.auto_compute_units,
+            gpu_name: self.gpu_name.clone(),
+        }
+    }
+
+    fn update_runtime_config(
+        &mut self,
+        req: &UpdateRuntimeConfigRequest,
+    ) -> Result<RuntimeConfigSnapshot, String> {
+        let parsed = req.parse_compute_units()?;
+        let mut next = self.disk_cache_prefs.clone();
+        next.compute_units = parsed;
+        next.save_to(&self.prefs_path)?;
+        self.disk_cache_prefs = next;
+        crate::common::hardware_specs::set_vulkan_compute_units_override(parsed);
+        if let Some(ref mut active) = self.active {
+            active.runner.invalidate_cached_decode_graphs();
+        }
+        Ok(self.runtime_config_snapshot())
+    }
+
     fn model_dirs_snapshot(&self) -> Value {
         let entries: Vec<Value> = self
             .cli
@@ -588,38 +782,41 @@ impl ServeEngine for BitLockServeEngine {
 
     fn update_model_dirs(&mut self, req: &Value) -> Result<Value, String> {
         if let Some(add_raw) = req.get("add_dir").and_then(Value::as_str) {
-            let trimmed = add_raw.trim();
-            if trimmed.is_empty() {
+            if add_raw.trim().is_empty() {
                 return Err("directory path cannot be empty".to_string());
             }
-            let p = PathBuf::from(trimmed);
-            if !p.is_dir() {
-                return Err(format!("directory does not exist: '{}'", p.display()));
+            self.add_model_dir_entry(add_raw)?;
+        }
+        if let Some(add_arr) = req.get("add_dirs").and_then(Value::as_array) {
+            for item in add_arr {
+                if let Some(raw) = item.as_str() {
+                    self.add_model_dir_entry(raw)?;
+                }
             }
-            let canon = crate::serve::fs_browser::strip_windows_verbatim_prefix(
-                &std::fs::canonicalize(&p).unwrap_or(p),
-            );
-            if !self.cli.models_dirs.iter().any(|existing| {
-                crate::serve::fs_browser::strip_windows_verbatim_prefix(
-                    &std::fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()),
-                ) == canon
-            }) {
-                self.cli.models_dirs.push(canon.clone());
-            }
-            self.disk_cache_prefs.last_model_dir = canon.to_string_lossy().into_owned();
         }
         if let Some(rm_raw) = req.get("remove_dir").and_then(Value::as_str) {
             let trimmed = rm_raw.trim();
-            self.cli
-                .models_dirs
-                .retain(|p| p.to_string_lossy() != trimmed);
-            if self.disk_cache_prefs.last_model_dir == trimmed {
-                self.disk_cache_prefs.last_model_dir = self
-                    .cli
-                    .models_dirs
-                    .last()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+            if !trimmed.is_empty() {
+                let rm_key = Self::canonical_dir_key(Path::new(trimmed));
+                self.cli.models_dirs.retain(|p| {
+                    let p_raw = p.to_string_lossy();
+                    if p_raw == trimmed {
+                        return false;
+                    }
+                    Self::canonical_dir_key(p) != rm_key
+                });
+                let last_trimmed = self.disk_cache_prefs.last_model_dir.trim();
+                let last_matches = !last_trimmed.is_empty()
+                    && (last_trimmed == trimmed
+                        || Self::canonical_dir_key(Path::new(last_trimmed)) == rm_key);
+                if last_matches {
+                    self.disk_cache_prefs.last_model_dir = self
+                        .cli
+                        .models_dirs
+                        .last()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                }
             }
         }
         if let Some(out_raw) = req.get("default_output_dir").and_then(Value::as_str) {
@@ -638,6 +835,16 @@ impl ServeEngine for BitLockServeEngine {
             obj.insert("models".to_string(), Value::Array(self.list_models_rich()));
         }
         Ok(resp)
+    }
+
+    fn load_chats_json(&self) -> Result<Value, String> {
+        let path = Self::chats_file_path(&self.disk_cache_prefs.ckpt_dir);
+        Self::load_chats_from_path(&path)
+    }
+
+    fn save_chats_json(&mut self, payload: &Value) -> Result<Value, String> {
+        let path = Self::chats_file_path(&self.disk_cache_prefs.ckpt_dir);
+        Self::save_chats_to_path(&path, payload)
     }
 
     fn quant_options_snapshot(&self, model_id: Option<&str>, source_dir: Option<&str>) -> Value {
@@ -668,7 +875,8 @@ impl ServeEngine for BitLockServeEngine {
         let Some(active) = self.active.as_ref() else {
             return media.validate_numeric_media();
         };
-        validate_runner_media_payload(active, media)
+        let _ = decode_runner_media_payload(active, media)?;
+        Ok(())
     }
 
     fn validate_sampling_params(&self, params: &GenerationParams) -> Result<(), String> {
@@ -690,8 +898,7 @@ impl ServeEngine for BitLockServeEngine {
             .as_mut()
             .ok_or_else(|| "no model is currently loaded".to_string())?;
         let (vlm_media, audio_mel) = if let Some(ref media) = params.media {
-            validate_runner_media_payload(active, media)?;
-            (media.to_vlm_media_input()?, media.to_audio_mel_input()?)
+            decode_runner_media_payload(active, media)?
         } else {
             (None, None)
         };
@@ -949,5 +1156,41 @@ mod tests {
         assert_eq!(overridden.top_k, 40);
         assert_eq!(overridden.frequency_penalty, SamplingDecimal::new(25, 2));
         assert_eq!(overridden.seed, 42);
+    }
+
+    #[test]
+    fn chats_json_roundtrip_missing_and_validation() {
+        let base = std::env::temp_dir().join(format!(
+            "bitlock_chats_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = BitLockServeEngine::chats_file_path(&base.to_string_lossy());
+        let missing = BitLockServeEngine::load_chats_from_path(&path).expect("load missing");
+        assert_eq!(missing["exists"], false);
+        assert_eq!(missing["threads"], json!({}));
+
+        assert!(BitLockServeEngine::save_chats_to_path(&path, &json!("bad")).is_err());
+        assert!(BitLockServeEngine::save_chats_to_path(&path, &json!({})).is_err());
+
+        let payload = json!({
+            "threads": {
+                "m1": [{ "id": "t1", "title": "Hello", "messages": [{ "role": "user", "content": "hi" }] }]
+            },
+            "activeThread": { "m1": "t1" }
+        });
+        let saved = BitLockServeEngine::save_chats_to_path(&path, &payload).expect("save chats");
+        assert_eq!(saved["ok"], true);
+        assert!(path.is_file());
+
+        let loaded = BitLockServeEngine::load_chats_from_path(&path).expect("reload chats");
+        assert_eq!(loaded["exists"], true);
+        assert_eq!(loaded["threads"]["m1"][0]["title"], "Hello");
+        assert_eq!(loaded["activeThread"]["m1"], "t1");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

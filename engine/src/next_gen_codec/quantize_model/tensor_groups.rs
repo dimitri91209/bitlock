@@ -41,29 +41,11 @@ pub(super) fn try_emit_encoded_bf16(
     let shift_slice = col_shift.unwrap_or(&[]);
     opts.has_column_shift = !shift_slice.is_empty();
 
-    let mut encoded = encode_bf16_tensor(weights_u16, num_experts, m, k, shift_slice, opts)?;
-    // `D-17`: On wide-exponent-span Mode-B tensors (> 1% CSR escapes under 12-oct Format 2/4),
-    // automatically A/B-test 20-octave Format 3 (`Bf16ChainedPopcount20OctDirect`) and select
-    // Format 3 iff it strictly shrinks aligned payload bytes.
-    if !opts.emit_funnel_norms
-        && (opts.format_id == FormatId::Bf16ChainedPopcount12OctDirect
-            || opts.format_id == FormatId::Bf16Swar4Lane12OctDirect)
-        && encoded.n_csr_entries.saturating_mul(100) > num_experts * m * k
-    {
-        let mut opts_20 = opts;
-        opts_20.format_id = FormatId::Bf16ChainedPopcount20OctDirect;
-        if let Ok(enc_20) = encode_bf16_tensor(weights_u16, num_experts, m, k, shift_slice, opts_20)
-        {
-            if align_up_256(enc_20.buf1_u32.len() * 4) < align_up_256(encoded.buf1_u32.len() * 4) {
-                encoded = enc_20;
-                opts.format_id = FormatId::Bf16ChainedPopcount20OctDirect;
-            }
-        }
-    }
+    let encoded = encode_bf16_tensor(weights_u16, num_experts, m, k, shift_slice, opts)?;
     let native_bytes = num_experts * m * k * 2;
     let mut cand_bytes = align_up_256(encoded.buf1_u32.len() * 4);
-    if let Some(ref b2) = encoded.buf2_u32 {
-        cand_bytes += align_up_256(b2.len() * 4);
+    if let Some(ref buf2_words) = encoded.buf2_u32 {
+        cand_bytes += align_up_256(buf2_words.len() * 4);
     }
     let emit_own_shift = opts.has_column_shift && shared_shift_ref.is_none();
     let k_pad = ceil_div(k, TILE_COLS) * TILE_COLS;
@@ -76,13 +58,14 @@ pub(super) fn try_emit_encoded_bf16(
         cand_bytes += align_up_256(inv.len() * 2);
     }
 
-    if opts.format_id == FormatId::Fp16SubtractiveFourOctave {
+    if matches!(
+        opts.format_id,
+        FormatId::Fp16SubtractiveFourOctave | FormatId::Bf16SubtractiveSevenOctave
+    ) {
         if cand_bytes >= native_bytes {
             return Ok(false);
         }
-    } else if opts.format_id != FormatId::Bf16SubtractiveSevenOctave
-        && !roofline.accept_compressed(native_bytes, cand_bytes, extra_overhead_10fs)
-    {
+    } else if !roofline.accept_compressed(native_bytes, cand_bytes, extra_overhead_10fs) {
         return Ok(false);
     }
 
@@ -93,12 +76,12 @@ pub(super) fn try_emit_encoded_bf16(
         data: u32_slice_to_le_bytes(&encoded.buf1_u32),
     });
 
-    if let Some(ref b2) = encoded.buf2_u32 {
+    if let Some(ref buf2_words) = encoded.buf2_u32 {
         output_tensors.push(OutputTensor {
             name: format!("{base_name}.weight_buf2_u32"),
             dtype: "U32".to_string(),
-            shape: vec![b2.len()],
-            data: u32_slice_to_le_bytes(b2),
+            shape: vec![buf2_words.len()],
+            data: u32_slice_to_le_bytes(buf2_words),
         });
     }
 

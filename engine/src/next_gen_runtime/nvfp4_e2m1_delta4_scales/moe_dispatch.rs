@@ -3,9 +3,9 @@
 //! Universal `3D [E, M, K]` MoE dispatcher for `FormatId::Nvfp4E2M1Delta4Scales = 9`
 //! (`engine/src/next_gen_runtime/nvfp4_e2m1_delta4_scales/moe_dispatch.rs`).
 //!
-//! - **`Tier A` (`CoopMat`, `n_assignments > 4`):** `act_preslice_subtractive_seven_octave`
-//!   (`ACT_LAYOUT_MODE_MOE_PER_TOKEN`) + `moe_group_routes_bf16` (`cap4`) +
-//!   `moe_gemm_3d_nvfp4_e2m1_delta4_coop` + `epilogue_nvfp4_splitk_scale_rne`.
+//! - **`Tier A` (`CoopMat`, `n_input_tokens >= 2 && n_assignments > 4`):** `stage_a_bf16_activation_preslice_subtractive_seven_octave_core13`
+//!   (`ACT_LAYOUT_MODE_MOE_PER_TOKEN`) + `moe_bf16_group_routes_core13` (`cap4`) +
+//!   `moe_nvfp4_gemm_3d_e2m1_delta4_coop` + `epilogue_nvfp4_splitk_scale_rne_core13`.
 //! - **`Tier B` (`OpSDot`) & `Tier C` (`Core-1.3` SWAR):** `record_stage_a_bf16` +
 //!   `moe_gemm_3d_nvfp4_e2m1_delta4_direct_{sdot,swar}` (1-pass direct BF16 output with
 //!   per-expert `weight_scale_2` applied in `StickyAccI64`, `0` partials, `0` epilogue).
@@ -19,14 +19,17 @@ use crate::next_gen_codec::nvfp4_e2m1_delta4_scales::{
 };
 use crate::next_gen_runtime::abi::{
     Buffer1Header, FormatId, MatrixPushConstants, NextGenDtype, NextGenLayoutKind,
-    ACT_LAYOUT_MODE_MOE_PER_TOKEN, PC_FLAG_IS_SPLIT_K_PASS1,
+    ACT_LAYOUT_MODE_MOE_PER_TOKEN, PC_FLAG_IS_SPLIT_K_PASS1, PC_FLAG_KULISCH_SLOT_1,
 };
 use crate::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
 use crate::next_gen_runtime::dispatch_matrix::{
-    ctx_has_coop_mat, ctx_has_int_dot, record_moe_group_routes_bf16_cap4, record_stage_a_bf16,
-    required_moe_route_words, MatrixDispatchScratch,
+    ctx_has_coop_mat, ctx_has_int_dot, record_batched_kulisch_indirects,
+    record_moe_group_routes_bf16_cap4, record_stage_a_bf16, required_moe_route_words,
+    KulischLaneLease, MatrixDispatchScratch,
 };
-use crate::next_gen_runtime::nvfp4_e2m1_delta4_scales::Nvfp4Delta4PushConstants;
+use crate::next_gen_runtime::nvfp4_e2m1_delta4_scales::{
+    nvfp4_coop_wg_and_subgroups, Nvfp4Delta4PushConstants,
+};
 use crate::next_gen_runtime::subtractive_seven_octave::{
     clamp_subtractive_wg_size, record_subtractive_seven_octave_stage_a_slice_pass,
 };
@@ -116,6 +119,177 @@ pub fn can_use_nvfp4_moe_3d(
     (w1[5] & NVFP4_FLAG_IS_MOE_3D) != 0 && weight_slab.weight_buf2.is_some()
 }
 
+struct PendingNvfp4MoeCold {
+    weight_buf1: BufferBinding,
+    weight_buf2: BufferBinding,
+    input_bf16: BufferBinding,
+    aux_routing_buf: BufferBinding,
+    out_bf16: BufferBinding,
+    push_constants: MatrixPushConstants,
+    kulisch_lane: KulischLaneLease,
+}
+
+/// Dispatch one or more `epilogue_nvfp4_kulisch_cold_moe_e2m1_delta4_core13` (`LayoutE`, `WG=64`)
+/// indirect failovers sharing a single `compute_to_indirect` and optional
+/// `compute_and_indirect_read_to_compute` barrier pair.
+fn record_nvfp4_moe_cold_indirects(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    pending_items: &[PendingNvfp4MoeCold],
+    emit_trailing_barrier: bool,
+) -> Result<(), String> {
+    let cold_pipe = ctx.load_pipeline(
+        "epilogue_nvfp4_kulisch_cold_moe_e2m1_delta4_core13",
+        NextGenLayoutKind::LayoutE,
+        Some(clamp_subtractive_wg_size(ctx, 64)),
+    )?;
+    record_batched_kulisch_indirects(rec, pending_items, emit_trailing_barrier, |rec, item| {
+        rec.dispatch_indirect(
+            &cold_pipe,
+            &[
+                item.weight_buf1,
+                item.weight_buf2,
+                item.input_bf16,
+                ctx.dummy_binding(),
+                item.out_bf16,
+                item.aux_routing_buf,
+                item.kulisch_lane.worklist_binding,
+            ],
+            &item.push_constants,
+            item.kulisch_lane.indirect_buffer,
+            item.kulisch_lane.indirect_offset,
+        )
+    })
+}
+
+/// Dispatch one `LayoutE` NVFP4 3D MoE direct producer (`moe_nvfp4_gemv_3d_exact_n1_sdot` or
+/// `moe_nvfp4_gemm_3d_e2m1_delta4_direct_{sdot,core13}`) bound to `kulisch_lane`.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_nvfp4_moe_direct_producer(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut MatrixDispatchScratch,
+    weight_slab: &LoadedNextGenWeight,
+    input_bf16: BufferBinding,
+    aux_routing_buf: BufferBinding,
+    aux_word_offset: u32,
+    out_bf16: BufferBinding,
+    n_input_tokens: u32,
+    n_assignments: u32,
+    out_dtype: NextGenDtype,
+    kulisch_lane: KulischLaneLease,
+) -> Result<PendingNvfp4MoeCold, String> {
+    let (
+        orig_m,
+        orig_k,
+        num_blk64,
+        nvfp4_flags,
+        b1_tiles_off,
+        bmp_off,
+        tbl_off,
+        exc_cnt,
+        default_scale_bits,
+        b2_tiles_off,
+        subhdr,
+    ) = extract_nvfp4_moe_fields(weight_slab)?;
+    let buf2 = weight_slab
+        .weight_buf2
+        .as_ref()
+        .ok_or_else(|| format!("{}: missing NVFP4 weight_buf2", weight_slab.logical_name))?;
+    if subhdr.num_experts == 0 {
+        return Err(format!(
+            "NVFP4 3D MoE '{}' requires num_experts >= 1 (got 0)",
+            weight_slab.logical_name
+        ));
+    }
+    let num_m_tiles = orig_m.div_ceil(16);
+    let out_row_stride_u32 = orig_m.div_ceil(2);
+
+    let use_inline_exact_n1 = n_input_tokens == 1 && ctx_has_int_dot(ctx);
+    let (act_binding, b1_act_off, xt_act_off, shader_name) = if use_inline_exact_n1 {
+        (input_bf16, 0u32, 0u32, "moe_nvfp4_gemv_3d_exact_n1_sdot")
+    } else {
+        let (b1_off, xt_off) = record_stage_a_bf16(
+            ctx,
+            rec,
+            scratch,
+            input_bf16,
+            None,
+            n_input_tokens,
+            orig_k,
+            false,
+            false,
+        )?;
+        let name = if ctx_has_int_dot(ctx) {
+            "moe_nvfp4_gemm_3d_e2m1_delta4_direct_sdot"
+        } else {
+            "moe_nvfp4_gemm_3d_e2m1_delta4_direct_core13"
+        };
+        (BufferBinding::whole(&scratch.sliced_act_buf), b1_off, xt_off, name)
+    };
+    let wg_x = clamp_subtractive_wg_size(ctx, 128);
+    let direct_flags = (pack_nvfp4_flags(out_dtype) & !PC_FLAG_IS_SPLIT_K_PASS1)
+        | kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
+    let pipe = ctx.load_pipeline(shader_name, NextGenLayoutKind::LayoutE, Some(wg_x))?;
+    let push_constants: MatrixPushConstants = bytemuck::cast(Nvfp4Delta4PushConstants {
+        m: orig_m,
+        n: n_assignments,
+        k: orig_k,
+        num_blk64,
+        flags: direct_flags,
+        split_k_slices: 1,
+        split_k_tiles_per_slice: num_blk64,
+        num_experts_or_survivors: subhdr.num_experts,
+        buf1_tiles_data_u32: b1_tiles_off,
+        wide_scale_bitmap_u32: bmp_off,
+        wide_scale_table_u32: tbl_off,
+        wide_scale_exception_count: exc_cnt,
+        buf2_tiles_data_u32: b2_tiles_off,
+        weight_global_scale_inv_f32_bits: default_scale_bits,
+        act_b1_or_rem_u32: b1_act_off,
+        act_x_t_u32: xt_act_off,
+        out_row_stride_u32,
+        bias_word_offset: 0,
+        activation_pair_index: 0,
+        moe_expert_desc_u32: subhdr.expert_effective_global_scale_word_off,
+        num_m_tiles,
+        recip_num_blk64_mul: 0,
+        recip_num_blk64_shift: 0,
+        nvfp4_header_flags: nvfp4_flags,
+        funnel_norms_word_off: 0,
+        aux_word_offset,
+        token_offset: 0,
+        group_k_blocks: 1,
+    });
+    let weight_buf1 = BufferBinding::whole(&weight_slab.weight_buf1);
+    let weight_buf2 = BufferBinding::whole(buf2);
+    rec.dispatch(
+        &pipe,
+        &[
+            weight_buf1,
+            weight_buf2,
+            act_binding,
+            ctx.dummy_binding(),
+            out_bf16,
+            aux_routing_buf,
+            kulisch_lane.producer_binding,
+        ],
+        &push_constants,
+        num_m_tiles,
+        1,
+        n_assignments,
+    )?;
+    Ok(PendingNvfp4MoeCold {
+        weight_buf1,
+        weight_buf2,
+        input_bf16,
+        aux_routing_buf,
+        out_bf16,
+        push_constants,
+        kulisch_lane,
+    })
+}
+
 /// Record one `3D [E, M, K]` `NVFP4` MoE projection (`Tier A` CoopMat or `Tier B/C` direct).
 #[allow(clippy::too_many_arguments)]
 pub fn record_nvfp4_moe_3d(
@@ -157,7 +331,8 @@ pub fn record_nvfp4_moe_3d(
     }
     let num_m_tiles = orig_m.div_ceil(16);
     let out_row_stride_u32 = orig_m.div_ceil(2);
-    let use_coop = n_assignments > 4
+    let use_coop = n_input_tokens >= 2
+        && n_assignments > 4
         && ctx_has_coop_mat(ctx)
         && matches!(ctx.base_spec.subgroup_size, 16 | 32 | 64)
         && matches!(
@@ -205,15 +380,10 @@ pub fn record_nvfp4_moe_3d(
                 subhdr.num_experts,
                 n_assignments,
             )?;
-            let coop_wg = (ctx.base_spec.subgroup_size * 2)
-                .min(64)
-                .min(ctx.caps.max_compute_work_group_invocations)
-                .max(ctx.base_spec.subgroup_size);
-            let active_subgroups = (coop_wg / ctx.base_spec.subgroup_size).clamp(1, 2);
-            let rows_per_wg = active_subgroups * 16;
+            let (coop_wg, _active_subgroups, rows_per_wg) = nvfp4_coop_wg_and_subgroups(ctx);
             let grid_x = orig_m.div_ceil(rows_per_wg).max(1);
             let pipe = ctx.load_pipeline(
-                "moe_gemm_3d_nvfp4_e2m1_delta4_coop",
+                "moe_nvfp4_gemm_3d_e2m1_delta4_coop",
                 NextGenLayoutKind::LayoutB,
                 Some(coop_wg),
             )?;
@@ -267,16 +437,18 @@ pub fn record_nvfp4_moe_3d(
 
             let ep_wg = clamp_subtractive_wg_size(ctx, 64);
             let ep_pipe = ctx.load_pipeline(
-                "epilogue_nvfp4_splitk_scale_rne",
+                "epilogue_nvfp4_splitk_scale_rne_core13",
                 NextGenLayoutKind::LayoutB,
                 Some(ep_wg),
             )?;
+            let kulisch_lane = scratch.lease_kulisch_lane(0);
+            let ep_flags = base_flags | kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
             let ep_pc: MatrixPushConstants = bytemuck::cast(Nvfp4Delta4PushConstants {
                 m: orig_m,
                 n: n_assignments,
                 k: orig_k,
                 num_blk64,
-                flags: base_flags,
+                flags: ep_flags,
                 split_k_slices: 1,
                 split_k_tiles_per_slice: num_blk64,
                 num_experts_or_survivors: subhdr.num_experts,
@@ -306,7 +478,7 @@ pub fn record_nvfp4_moe_3d(
                 &[
                     BufferBinding::whole(&scratch.splitk_partials_buf),
                     BufferBinding::whole(&weight_slab.weight_buf1),
-                    ctx.dummy_binding(),
+                    kulisch_lane.producer_binding,
                     ctx.dummy_binding(),
                     out_bf16,
                     aux_routing_buf,
@@ -316,91 +488,41 @@ pub fn record_nvfp4_moe_3d(
                 n_assignments,
                 1,
             )?;
-            if emit_trailing_barrier {
-                rec.compute_barrier();
-            }
+            let pending = PendingNvfp4MoeCold {
+                weight_buf1: BufferBinding::whole(&weight_slab.weight_buf1),
+                weight_buf2: BufferBinding::whole(buf2),
+                input_bf16,
+                aux_routing_buf,
+                out_bf16,
+                push_constants: ep_pc,
+                kulisch_lane,
+            };
+            record_nvfp4_moe_cold_indirects(ctx, rec, &[pending], emit_trailing_barrier)?;
             return Ok(());
         }
     }
 
-    // Fast 1-dispatch inline-BF16 Exact N = 1 3D MoE GEMV on OpSDot (0 Stage-A launch, 0 epilogue).
-    // Falls back to Stage-A + `moe_gemm_3d_nvfp4_e2m1_delta4_direct_{sdot,swar}` for multi-token or Tier C SWAR.
-    let use_inline_exact_n1 = n_input_tokens == 1 && ctx_has_int_dot(ctx);
-    let (act_binding, b1_act_off, xt_act_off, shader_name) = if use_inline_exact_n1 {
-        (input_bf16, 0u32, 0u32, "moe_gemv_3d_nvfp4_exact_n1")
-    } else {
-        let (b1_off, xt_off) = record_stage_a_bf16(
-            ctx,
-            rec,
-            scratch,
-            input_bf16,
-            None,
-            n_input_tokens,
-            orig_k,
-            false,
-            false,
-        )?;
-        let name = if ctx_has_int_dot(ctx) {
-            "moe_gemm_3d_nvfp4_e2m1_delta4_direct_sdot"
-        } else {
-            "moe_gemm_3d_nvfp4_e2m1_delta4_direct_swar"
-        };
-        (BufferBinding::whole(&scratch.sliced_act_buf), b1_off, xt_off, name)
-    };
-    let wg_x = clamp_subtractive_wg_size(ctx, 128);
-    let pipe = ctx.load_pipeline(shader_name, NextGenLayoutKind::LayoutB, Some(wg_x))?;
-    let pc: MatrixPushConstants = bytemuck::cast(Nvfp4Delta4PushConstants {
-        m: orig_m,
-        n: n_assignments,
-        k: orig_k,
-        num_blk64,
-        flags: pack_nvfp4_flags(out_dtype) & !PC_FLAG_IS_SPLIT_K_PASS1,
-        split_k_slices: 1,
-        split_k_tiles_per_slice: num_blk64,
-        num_experts_or_survivors: subhdr.num_experts,
-        buf1_tiles_data_u32: b1_tiles_off,
-        wide_scale_bitmap_u32: bmp_off,
-        wide_scale_table_u32: tbl_off,
-        wide_scale_exception_count: exc_cnt,
-        buf2_tiles_data_u32: b2_tiles_off,
-        weight_global_scale_inv_f32_bits: default_scale_bits,
-        act_b1_or_rem_u32: b1_act_off,
-        act_x_t_u32: xt_act_off,
-        out_row_stride_u32,
-        bias_word_offset: 0,
-        activation_pair_index: 0,
-        moe_expert_desc_u32: subhdr.expert_effective_global_scale_word_off,
-        num_m_tiles,
-        recip_num_blk64_mul: 0,
-        recip_num_blk64_shift: 0,
-        nvfp4_header_flags: nvfp4_flags,
-        funnel_norms_word_off: 0,
+    let kulisch_lane = scratch.lease_kulisch_lane(0);
+    let pending = dispatch_nvfp4_moe_direct_producer(
+        ctx,
+        rec,
+        scratch,
+        weight_slab,
+        input_bf16,
+        aux_routing_buf,
         aux_word_offset,
-        token_offset: 0,
-        group_k_blocks: 1,
-    });
-    rec.dispatch(
-        &pipe,
-        &[
-            BufferBinding::whole(&weight_slab.weight_buf1),
-            BufferBinding::whole(buf2),
-            act_binding,
-            ctx.dummy_binding(),
-            out_bf16,
-            aux_routing_buf,
-        ],
-        &pc,
-        num_m_tiles,
-        1,
+        out_bf16,
+        n_input_tokens,
         n_assignments,
+        out_dtype,
+        kulisch_lane,
     )?;
-    if emit_trailing_barrier {
-        rec.compute_barrier();
-    }
+    record_nvfp4_moe_cold_indirects(ctx, rec, &[pending], emit_trailing_barrier)?;
     Ok(())
 }
 
-/// Record `{gate_slab, up_slab}` `3D [E, M, K]` `NVFP4` MoE siblings sharing a single Stage A.
+/// Record `{gate_slab, up_slab}` `3D [E, M, K]` `NVFP4` MoE siblings sharing a single Stage A
+/// (and single `group_routes` on the `CoopMat` path) with batched 2-lane cold-Kulisch indirect failovers.
 #[allow(clippy::too_many_arguments)]
 pub fn record_nvfp4_moe_3d_pair(
     ctx: &NextGenVulkanContext,
@@ -417,39 +539,386 @@ pub fn record_nvfp4_moe_3d_pair(
     n_assignments: u32,
     out_dtype: NextGenDtype,
 ) -> Result<(), String> {
-    let use_coop = n_assignments > 4 && ctx_has_coop_mat(ctx);
-    if !use_coop {
-        record_nvfp4_moe_3d(
-            ctx,
-            rec,
-            scratch,
-            gate_slab,
-            input_bf16,
-            aux_routing_buf,
-            aux_word_offset,
-            gate_out_bf16,
-            n_input_tokens,
-            n_assignments,
-            out_dtype,
-            false,
-        )?;
-        record_nvfp4_moe_3d(
-            ctx,
-            rec,
-            scratch,
-            up_slab,
-            input_bf16,
-            aux_routing_buf,
-            aux_word_offset,
-            up_out_bf16,
-            n_input_tokens,
-            n_assignments,
-            out_dtype,
-            true,
-        )?;
-        return Ok(());
+    let use_coop = n_input_tokens >= 2
+        && n_assignments > 4
+        && ctx_has_coop_mat(ctx)
+        && matches!(ctx.base_spec.subgroup_size, 16 | 32 | 64)
+        && matches!(
+            (ctx.base_spec.cm_m, ctx.base_spec.cm_n, ctx.base_spec.cm_k),
+            (16, 16, 32) | (16, 16, 16) | (8, 16, 32) | (8, 8, 32) | (8, 16, 16)
+        );
+    if use_coop {
+        let gate_fields = extract_nvfp4_moe_fields(gate_slab)?;
+        let up_fields = extract_nvfp4_moe_fields(up_slab)?;
+        let gate_buf2 = gate_slab
+            .weight_buf2
+            .as_ref()
+            .ok_or_else(|| format!("{}: missing NVFP4 weight_buf2", gate_slab.logical_name))?;
+        let up_buf2 = up_slab
+            .weight_buf2
+            .as_ref()
+            .ok_or_else(|| format!("{}: missing NVFP4 weight_buf2", up_slab.logical_name))?;
+        let (
+            gate_m,
+            gate_k,
+            gate_num_blk64,
+            gate_nvfp4_flags,
+            gate_b1_off,
+            gate_bmp_off,
+            gate_tbl_off,
+            gate_exc_cnt,
+            gate_default_scale,
+            gate_b2_off,
+            gate_subhdr,
+        ) = gate_fields;
+        let (
+            up_m,
+            up_k,
+            up_num_blk64,
+            up_nvfp4_flags,
+            up_b1_off,
+            up_bmp_off,
+            up_tbl_off,
+            up_exc_cnt,
+            up_default_scale,
+            up_b2_off,
+            up_subhdr,
+        ) = up_fields;
+        if gate_subhdr.num_experts == 0 || up_subhdr.num_experts == 0 {
+            return Err(format!(
+                "NVFP4 3D MoE pair ('{}', '{}') requires num_experts >= 1",
+                gate_slab.logical_name, up_slab.logical_name
+            ));
+        }
+
+        let stage_a_bytes = (n_input_tokens as usize)
+            .saturating_mul(gate_num_blk64 as usize)
+            .saturating_mul(MOE_ACT_BLK_STRIDE_WORDS as usize)
+            .saturating_mul(4);
+        let gate_one_slice_bytes = (n_assignments as usize)
+            .saturating_mul(gate_m as usize)
+            .saturating_mul(16);
+        let up_one_slice_bytes = (n_assignments as usize)
+            .saturating_mul(up_m as usize)
+            .saturating_mul(16);
+        let req_route_bytes =
+            required_moe_route_words(gate_subhdr.num_experts, n_assignments, 2).saturating_mul(4);
+
+        if gate_k == up_k
+            && gate_subhdr.num_experts == up_subhdr.num_experts
+            && stage_a_bytes <= scratch.sliced_act_buf.byte_len
+            && gate_one_slice_bytes <= scratch.splitk_partials_buf.byte_len
+            && up_one_slice_bytes <= scratch.splitk_partials_buf.byte_len
+            && req_route_bytes <= scratch.moe_grouped_routes_buf.byte_len
+        {
+            // Share ONE Stage A + ONE group_routes pass across gate_slab and up_slab.
+            scratch.stage_a_done.clear();
+            record_subtractive_seven_octave_stage_a_slice_pass(
+                ctx,
+                rec,
+                input_bf16,
+                None,
+                BufferBinding::whole(&scratch.sliced_act_buf),
+                ctx.dummy_binding(),
+                n_input_tokens,
+                gate_k,
+                0,
+                0,
+                1,
+                ACT_LAYOUT_MODE_MOE_PER_TOKEN,
+                true,
+                NextGenDtype::Bf16,
+            )?;
+            let max_groups = record_moe_group_routes_bf16_cap4(
+                ctx,
+                rec,
+                scratch,
+                aux_routing_buf,
+                aux_word_offset,
+                gate_subhdr.num_experts,
+                n_assignments,
+            )?;
+
+            let (coop_wg, _active_subgroups, rows_per_wg) = nvfp4_coop_wg_and_subgroups(ctx);
+            let coop_pipe = ctx.load_pipeline(
+                "moe_nvfp4_gemm_3d_e2m1_delta4_coop",
+                NextGenLayoutKind::LayoutB,
+                Some(coop_wg),
+            )?;
+            let ep_wg = clamp_subtractive_wg_size(ctx, 64);
+            let ep_pipe = ctx.load_pipeline(
+                "epilogue_nvfp4_splitk_scale_rne_core13",
+                NextGenLayoutKind::LayoutB,
+                Some(ep_wg),
+            )?;
+            let base_flags = pack_nvfp4_flags(out_dtype);
+
+            let partials_align = (ctx.caps.min_storage_buffer_offset_alignment as usize).max(256);
+            let gate_aligned = gate_one_slice_bytes
+                .max(partials_align)
+                .div_ceil(partials_align)
+                .saturating_mul(partials_align);
+            let up_aligned = up_one_slice_bytes
+                .max(partials_align)
+                .div_ceil(partials_align)
+                .saturating_mul(partials_align);
+            let can_overlap_partials =
+                gate_aligned.saturating_add(up_aligned) <= scratch.splitk_partials_buf.byte_len;
+
+            let gate_coop_pc: MatrixPushConstants = bytemuck::cast(Nvfp4Delta4PushConstants {
+                m: gate_m,
+                n: n_assignments,
+                k: gate_k,
+                num_blk64: gate_num_blk64,
+                flags: base_flags,
+                split_k_slices: 1,
+                split_k_tiles_per_slice: gate_num_blk64,
+                num_experts_or_survivors: max_groups,
+                buf1_tiles_data_u32: gate_b1_off,
+                wide_scale_bitmap_u32: gate_bmp_off,
+                wide_scale_table_u32: gate_tbl_off,
+                wide_scale_exception_count: gate_exc_cnt,
+                buf2_tiles_data_u32: gate_b2_off,
+                weight_global_scale_inv_f32_bits: gate_default_scale,
+                act_b1_or_rem_u32: 0,
+                act_x_t_u32: 0,
+                out_row_stride_u32: gate_m.div_ceil(2),
+                bias_word_offset: 0,
+                activation_pair_index: 0,
+                moe_expert_desc_u32: gate_subhdr.expert_effective_global_scale_word_off,
+                num_m_tiles: gate_m.div_ceil(16),
+                recip_num_blk64_mul: 0,
+                recip_num_blk64_shift: 0,
+                nvfp4_header_flags: gate_nvfp4_flags,
+                funnel_norms_word_off: 0,
+                aux_word_offset: 0,
+                token_offset: 0,
+                group_k_blocks: 1,
+            });
+            let up_coop_pc: MatrixPushConstants = bytemuck::cast(Nvfp4Delta4PushConstants {
+                m: up_m,
+                n: n_assignments,
+                k: up_k,
+                num_blk64: up_num_blk64,
+                flags: base_flags,
+                split_k_slices: 1,
+                split_k_tiles_per_slice: up_num_blk64,
+                num_experts_or_survivors: max_groups,
+                buf1_tiles_data_u32: up_b1_off,
+                wide_scale_bitmap_u32: up_bmp_off,
+                wide_scale_table_u32: up_tbl_off,
+                wide_scale_exception_count: up_exc_cnt,
+                buf2_tiles_data_u32: up_b2_off,
+                weight_global_scale_inv_f32_bits: up_default_scale,
+                act_b1_or_rem_u32: 0,
+                act_x_t_u32: 0,
+                out_row_stride_u32: up_m.div_ceil(2),
+                bias_word_offset: 0,
+                activation_pair_index: 0,
+                moe_expert_desc_u32: up_subhdr.expert_effective_global_scale_word_off,
+                num_m_tiles: up_m.div_ceil(16),
+                recip_num_blk64_mul: 0,
+                recip_num_blk64_shift: 0,
+                nvfp4_header_flags: up_nvfp4_flags,
+                funnel_norms_word_off: 0,
+                aux_word_offset: 0,
+                token_offset: 0,
+                group_k_blocks: 1,
+            });
+
+            let sliced_act_binding = BufferBinding::whole(&scratch.sliced_act_buf);
+            let grouped_routes_binding = BufferBinding::whole(&scratch.moe_grouped_routes_buf);
+            let gate_w1 = BufferBinding::whole(&gate_slab.weight_buf1);
+            let gate_w2 = BufferBinding::whole(gate_buf2);
+            let up_w1 = BufferBinding::whole(&up_slab.weight_buf1);
+            let up_w2 = BufferBinding::whole(up_buf2);
+            let dummy_binding = ctx.dummy_binding();
+
+            if can_overlap_partials {
+                let gate_partials = BufferBinding::slice(
+                    &scratch.splitk_partials_buf,
+                    0,
+                    gate_aligned as u64,
+                );
+                let up_partials = BufferBinding::slice(
+                    &scratch.splitk_partials_buf,
+                    gate_aligned as u64,
+                    up_aligned as u64,
+                );
+                rec.dispatch(
+                    &coop_pipe,
+                    &[
+                        gate_w1,
+                        gate_w2,
+                        sliced_act_binding,
+                        input_bf16,
+                        gate_partials,
+                        grouped_routes_binding,
+                    ],
+                    &gate_coop_pc,
+                    gate_m.div_ceil(rows_per_wg).max(1),
+                    1,
+                    max_groups,
+                )?;
+                rec.dispatch(
+                    &coop_pipe,
+                    &[
+                        up_w1,
+                        up_w2,
+                        sliced_act_binding,
+                        input_bf16,
+                        up_partials,
+                        grouped_routes_binding,
+                    ],
+                    &up_coop_pc,
+                    up_m.div_ceil(rows_per_wg).max(1),
+                    1,
+                    max_groups,
+                )?;
+                rec.compute_barrier();
+
+                let gate_lane = scratch.lease_kulisch_lane(0);
+                let up_lane = scratch.lease_kulisch_lane(1);
+                let mut gate_ep_pc_raw: Nvfp4Delta4PushConstants = bytemuck::cast(gate_coop_pc);
+                gate_ep_pc_raw.flags = base_flags | gate_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
+                gate_ep_pc_raw.num_experts_or_survivors = gate_subhdr.num_experts;
+                gate_ep_pc_raw.aux_word_offset = aux_word_offset;
+                let gate_ep_pc: MatrixPushConstants = bytemuck::cast(gate_ep_pc_raw);
+
+                let mut up_ep_pc_raw: Nvfp4Delta4PushConstants = bytemuck::cast(up_coop_pc);
+                up_ep_pc_raw.flags = base_flags | up_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
+                up_ep_pc_raw.num_experts_or_survivors = up_subhdr.num_experts;
+                up_ep_pc_raw.aux_word_offset = aux_word_offset;
+                let up_ep_pc: MatrixPushConstants = bytemuck::cast(up_ep_pc_raw);
+
+                rec.dispatch(
+                    &ep_pipe,
+                    &[
+                        gate_partials,
+                        gate_w1,
+                        gate_lane.producer_binding,
+                        dummy_binding,
+                        gate_out_bf16,
+                        aux_routing_buf,
+                    ],
+                    &gate_ep_pc,
+                    gate_m.div_ceil(2).div_ceil(ep_wg),
+                    n_assignments,
+                    1,
+                )?;
+                rec.dispatch(
+                    &ep_pipe,
+                    &[
+                        up_partials,
+                        up_w1,
+                        up_lane.producer_binding,
+                        dummy_binding,
+                        up_out_bf16,
+                        aux_routing_buf,
+                    ],
+                    &up_ep_pc,
+                    up_m.div_ceil(2).div_ceil(ep_wg),
+                    n_assignments,
+                    1,
+                )?;
+                let pending_gate = PendingNvfp4MoeCold {
+                    weight_buf1: gate_w1,
+                    weight_buf2: gate_w2,
+                    input_bf16,
+                    aux_routing_buf,
+                    out_bf16: gate_out_bf16,
+                    push_constants: gate_ep_pc,
+                    kulisch_lane: gate_lane,
+                };
+                let pending_up = PendingNvfp4MoeCold {
+                    weight_buf1: up_w1,
+                    weight_buf2: up_w2,
+                    input_bf16,
+                    aux_routing_buf,
+                    out_bf16: up_out_bf16,
+                    push_constants: up_ep_pc,
+                    kulisch_lane: up_lane,
+                };
+                record_nvfp4_moe_cold_indirects(ctx, rec, &[pending_gate, pending_up], true)?;
+                return Ok(());
+            }
+
+            // Serial partials reuse while still sharing the single Stage A + group_routes above.
+            let whole_partials = BufferBinding::whole(&scratch.splitk_partials_buf);
+            for &(w1, w2, m_rows, num_experts, out_buf, coop_pc) in &[
+                (
+                    gate_w1,
+                    gate_w2,
+                    gate_m,
+                    gate_subhdr.num_experts,
+                    gate_out_bf16,
+                    gate_coop_pc,
+                ),
+                (
+                    up_w1,
+                    up_w2,
+                    up_m,
+                    up_subhdr.num_experts,
+                    up_out_bf16,
+                    up_coop_pc,
+                ),
+            ] {
+                rec.dispatch(
+                    &coop_pipe,
+                    &[
+                        w1,
+                        w2,
+                        sliced_act_binding,
+                        input_bf16,
+                        whole_partials,
+                        grouped_routes_binding,
+                    ],
+                    &coop_pc,
+                    m_rows.div_ceil(rows_per_wg).max(1),
+                    1,
+                    max_groups,
+                )?;
+                rec.compute_barrier();
+
+                let lane = scratch.lease_kulisch_lane(0);
+                let mut ep_pc_raw: Nvfp4Delta4PushConstants = bytemuck::cast(coop_pc);
+                ep_pc_raw.flags = base_flags | lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
+                ep_pc_raw.num_experts_or_survivors = num_experts;
+                ep_pc_raw.aux_word_offset = aux_word_offset;
+                let ep_pc: MatrixPushConstants = bytemuck::cast(ep_pc_raw);
+                rec.dispatch(
+                    &ep_pipe,
+                    &[
+                        whole_partials,
+                        w1,
+                        lane.producer_binding,
+                        dummy_binding,
+                        out_buf,
+                        aux_routing_buf,
+                    ],
+                    &ep_pc,
+                    m_rows.div_ceil(2).div_ceil(ep_wg),
+                    n_assignments,
+                    1,
+                )?;
+                let pending = PendingNvfp4MoeCold {
+                    weight_buf1: w1,
+                    weight_buf2: w2,
+                    input_bf16,
+                    aux_routing_buf,
+                    out_bf16: out_buf,
+                    push_constants: ep_pc,
+                    kulisch_lane: lane,
+                };
+                record_nvfp4_moe_cold_indirects(ctx, rec, &[pending], true)?;
+            }
+            return Ok(());
+        }
     }
-    record_nvfp4_moe_3d(
+
+    let gate_lane = scratch.lease_kulisch_lane(0);
+    let up_lane = scratch.lease_kulisch_lane(1);
+    let pending_gate = dispatch_nvfp4_moe_direct_producer(
         ctx,
         rec,
         scratch,
@@ -461,9 +930,9 @@ pub fn record_nvfp4_moe_3d_pair(
         n_input_tokens,
         n_assignments,
         out_dtype,
-        true,
+        gate_lane,
     )?;
-    record_nvfp4_moe_3d(
+    let pending_up = dispatch_nvfp4_moe_direct_producer(
         ctx,
         rec,
         scratch,
@@ -475,8 +944,9 @@ pub fn record_nvfp4_moe_3d_pair(
         n_input_tokens,
         n_assignments,
         out_dtype,
-        true,
-    )
+        up_lane,
+    )?;
+    record_nvfp4_moe_cold_indirects(ctx, rec, &[pending_gate, pending_up], true)
 }
 
 #[cfg(test)]
@@ -1069,7 +1539,7 @@ mod tests {
         let out_dev = ctx.allocator.alloc_device_buffer(assignments.len() * out_stride_u16 * 2).expect("out");
         let mut scratch = MatrixDispatchScratch::allocate(&ctx, assignments.len() as u32, k_cols as u32, m_rows as u32).expect("scratch");
 
-        // 1. `moe_gemv_3d_nvfp4_exact_n1` (via `record_nvfp4_moe_3d` inline-BF16 N=1 route) vs pure-integer oracle.
+        // 1. `moe_nvfp4_gemv_3d_exact_n1_sdot` (via `record_nvfp4_moe_3d` inline-BF16 N=1 route) vs pure-integer oracle.
         let mut rec = ctx.begin_recording(true).expect("rec exact n1");
         record_nvfp4_moe_3d(
             &ctx, &mut rec, &mut scratch, &slab,
@@ -1087,11 +1557,11 @@ mod tests {
                 let ws = &exp_scales[eid as usize][r * (k_cols / 16)..(r + 1) * (k_cols / 16)];
                 let oracle = exact_nvfp4_dot_bf16_rne(wp, ws, exp_s2_bits[eid as usize], &x_bf16[..k_cols], k_cols);
                 let got = got_exact[ai * out_stride_u16 + r];
-                assert_eq!(got, oracle, "moe_gemv_3d_nvfp4_exact_n1 mismatch ai={ai} e={eid} r={r}: got=0x{got:04X} exp=0x{oracle:04X}");
+                assert_eq!(got, oracle, "moe_nvfp4_gemv_3d_exact_n1_sdot mismatch ai={ai} e={eid} r={r}: got=0x{got:04X} exp=0x{oracle:04X}");
             }
         }
 
-        // 2. Verify zero-scale * +Inf -> NaN on `moe_gemv_3d_nvfp4_exact_n1`.
+        // 2. Verify zero-scale * +Inf -> NaN on `moe_nvfp4_gemv_3d_exact_n1_sdot`.
         let mut x_inf = x_bf16.clone();
         x_inf[0] = 0x7F80u16; // +Inf at col 0 (group 0 has scale_byte == 0x00 on row 0, expert 0!)
         let x_inf_dev = ctx.alloc_and_upload_device(bytemuck::cast_slice(&x_inf)).expect("x_inf");
@@ -1110,10 +1580,10 @@ mod tests {
         assert_eq!(nf_u16 & 0x7F80, 0x7F80, "expected NaN for 0*Inf, got 0x{nf_u16:04X}");
         assert_ne!(nf_u16 & 0x007F, 0, "expected NaN mantissa for 0*Inf, got 0x{nf_u16:04X}");
 
-        // 3. Cross-check `moe_gemv_3d_nvfp4_draft_n1` against per-expert 2D `gemv_nvfp4_draft_e2m1_delta4`
-        //    AND cross-check Stage-A `gemv_nvfp4_draft_e2m1_delta4_sdot` against `_swar` across all experts.
+        // 3. Cross-check `moe_nvfp4_gemv_3d_draft_n1_sdot` against per-expert 2D `gemv_nvfp4_draft_inline_bf16_e2m1_delta4_sdot`
+        //    AND cross-check Stage-A `gemv_nvfp4_draft_stage_a_e2m1_delta4_sdot` against `_swar` across all experts.
         let wg_x = clamp_subtractive_wg_size(&ctx, 128);
-        let moe_draft_pipe = ctx.load_pipeline("moe_gemv_3d_nvfp4_draft_n1", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("moe draft pipe");
+        let moe_draft_pipe = ctx.load_pipeline("moe_nvfp4_gemv_3d_draft_n1_sdot", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("moe draft pipe");
         let moe_draft_pc: MatrixPushConstants = bytemuck::cast(Nvfp4Delta4PushConstants {
             m: m_rows as u32,
             n: assignments.len() as u32,
@@ -1165,13 +1635,13 @@ mod tests {
         let raw_md = ctx.download_from_device(&out_dev, 0, assignments.len() * out_stride_u16 * 2).expect("dl md");
         let got_md: &[u16] = bytemuck::cast_slice(&raw_md);
 
-        // Compare against 2D `gemv_nvfp4_draft_e2m1_delta4`, `gemv_nvfp4_draft_e2m1_delta4_sdot`, and `_swar`.
-        let draft_sdot_pipe = ctx.load_pipeline("gemv_nvfp4_draft_e2m1_delta4_sdot", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("draft sdot pipe");
-        let draft_swar_pipe = ctx.load_pipeline("gemv_nvfp4_draft_e2m1_delta4_swar", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("draft swar pipe");
+        // Compare against 2D `gemv_nvfp4_draft_inline_bf16_e2m1_delta4_sdot`, `gemv_nvfp4_draft_stage_a_e2m1_delta4_sdot`, and `_swar`.
+        let draft_sdot_pipe = ctx.load_pipeline("gemv_nvfp4_draft_stage_a_e2m1_delta4_sdot", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("draft sdot pipe");
+        let draft_swar_pipe = ctx.load_pipeline("gemv_nvfp4_draft_e2m1_delta4_core13", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("draft swar pipe");
         let out_2d_sdot = ctx.allocator.alloc_device_buffer(out_stride_u16 * 2).expect("out 2d sdot");
         let out_2d_swar = ctx.allocator.alloc_device_buffer(out_stride_u16 * 2).expect("out 2d swar");
         let out_2d_inline = ctx.allocator.alloc_device_buffer(out_stride_u16 * 2).expect("out 2d inline");
-        let draft_inline_pipe = ctx.load_pipeline("gemv_nvfp4_draft_e2m1_delta4", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("draft inline pipe");
+        let draft_inline_pipe = ctx.load_pipeline("gemv_nvfp4_draft_inline_bf16_e2m1_delta4_sdot", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("draft inline pipe");
 
         for (ai, &(_tok, eid)) in assignments.iter().enumerate() {
             let enc_e = encode_nvfp4_e2m1_delta4_tensor_with_scale_mode(
@@ -1320,7 +1790,7 @@ mod tests {
         ((neg << 15) | ((biased_exp as u32) << 7) | (sig8 & 0x7F)) as u16
     }
 
-    /// Pure-integer Draft NVFP4 dot product matching `gemv_nvfp4_draft_e2m1_delta4.comp`
+    /// Pure-integer Draft NVFP4 dot product matching `gemv_nvfp4_draft_inline_bf16_e2m1_delta4_sdot.comp`
     /// for a given `num_k_slots` (`wg_x / 32`).
     fn draft_nvfp4_dot_bf16_rne_int(
         w_packed: &[u8],
@@ -1491,9 +1961,9 @@ mod tests {
             for req_wg in [64u32, 128u32] {
                 let wg_x = clamp_subtractive_wg_size(&ctx, req_wg);
                 let num_k_slots = (wg_x >> 5).max(1) as usize;
-                let pipe_in = ctx.load_pipeline("gemv_nvfp4_draft_e2m1_delta4", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("pipe in");
-                let pipe_sdot = ctx.load_pipeline("gemv_nvfp4_draft_e2m1_delta4_sdot", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("pipe sdot");
-                let pipe_swar = ctx.load_pipeline("gemv_nvfp4_draft_e2m1_delta4_swar", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("pipe swar");
+                let pipe_in = ctx.load_pipeline("gemv_nvfp4_draft_inline_bf16_e2m1_delta4_sdot", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("pipe in");
+                let pipe_sdot = ctx.load_pipeline("gemv_nvfp4_draft_stage_a_e2m1_delta4_sdot", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("pipe sdot");
+                let pipe_swar = ctx.load_pipeline("gemv_nvfp4_draft_e2m1_delta4_core13", NextGenLayoutKind::LayoutB, Some(wg_x)).expect("pipe swar");
 
                 let mut rec = ctx.begin_recording(true).expect("rec");
                 let (b1_off, xt_off) = record_stage_a_bf16(

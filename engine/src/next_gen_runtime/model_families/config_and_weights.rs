@@ -862,8 +862,7 @@ impl ResolvedModelWeights {
         let is_split_draft_format = |format_id: FormatId| {
             matches!(
                 format_id,
-                FormatId::Bf16ChainedPopcount12OctSplitDraft
-                    | FormatId::Int8Centered7BitSwarTile
+                FormatId::Int8Centered7BitSwarTile
                     | FormatId::Nvfp4E2M1Delta4Scales
                     | FormatId::Bf16SubtractiveSevenOctave
                     | FormatId::Fp16SubtractiveFourOctave

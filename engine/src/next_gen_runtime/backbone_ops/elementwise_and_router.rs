@@ -5,9 +5,9 @@
 //! `MoE` top-k router dispatchers (`engine/src/next_gen_runtime/backbone_ops/elementwise_and_router.rs`).
 //!
 //! Used by: `crate::next_gen_runtime::backbone_ops` (re-exported flat).
-//! Calls: `crate::next_gen_runtime::vulkan_context`, `super::{BACKBONE_DTYPE_BF16, elem_residual_and_fusion_dtypes_packed}`.
+//! Calls: `crate::next_gen_runtime::vulkan_context`, `super::{BACKBONE_DTYPE_BF16, BACKBONE_DTYPE_F16, elem_residual_and_fusion_dtypes_packed}`.
 
-use super::{elem_residual_and_fusion_dtypes_packed, BACKBONE_DTYPE_BF16};
+use super::{elem_residual_and_fusion_dtypes_packed, BACKBONE_DTYPE_BF16, BACKBONE_DTYPE_F16};
 use crate::next_gen_runtime::vulkan_context::{
     BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
 };
@@ -306,12 +306,53 @@ pub fn record_moe_topk_router_f32_ext(
     top_k: u32,
     params: MoeRouterExtParams,
 ) -> Result<(), String> {
+    let _ = record_moe_topk_router_f32_ext_with_optional_pack(
+        ctx,
+        rec,
+        logits_f32,
+        out_ids,
+        out_vals_f32,
+        bias_f32,
+        None,
+        n,
+        num_experts,
+        top_k,
+        params,
+    )?;
+    Ok(())
+}
+
+/// Record exact `StickyAccI64` MoE Top-K router (`moe_topk_router_and_argmax`, `op_kind = 0`) with
+/// optional fused packed-route emission into `packed_routes_out` (`{aux_gate_up, aux_down,
+/// router_weights_{bf16,fp16}}`) when `bias_f32.is_none()`, `top_k <= 32`, `top_k <= num_experts`,
+/// and `((top_k & 1) == 0 || n == 1)`. Returns `true` when packed routes were written inline
+/// (eliminating the separate `moe_{bf16,fp16}_pack_routes_core13` dispatch and pipeline barrier).
+#[allow(clippy::too_many_arguments)]
+pub fn record_moe_topk_router_f32_ext_with_optional_pack(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    logits_f32: BufferBinding,
+    out_ids: BufferBinding,
+    out_vals_f32: BufferBinding,
+    bias_f32: Option<BufferBinding>,
+    packed_routes_out: Option<(BufferBinding, crate::next_gen_runtime::abi::NextGenDtype)>,
+    n: u32,
+    num_experts: u32,
+    top_k: u32,
+    params: MoeRouterExtParams,
+) -> Result<bool, String> {
     let (experts_per_group, group_params) =
         compute_moe_router_group_params(num_experts, params.n_group, params.topk_group)?;
-    let pipe = ctx.load_backbone_pipeline(
+    let wg_override = if num_experts <= 128 {
+        Some(ctx.base_spec.subgroup_size)
+    } else {
+        None
+    };
+    let pipe = ctx.load_backbone_pipeline_wg(
         "moe_topk_router_and_argmax",
         4,
         core::mem::size_of::<MoeRouterArgmaxPush>() as u32,
+        wg_override,
     )?;
     let mut flags = u32::from(params.norm_topk_prob);
     match params.scoring_mode {
@@ -325,6 +366,23 @@ pub fn record_moe_topk_router_f32_ext(
     if params.group_sum_top2 {
         flags |= 64;
     }
+    let can_fuse_pack = bias_f32.is_none()
+        && packed_routes_out.is_some()
+        && top_k > 0
+        && top_k <= 32
+        && top_k <= num_experts
+        && ((top_k & 1) == 0 || n <= 1);
+    let state_bind = if can_fuse_pack {
+        let (packed_buf, act_dtype) = packed_routes_out.expect("checked is_some");
+        flags |= if act_dtype == crate::next_gen_runtime::abi::NextGenDtype::Fp16 {
+            512
+        } else {
+            256
+        };
+        packed_buf
+    } else {
+        bias_f32.unwrap_or_else(|| ctx.dummy_binding())
+    };
     let pc = MoeRouterArgmaxPush {
         op_kind: 0,
         n,
@@ -343,7 +401,6 @@ pub fn record_moe_topk_router_f32_ext(
         },
         experts_per_group,
     };
-    let state_bind = bias_f32.unwrap_or_else(|| ctx.dummy_binding());
     rec.dispatch_raw_pc(
         &pipe,
         &[logits_f32, out_ids, out_vals_f32, state_bind],
@@ -353,7 +410,7 @@ pub fn record_moe_topk_router_f32_ext(
         1,
     )?;
     rec.compute_barrier();
-    Ok(())
+    Ok(can_fuse_pack)
 }
 
 /// Record exact `StickyAccI64` MoE Top-K softmax router (`moe_topk_router_and_argmax`, `op_kind = 0`).
@@ -680,7 +737,8 @@ pub fn record_elem_depthwise_conv1d_typed(
 }
 
 /// Record exact `StickyAccI32`/`StickyAccI64` residual `add2` (`a + b -> out`) or parallel-residual
-/// `add3` (`a + b + c -> out`, `op_kind = 1`) via `elem_residual_and_fusion`.
+/// `add3` (`a + b + c -> out`, `op_kind = 1`), routing `BACKBONE_DTYPE_F16` to the pure-integer
+/// `< 9 KB` `elem_residual_add_fp16` shader and all other dtypes to `elem_residual_and_fusion`.
 #[allow(clippy::too_many_arguments)]
 pub fn record_elem_residual_add(
     ctx: &NextGenVulkanContext,
@@ -699,6 +757,43 @@ pub fn record_elem_residual_add(
         backbone_dtype,
         backbone_dtype,
     );
+    if backbone_dtype == BACKBONE_DTYPE_F16 && total_elems > 0 {
+        let pipe = ctx.load_backbone_pipeline(
+            "elem_residual_add_fp16",
+            4,
+            core::mem::size_of::<ElemFusionPush>() as u32,
+        )?;
+        let push_consts = ElemFusionPush {
+            op_kind,
+            count: total_elems,
+            dim0: 0,
+            dim1: 0,
+            dim2: 0,
+            dtypes_packed,
+            flags: 0,
+            param0: 0,
+            param1: 0,
+            alpha_bits: 1.0f32.to_bits(),
+            beta_bits: 1.0f32.to_bits(),
+        };
+        let local_size_x = ctx.profile.default_local_size_x.max(64);
+        let grid_x = if (total_elems & 1) == 0 {
+            (total_elems / 2).div_ceil(local_size_x)
+        } else {
+            total_elems.div_ceil(local_size_x)
+        };
+        let dummy = ctx.dummy_binding();
+        rec.dispatch_raw_pc(
+            &pipe,
+            &[a_buf, b_buf, c_buf.unwrap_or(dummy), out_buf],
+            bytemuck::bytes_of(&push_consts),
+            grid_x,
+            1,
+            1,
+        )?;
+        rec.compute_barrier();
+        return Ok(());
+    }
     record_elem_fusion_typed(
         ctx,
         rec,

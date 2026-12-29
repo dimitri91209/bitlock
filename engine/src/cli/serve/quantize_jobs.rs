@@ -56,14 +56,8 @@ fn dtype_flag_tooltip(flag_name: &str) -> &'static str {
 fn format_id_meta(fmt: FormatId) -> (&'static str, &'static str, &'static str) {
     match fmt {
         FormatId::Passthrough => ("Passthrough", "Verbatim unmodified weight storage (used when compression cannot shrink bytes & beat native latency).", "any"),
-        FormatId::Bf16ChainedPopcount12OctSplitDraft => ("BF16 Chained Popcount 12-Oct (Split Draft)", "Lossless BF16 split-draft 2-buffer layout with 12-state exponent delta chain (0..10 + 0).", "bf16"),
-        FormatId::Bf16ChainedPopcount12OctDirect => ("BF16 Chained Popcount 12-Oct (Direct)", "Lossless BF16 direct single-stream 12-state exponent delta chain.", "bf16"),
-        FormatId::Bf16ChainedPopcount20OctDirect => ("BF16 Chained Popcount 20-Oct (Direct)", "Lossless BF16 wide-span 20-state exponent delta chain (0..18 + 0).", "bf16"),
-        FormatId::Bf16Swar4Lane12OctDirect => ("BF16 SWAR 4-Lane 12-Oct (Direct)", "Lossless BF16 4-lane SWAR packed 12-state layout (default Mode B).", "bf16"),
-        FormatId::Fp16ChainedPopcount10OctDirect => ("FP16 Chained Popcount 10-Oct (Direct)", "Lossless FP16 10-state exponent delta chain (0..9 + 0).", "fp16"),
-        FormatId::Fp32ChainedPopcount11OctDirect => ("FP32 Chained Popcount 11-Oct (Direct)", "Lossless FP32 11-state exponent delta chain (0..10 + 0).", "fp32"),
+        FormatId::Bf16ChainedPopcount12OctDirect => ("BF16 Chained Popcount 12-Oct (Direct)", "Lossless BF16 direct single-stream 12-state exponent delta chain (ExactFunnel lm_head / embed_bf16_chained_popcount_gather_core13).", "bf16"),
         FormatId::Int8Centered7BitSwarTile => ("INT8 Centered 7-Bit SWAR Tile", "Lossless centered 7-bit INT8 tile encoding for integer checkpoints.", "int8"),
-        FormatId::Fp8E4M3Modal2BitTile => ("FP8 E4M3 Modal 2-Bit Tile", "Lossless FP8 E4M3 modal 2-bit exponent tile encoding.", "fp8"),
         FormatId::Nvfp4E2M1Delta4Scales => ("NVFP4 E2M1 Delta-4 Scales", "Lossless NVFP4 E2M1 block encoding with delta-4 scales.", "nvfp4"),
         FormatId::Bf16SubtractiveSevenOctave => ("BF16 Subtractive 7-Octave", "Strict 3-pass same-sign subtractive 7-octave + ctz BF16 codec (zero Tail16, zero finite Row-CSR).", "bf16"),
         FormatId::Fp16SubtractiveFourOctave => ("FP16 Subtractive 4-Octave", "Strict 3-pass same-sign subtractive 4-octave + ctz FP16 codec (DualDense 8-octave, zero Tail16, zero finite Row-CSR).", "fp16"),
@@ -109,6 +103,7 @@ pub(super) fn build_quant_options_snapshot(
                 "path": m.path.to_string_lossy(),
                 "native_dtype": m.native_kv_dtype.as_str(),
                 "source_dtype": m.source_dtype,
+                "source_dtypes": m.source_dtypes,
                 "disk_bytes": m.disk_bytes,
                 "is_pure_bf16": is_pure_bf16_checkpoint(&m.path),
             })
@@ -178,10 +173,11 @@ pub(super) fn build_quant_options_snapshot(
     }
 
     // Dynamically enumerate all registered FormatIds (`0..=64`).
+    // Discriminants are sparse (`1, 3, 4, 5, 6, 8` retired), so skip gaps instead of breaking.
     let mut format_options: Vec<Value> = Vec::new();
     for raw_id in 0u32..=64u32 {
         let Some(fmt) = FormatId::from_u32(raw_id) else {
-            break;
+            continue;
         };
         if raw_id == 0 {
             continue;
@@ -406,6 +402,7 @@ pub(super) fn build_quant_options_snapshot(
             "path": m.path.to_string_lossy(),
             "native_dtype": m.native_kv_dtype.as_str(),
             "source_dtype": m.source_dtype,
+            "source_dtypes": m.source_dtypes,
             "is_pure_bf16": src_pure_bf16,
         })),
         "recommended_formats": recommended_formats,
@@ -678,5 +675,28 @@ impl QuantizeJobManager {
     pub(super) fn cancel(&self) -> Value {
         self.cancel.store(true, Ordering::Release);
         json!({ "cancelling": true })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_quant_options_snapshot_enumerates_sparse_active_format_ids() {
+        let snap = build_quant_options_snapshot(&[], None, None);
+        let groups = snap["groups"].as_array().expect("groups array");
+        let codec_group = groups
+            .iter()
+            .find(|g| g["id"] == "formats")
+            .expect("formats group");
+        let mut ids: Vec<u32> = codec_group["options"]
+            .as_array()
+            .expect("formats options")
+            .iter()
+            .filter_map(|o| o["format_id"].as_u64().map(|v| v as u32))
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![2, 7, 9, 10, 11, 12, 13, 14]);
     }
 }

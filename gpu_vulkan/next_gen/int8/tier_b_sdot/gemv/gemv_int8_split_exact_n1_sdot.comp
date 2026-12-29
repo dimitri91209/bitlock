@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production 1-Dispatch Exact Pure-Integer N = 1 GEMV for Format 7
+//   (Int8Centered7BitSwarTile / Split-Draft INT8, Tier B OpSDot, Universal SG in {8, 16, 32, 64},
+//    Inline Raw BF16 Slicing)
+//   Used by: engine/src/next_gen_runtime/int8_split_draft/mod.rs (N = 1 exact eager/direct path)
+//   Calls:   int8_split_draft_abi.glsl, sticky_i64_uvec2.glsl, subtractive_radix128_common.glsl,
+//            int8_split_draft_common.glsl, int8_split_draft_exact_n1_common.glsl
+//   Proofs:  proofs/BitLock/NextGenInt8SplitDraftSpec.lean
+//   Architecture (Core Rules 1, 2, 4, 13, 14, 16):
+//     - Single dispatch per projection (0 Stage-A launch, 0 Split-K partials, 0 epilogue launch).
+//     - `if (SPEC_SG_SIZE == 32u)` runs the Wave32 2x ping-pong fast path; `else` runs the
+//       subgroup-agnostic virtual 32-lane team path across SG in {8, 16, 64} sharing the exact
+//       same LDS pool (`0` `#ifdef` on `SPEC_SG_SIZE`, bit-identical/zero-regression S=32 ISA).
+//     - 0 OpTypeFloat, 0 OpUDiv, 0 Int64, 0 u128, 0 spills, Pre-Sched VGPRs <= 64, ISA < 24 KB.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_vote       : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "int8_split_draft_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "subtractive_radix128_common.glsl"
+#include "int8_split_draft_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout E (7 SSBOs)
+layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer   { uint data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer { uint data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly  buffer RawActivationBuffer   { uint data[]; } activation_buf;
+layout(std430, binding = 3) readonly  buffer BiasBuffer            { uint data[]; } bias_buf;
+layout(std430, binding = 4) writeonly buffer OutputBuffer          { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer RowScaleBuffer        { uint data[]; } row_scale_buf;
+layout(std430, binding = 6)           buffer KulischColdBuf        { uint data[]; } kulisch_buf;
+
+#include "int8_split_draft_exact_n1_common.glsl"
+
+void main() {
+    uint row_tile_idx = gl_WorkGroupID.x;
+    uint tok_idx      = gl_WorkGroupID.y;
+    if (row_tile_idx >= pc.num_m_tiles || tok_idx >= pc.N) return;
+
+    uint slot_idx = ((pc.flags & PC_FLAG_KULISCH_SLOT_1) != 0u) ? 1u : 0u;
+    if (row_tile_idx == 0u && tok_idx == 0u && gl_LocalInvocationIndex == 0u) {
+        kulisch_buf.data[(slot_idx ^ 1u) * 64u] = 0u;
+    }
+
+    uint row_limit      = min(16u, pc.M - row_tile_idx * 16u);
+    uint buf2_last_word = max(uint(secondary_weight_buf.data.length()), 1u) - 1u;
+    uint row_tile_base  = row_tile_idx * pc.num_blk64;
+    uint raw_tok_base   = (pc.token_offset + tok_idx) * (pc.K >> 1u);
+
+    uint active_teams;
+    if (SPEC_SG_SIZE == 32u) {
+        active_teams = int8_split_exact_n1_accumulate_wave32(
+            row_tile_base, raw_tok_base, row_limit, buf2_last_word
+        );
+    } else {
+        active_teams = int8_split_exact_n1_accumulate_universal(
+            row_tile_base, raw_tok_base, row_limit, buf2_last_word
+        );
+    }
+
+    bool is_fp32_out = (pc_out_dtype() == DTYPE_FP32);
+    uint out_base    = (pc.token_offset + tok_idx) * pc.out_row_stride_u32;
+
+    if (gl_LocalInvocationIndex < 16u) {
+        uint target_row = row_tile_idx * 16u + gl_LocalInvocationIndex;
+        StickyAccI64 tot = sticky_i64_unpack_uvec4(smem_red[gl_LocalInvocationIndex]);
+        [[dont_unroll]] for (uint team_i = 1u; team_i < active_teams; ++team_i) {
+            tot = sticky_merge_i64(tot, sticky_i64_unpack_uvec4(smem_red[team_i * 16u + gl_LocalInvocationIndex]));
+        }
+
+        uint out_bits = 0u;
+        if (target_row < pc.M) {
+            if ((pc.flags & PC_FLAG_HAS_ROW_SCALE) != 0u) {
+                uint sw = row_scale_buf.data[pc.row_scale_word_offset + (target_row >> 1u)];
+                tot = sticky_i64_mul_bf16_scale(tot, (sw >> ((target_row & 1u) << 4u)) & 0xFFFFu);
+            }
+            if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+                StickyAccI64 bias_acc = is_fp32_out
+                    ? sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + target_row])
+                    : sticky_i64_from_bf16_bits((bias_buf.data[pc.bias_word_offset + (target_row >> 1u)] >> ((target_row & 1u) << 4u)) & 0xFFFFu);
+                tot = sticky_merge_i64(tot, bias_acc);
+            }
+            out_bits = is_fp32_out
+                ? sticky_i64_to_fp32_rne(tot)
+                : sticky_i64_to_bf16_rne(tot);
+            uint k_log2_ceil = (pc.K <= 1u) ? 0u : uint(findMSB(pc.K - 1u) + 1);
+            uint out_dt_id   = is_fp32_out ? 2u : 0u;
+            if (sticky64_interval_needs_cold(tot, k_log2_ceil, out_dt_id)) {
+                uint wl_idx = atomicAdd(kulisch_buf.data[slot_idx * 64u], 1u);
+                uint wl_off = 128u + (wl_idx << 2u);
+                kulisch_buf.data[wl_off + 0u] = target_row;
+                kulisch_buf.data[wl_off + 1u] = tok_idx;
+                kulisch_buf.data[wl_off + 2u] = 1023u;
+                kulisch_buf.data[wl_off + 3u] = (tot.flags >> STICKY64_ERR_EXP_SHIFT) & STICKY64_EXP_MASK;
+            }
+        }
+
+        if (is_fp32_out) {
+            if (target_row < pc.M) {
+                out_buf.data[out_base + target_row] = out_bits;
+            }
+        } else if (SPEC_SG_SIZE == 32u) {
+            uint peer_bits = subgroupShuffleXor(out_bits, 1u);
+            if ((gl_LocalInvocationIndex & 1u) == 0u && target_row < pc.M) {
+                out_buf.data[out_base + (target_row >> 1u)] =
+                    (out_bits & 0xFFFFu) | ((peer_bits & 0xFFFFu) << 16u);
+            }
+        } else {
+            smem_act[gl_LocalInvocationIndex] = out_bits & 0xFFFFu;
+        }
+    }
+
+    if (SPEC_SG_SIZE != 32u && !is_fp32_out) {
+        barrier();
+        if (gl_LocalInvocationIndex < 8u) {
+            uint r0 = row_tile_idx * 16u + (gl_LocalInvocationIndex << 1u);
+            if (r0 < pc.M) {
+                uint lo16 = smem_act[gl_LocalInvocationIndex << 1u] & 0xFFFFu;
+                uint hi16 = (r0 + 1u < pc.M) ? (smem_act[(gl_LocalInvocationIndex << 1u) | 1u] & 0xFFFFu) : 0u;
+                out_buf.data[out_base + (r0 >> 1u)] = lo16 | (hi16 << 16u);
+            }
+        }
+    }
+}

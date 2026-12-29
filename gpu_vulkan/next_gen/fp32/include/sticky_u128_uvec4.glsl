@@ -14,6 +14,7 @@ const uint STICKY128_FLAG_NONZERO = 2u;
 const uint STICKY128_FLAG_POS_INF = 4u;
 const uint STICKY128_FLAG_NEG_INF = 8u;
 const uint STICKY128_FLAG_NAN     = 16u;
+const uint STICKY128_FLAG_DIRTY   = 32u;
 
 // 126-bit unsigned sign-magnitude accumulator (`mag < 2^126`, bit 0 = sticky LSB).
 // Stored as 4 x u32 little-endian words: `mag.x` = bits [31:0], `mag.w` = bits [127:96].
@@ -96,10 +97,12 @@ uvec4 u128_shl(uvec4 value, uint shift_bits) {
     );
 }
 
-uvec4 u128_shr_sticky(uvec4 value, uint shift_bits) {
+uvec4 u128_shr_sticky_track(uvec4 value, uint shift_bits, out bool dropped_nz) {
+    dropped_nz = false;
     if (shift_bits == 0u) return value;
     if (shift_bits >= 128u) {
-        return uvec4(uint(!u128_is_zero(value)), 0u, 0u, 0u);
+        dropped_nz = !u128_is_zero(value);
+        return uvec4(uint(dropped_nz), 0u, 0u, 0u);
     }
     uint word_shift = shift_bits >> 5u;
     uint bit_shift  = shift_bits & 31u;
@@ -125,8 +128,14 @@ uvec4 u128_shr_sticky(uvec4 value, uint shift_bits) {
             w.w >> bit_shift
         );
     }
-    w.x |= uint(dropped != 0u);
+    dropped_nz = (dropped != 0u);
+    w.x |= uint(dropped_nz);
     return w;
+}
+
+uvec4 u128_shr_sticky(uvec4 value, uint shift_bits) {
+    bool dummy;
+    return u128_shr_sticky_track(value, shift_bits, dummy);
 }
 
 // Add a signed 32-bit value shifted left by `shift_bytes * 8` (shift_bytes in 0..6) into a
@@ -147,15 +156,18 @@ StickySuperAccI128 sticky_u128_from_s128(uvec4 s128, int exp2) {
         mag = u128_add(uvec4(~s128.x, ~s128.y, ~s128.z, ~s128.w), uvec4(1u, 0u, 0u, 0u));
     }
     int msb = u128_msb(mag);
+    uint dirty = 0u;
     if (msb >= 126) {
         uint ovf = uint(msb - 125);
-        mag = u128_shr_sticky(mag, ovf);
+        bool dropped_nz;
+        mag = u128_shr_sticky_track(mag, ovf, dropped_nz);
         exp2 += int(ovf);
+        if (dropped_nz) dirty = STICKY128_FLAG_DIRTY;
     }
     StickySuperAccI128 res;
     res.mag   = mag;
     res.exp2  = exp2;
-    res.flags = is_neg | STICKY128_FLAG_NONZERO;
+    res.flags = is_neg | STICKY128_FLAG_NONZERO | dirty;
     return res;
 }
 
@@ -217,7 +229,10 @@ StickySuperAccI128 sticky_u128_merge(StickySuperAccI128 a, StickySuperAccI128 b)
     int out_exp = (diff <= headroom) ? b.exp2 : (a.exp2 - int(headroom) - 1);
 
     uvec4 mag_a = u128_shl(a.mag, shift_left);
-    uvec4 mag_b = (diff > headroom) ? u128_shr_sticky(b.mag, diff - headroom - 1u) : b.mag;
+    bool drop_b = false;
+    uvec4 mag_b = (diff > headroom) ? u128_shr_sticky_track(b.mag, diff - headroom - 1u, drop_b) : b.mag;
+    uint dirty = (a.flags | b.flags) & STICKY128_FLAG_DIRTY;
+    if (drop_b) dirty = STICKY128_FLAG_DIRTY;
 
     uint sign_a = a.flags & STICKY128_FLAG_SIGN;
     uint sign_b = b.flags & STICKY128_FLAG_SIGN;
@@ -234,17 +249,23 @@ StickySuperAccI128 sticky_u128_merge(StickySuperAccI128 a, StickySuperAccI128 b)
         out_sign = sign_b;
     }
 
-    if (u128_is_zero(out_mag)) return sticky_u128_zero();
+    if (u128_is_zero(out_mag)) {
+        StickySuperAccI128 z = sticky_u128_zero();
+        z.flags = dirty;
+        return z;
+    }
     int out_msb = u128_msb(out_mag);
     if (out_msb >= 126) {
         uint ovf = uint(out_msb - 125);
-        out_mag = u128_shr_sticky(out_mag, ovf);
+        bool drop_ovf;
+        out_mag = u128_shr_sticky_track(out_mag, ovf, drop_ovf);
         out_exp += int(ovf);
+        if (drop_ovf) dirty = STICKY128_FLAG_DIRTY;
     }
     StickySuperAccI128 res;
     res.mag   = out_mag;
     res.exp2  = out_exp;
-    res.flags = out_sign | STICKY128_FLAG_NONZERO;
+    res.flags = out_sign | STICKY128_FLAG_NONZERO | dirty;
     return res;
 }
 

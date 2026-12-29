@@ -18,7 +18,9 @@ use crate::common::disable_flags::{
     CANONICAL_DTYPE_FLAG_BITS,
 };
 use crate::common::gpu_abi_layout::AccuracyMode;
-use crate::common::hardware_specs::detect_host_gpu_arch;
+use crate::common::hardware_specs::{
+    detect_host_gpu_arch, parse_compute_units_spec, set_vulkan_compute_units_override,
+};
 use crate::common::memory_budget::parse_threads_spec;
 use std::env;
 use std::fs;
@@ -75,29 +77,35 @@ USAGE:
   bitlock dequantize     [--config bitlock.yaml] --input <in.safetensors|in_dir|-> --output <out.safetensors|out_dir|-> [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
   bitlock verify         [--config bitlock.yaml] --input <in.safetensors|in_dir|-> --original <orig.safetensors|orig_dir> [--with-inspect] [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
   bitlock inspect        [--config bitlock.yaml] --input <in.safetensors|in_dir|-> [--max-memory <SIZE|auto>] [--report-out <json>]
-  bitlock roundtrip      --input <model_dir|in.safetensors> [--mode format10|mode-a|mode-b]
+  bitlock roundtrip      --input <model_dir|in.safetensors> [--mode format10]
   bitlock generate       --model <model_dir> [--prompt <text> | --prompt-ids 1,2,3] [--tokens 64]
                       [--temperature <dec>] [--top-p <dec>] [--top-k <u32>] [--min-p <dec>]
                       [--repetition-penalty <dec>] [--frequency-penalty <dec>] [--presence-penalty <dec>]
                       [--seed <u64>] [--greedy] [--ignore-eos] [--max-seq-len 512] [--max-batch-n 64]
-                      [--mode auto|eager|direct|spec] [--compare-native <orig_dir>] [--report-out <json>]
+                      [--mode auto|eager|direct|spec] [--compute-units <N|auto>] [--compare-native <orig_dir>] [--report-out <json>]
   bitlock bench          --model <model_dir> [--native <orig_dir>] [--prompt-ids 1,2,3] [--tokens 64]
-                      [--warmup 4] [--iters 3] [--max-seq-len 512] [--max-batch-n 64] [--report-out <json>]
+                      [--warmup 4] [--iters 3] [--max-seq-len 512] [--max-batch-n 64] [--compute-units <N|auto>] [--report-out <json>]
   bitlock model-bench    --model <model_dir> [--backend vulkan] [--graph] [--prompt <text> | --prompt-ids 1,2,3,4]
-                      [--gen-tokens 32] [--iters 8] [--warmup-ms 250] [--max-seq-len 256] [--report-out <json>]
-  bitlock gpu-verify     [--backend vulkan] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [DTYPE_DISABLE_FLAGS] [--report-out <json>]
+                      [--gen-tokens 32] [--iters 8] [--warmup-ms 250] [--max-seq-len 256] [--compute-units <N|auto>] [--report-out <json>]
+  bitlock gpu-verify     [--backend vulkan] [--compute-units <N|auto>] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [DTYPE_DISABLE_FLAGS] [--report-out <json>]
   bitlock emit-configs   [--config bitlock.yaml] [--model <quant_dir>] [--out-dir runtime_configs] [--model-id <name>]
                       [--host 127.0.0.1] [--port 8096] [--lemonade-port 13306] [--device auto] [--dtype auto]
-                      [--backend auto|vulkan] [--native-serve] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>]
+                      [--backend auto|vulkan] [--native-serve] [--compute-units <N|auto>] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>]
                       [DTYPE_DISABLE_FLAGS] [--report-out <json>]
   bitlock --serve        [--model <model_dir>] [--models-dir <dir>]... [--host 127.0.0.1] [--port 8096] [--lan]
                       [--max-seq-len <N>] [--kv-dtype auto|bf16|fp16|fp32] [--backend auto|vulkan]
-                      [--ckpt-dir <dir>] [--max-slots 8] [--min-tokens 4096] [--restore-threads 5]
+                      [--compute-units <N|auto>] [--ckpt-dir <dir>] [--max-slots 8] [--min-tokens 4096] [--restore-threads 5]
                       [--verify-restore[=true|false] | --no-verify-restore] [--password <secret>] [--open] [--report-out <json>]
                       (Note: --lan binds 0.0.0.0 with no password required and prints http://<lan-ip>:<port> for phones; both can also be toggled live in the Web UI.)
   bitlock --update       [--check] [--yes|-y]
   bitlock slice-safetensors --input <in.safetensors> --output <out.safetensors> --max-tensors <K>
   (Note: --mem-max is an alias for --max-memory; --threads auto uses <=80% CPU threads capped by RAM budget; BITLOCK_* env vars also honored.)
+
+>>> IMPORTANT: GPU COMPUTE UNITS (--compute-units <N|auto>  |  env: BITLOCK_COMPUTE_UNITS) <<<
+  Vulkan cannot query your GPU's Compute Unit (AMD CU / NVIDIA SM / Intel Xe-Core) count directly,
+  so BitLock falls back to an estimate (64 discrete / 16 integrated) unless set.
+  Look up your GPU's Compute Unit / SM / Xe-Core count and pass --compute-units <N> (1..=4096, or auto)
+  for optimal decode throughput — or update it live in the Web UI Settings drawer without unloading the model.
 
 DTYPE_DISABLE_FLAGS (also honors env BITLOCK_DISABLE_DTYPES and BITLOCK_ENABLE_DTYPES):
   --disable-fp4  --disable-int4  --disable-sparse-int4  --disable-dense-int4
@@ -120,6 +128,8 @@ pub struct CommonFlags {
     pub mem_max: String,
     pub vram_max: String,
     pub threads: Option<usize>,
+    /// Explicit `--compute-units <N|auto>` override (`None` = unspecified, `Some(None)` = `auto`, `Some(Some(n))` = custom).
+    pub compute_units: Option<Option<u32>>,
     pub target_arch: Option<String>,
     pub bitwise_strict: bool,
     explicit_bitwise_strict: bool,
@@ -171,6 +181,11 @@ impl CommonFlags {
         }
         if let Some(t) = cfg.threads {
             self.threads = Some(t);
+        }
+        if let Some(ref cu_str) = cfg.compute_units {
+            let parsed = parse_compute_units_spec(cu_str)
+                .map_err(|e| format!("{} in config YAML compute_units", e))?;
+            self.compute_units = Some(parsed);
         }
         if let Some(ref r) = cfg.report_out {
             self.report_out = Some(r.clone());
@@ -233,6 +248,10 @@ impl CommonFlags {
         }
         if let Some(val) = flag.strip_prefix("--threads=") {
             self.threads = parse_threads_spec(val)?;
+            return Ok(true);
+        }
+        if let Some(val) = flag.strip_prefix("--compute-units=") {
+            self.compute_units = Some(parse_compute_units_spec(val)?);
             return Ok(true);
         }
         if let Some(val) = flag.strip_prefix("--disable-dtypes=") {
@@ -305,6 +324,13 @@ impl CommonFlags {
                 *i += 1;
                 let v = rest.get(*i).ok_or("missing --threads value")?;
                 self.threads = parse_threads_spec(v)?;
+            }
+            "--compute-units" => {
+                *i += 1;
+                let v = rest
+                    .get(*i)
+                    .ok_or("missing --compute-units value (expected <N|auto>)")?;
+                self.compute_units = Some(parse_compute_units_spec(v)?);
             }
             "--bitwise-strict" => {
                 self.bitwise_strict = true;
@@ -440,6 +466,13 @@ impl CommonFlags {
             let s = t.to_string();
             env::set_var("BITLOCK_THREADS", &s);
         }
+        if let Some(cu_opt) = self.compute_units {
+            set_vulkan_compute_units_override(cu_opt);
+            match cu_opt {
+                Some(n) => env::set_var("BITLOCK_COMPUTE_UNITS", n.to_string()),
+                None => env::set_var("BITLOCK_COMPUTE_UNITS", "auto"),
+            }
+        }
     }
 }
 
@@ -491,4 +524,41 @@ pub fn emit_json(
         println!("{}", txt);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_flags_parse_compute_units_and_yaml_precedence() {
+        let yaml = crate::cli::yaml_config::parse_yaml_str("compute_units: 84\n")
+            .expect("parse YAML compute_units");
+        let mut flags = CommonFlags::new();
+        flags.apply_yaml(&yaml).expect("apply YAML compute_units");
+        assert_eq!(flags.compute_units, Some(Some(84)));
+
+        // CLI `--compute-units auto` overrides YAML `84`.
+        let args = vec!["--compute-units".to_string(), "auto".to_string()];
+        let mut idx = 0;
+        assert!(flags.try_consume(&args[0], &args, &mut idx).unwrap());
+        assert_eq!(idx, 1);
+        assert_eq!(flags.compute_units, Some(None));
+
+        // `--compute-units=128` form overrides again.
+        let eq_args = vec!["--compute-units=128".to_string()];
+        let mut eq_idx = 0;
+        assert!(flags
+            .try_consume(&eq_args[0], &eq_args, &mut eq_idx)
+            .unwrap());
+        assert_eq!(eq_idx, 0);
+        assert_eq!(flags.compute_units, Some(Some(128)));
+
+        // Out-of-range and non-numeric values are rejected.
+        let bad_args = vec!["--compute-units=99999".to_string()];
+        let mut bad_idx = 0;
+        assert!(flags
+            .try_consume(&bad_args[0], &bad_args, &mut bad_idx)
+            .is_err());
+    }
 }

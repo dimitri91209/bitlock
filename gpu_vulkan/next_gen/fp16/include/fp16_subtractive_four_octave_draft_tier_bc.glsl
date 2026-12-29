@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// Universal Vulkan 1.3+ Subgroup-Agnostic Tier B/C N = 1 Draft GEMV Body for Format 10
-//   (`SubtractiveSevenOctave`, S in {8, 16, 32, 64}, lx in {64, 128, 256}, 0 OpTypeFloat, 0 OpUDiv)
-//   Used by: gpu_vulkan/next_gen/gemv/gemv_bf16_draft_subtractive_seven_octave_sdot.comp (Tier B OpSDot)
-//            gpu_vulkan/next_gen/gemv/gemv_bf16_draft_subtractive_seven_octave_swar.comp (Tier C Core-1.3 SWAR)
+// Universal Vulkan 1.3+ Subgroup-Agnostic Tier B/C N = 1 Draft GEMV Body for Format 11
+//   (`Fp16SubtractiveFourOctave`, S in {8, 16, 32, 64}, lx in {64, 128, 256}, 0 OpTypeFloat, 0 OpUDiv)
+//   Used by: gpu_vulkan/next_gen/fp16/tier_b_sdot/gemv/gemv_fp16_draft_subtractive_four_octave_sdot.comp (Tier B OpSDot)
+//            gpu_vulkan/next_gen/fp16/tier_c_core13/gemv/gemv_fp16_draft_subtractive_four_octave_core13.comp (Tier C Core-1.3 SWAR)
 //   Calls:   subtractive_seven_octave_abi.glsl, sticky_i64_uvec2.glsl,
-//            draft_bfp30_merge.glsl, subtractive_radix128_common.glsl
+//            draft_bfp30_merge.glsl, fp16_subtractive_four_octave_common.glsl
 //   Proofs:  proofs/BitLock/NextGenSubtractiveRadix128.lean,
 //            proofs/BitLock/NextGenSubtractiveSevenOctaveSpec.lean,
 //            proofs/BitLock/VulkanPortableRuntime.lean
 //   Architecture (Core Rules 2, 4, 14, 16):
 //     - Single canonical Draft GEMV body parameterized strictly by `SUBTRACTIVE_DOT4_I8(packed_a, packed_b)`:
-//       `_sdot.comp` uses hardware `dotPacked4x8EXT`; `_swar.comp` uses Core-1.3 `packed_4x8_signed_dot_alu`
+//       `_sdot.comp` uses hardware `dotPacked4x8EXT`; `_core13.comp` uses Core-1.3 `packed_4x8_signed_dot_alu`
 //       with 0 `GL_EXT_integer_dot_product` extension requirement.
 //     - Virtual 32-lane worker groups (`num_vgroups = gl_WorkGroupSize.x >> 5u` in {2, 4, 8} across
 //       lx in {64, 128, 256}) mirror the exact Wave32 super-block partition and balanced `draft_bfp30_merge`
@@ -42,6 +42,7 @@ shared int  smem_exp2[8u * 16u];
 shared uint smem_act_b0_hi[8u * 16u];
 shared uint smem_esc_bits[8u * 32u];
 shared int  smem_half_dot[8u * 16u];
+shared int  smem_raw_exp_max[32u];
 
 // Return low `count_0_to_8` nibbles mask (0x00000000u for 0, 0xFFFFFFFFu for >= 8; UB-free).
 uint draft_tier_bc_nibble_count_mask(uint count_0_to_8) {
@@ -66,7 +67,7 @@ uint draft_tier_bc_pack_even_bits_16(uint even_bits) {
     return (packed | (packed >> 8u)) & 0x0000FFFFu;
 }
 
-void main() {
+void run_fp16_draft_tier_bc() {
     uint row_tile_idx = gl_WorkGroupID.x;
     uint slice_idx    = gl_WorkGroupID.y;
     uint token_idx    = gl_WorkGroupID.z;
@@ -83,6 +84,7 @@ void main() {
 
     bool is_split_k           = (pc.flags & PC_FLAG_IS_SPLIT_K_PASS1) != 0u;
     bool is_fp32_out          = (pc_out_dtype() == DTYPE_FP32);
+    bool is_raw_fp16_act      = (flags_act_layout_mode(pc.flags) == PC_ACT_LAYOUT_MODE_RAW_FP16);
     bool has_non_primary_mode = (pc.flags & PC_FLAG_SUBTRACTIVE_HAS_NON_PRIMARY_MODES) != 0u;
     bool has_ragged_zero_pad  = (pc.flags & PC_FLAG_SUBTRACTIVE_RAGGED_ZERO_PAD) != 0u;
     uint blk_start            = is_split_k ? (slice_idx * pc.split_k_tiles_per_slice) : 0u;
@@ -113,6 +115,7 @@ void main() {
     }
 
     uint tile_row_base         = expert_tile_base + row_tile_idx * pc.num_blk64;
+    uint raw_act_tok_base      = act_token_idx * ((pc.K + 1u) >> 1u);
     uint row_limit             = min(16u, pc.M - (row_tile_idx << 4u));
     uint anchor_words_per_band = (has_ragged_zero_pad && row_limit < 16u) ? ((row_limit + 3u) >> 2u) : 4u;
     uint act_quad_base         = k_half_idx << 3u;
@@ -181,14 +184,20 @@ void main() {
             uint cur_tile_off   = 0u;
             uint header_words   = (blk_off == 0u) ? superblock_header_words : 0u;
             if (blk_active) {
-                uint act_blk_idx    = act_token_idx * pc.num_blk64 + blk_idx;
-                act_b0_base         = act_blk_idx * B0_BLK_STRIDE_U32;
-                uint act_word_flags = activation_buf.data[act_b0_base + B0_OFF_HDR_U32 + 1u];
-                if ((act_word_flags & ACT_FLAG_IS_ALL_ZERO) != 0u) {
-                    blk_active = false;
+                if (is_raw_fp16_act) {
+                    act_b0_base = raw_act_tok_base + (blk_idx << 5u);
                 } else {
-                    act_block_exp2    = int(activation_buf.data[act_b0_base + B0_OFF_HDR_U32 + 0u]);
-                    cur_tile_off      = primary_weight_buf.data[pc.buf1_tile_off_u32 + tile_row_base + blk_idx];
+                    uint act_blk_idx    = act_token_idx * pc.num_blk64 + blk_idx;
+                    act_b0_base         = act_blk_idx * B0_BLK_STRIDE_U32;
+                    uint act_word_flags = activation_buf.data[act_b0_base + B0_OFF_HDR_U32 + 1u];
+                    if ((act_word_flags & ACT_FLAG_IS_ALL_ZERO) != 0u) {
+                        blk_active = false;
+                    } else {
+                        act_block_exp2 = int(activation_buf.data[act_b0_base + B0_OFF_HDR_U32 + 0u]);
+                    }
+                }
+                if (blk_active) {
+                    cur_tile_off       = primary_weight_buf.data[pc.buf1_tile_off_u32 + tile_row_base + blk_idx];
                     uint next_tile_off = primary_weight_buf.data[pc.buf1_tile_off_u32 + tile_row_base + blk_idx + 1u];
                     if (cur_tile_off + header_words >= next_tile_off) {
                         blk_active = false;
@@ -196,7 +205,67 @@ void main() {
                 }
             }
 
-            if (blk_active && lane32 < 16u) {
+            // Inline raw FP16 B0_HI slicing (WG-uniform barrier safe across S in {8, 16, 32, 64}).
+            int  raw_e0 = -1000000, raw_e1 = -1000000;
+            uint raw_m0 = 0u, raw_m1 = 0u;
+            uint raw_s0 = 0u, raw_s1 = 0u;
+            if (blk_active && is_raw_fp16_act) {
+                uint col0 = (blk_idx << 6u) + (lane32 << 1u);
+                uint pair = (col0 < pc.K) ? activation_buf.data[act_b0_base + lane32] : 0u;
+                uint h0   = pair & 0xFFFFu;
+                uint h1   = ((col0 + 1u) < pc.K) ? (pair >> 16u) : 0u;
+                raw_s0    = h0 >> 15u;
+                raw_s1    = h1 >> 15u;
+                if ((h0 & 0x7FFFu) != 0u && ((h0 >> 10u) & 31u) != 31u) normalize_finite_nonzero_fp16(h0, raw_e0, raw_m0);
+                if ((h1 & 0x7FFFu) != 0u && ((h1 >> 10u) & 31u) != 31u) normalize_finite_nonzero_fp16(h1, raw_e1, raw_m1);
+            }
+            if (is_raw_fp16_act) {
+                int lmax = max(raw_e0, raw_e1);
+                if (SPEC_SG_SIZE == 32u) {
+                    if (blk_active) lmax = subgroupMax(lmax);
+                } else if (SPEC_SG_SIZE == 64u && gl_SubgroupSize >= 32u) {
+                    // Per-32-lane virtual-group max without crossing the 32-lane boundary.
+                    lmax = max(lmax, subgroupShuffleXor(lmax, 16u));
+                    lmax = max(lmax, subgroupShuffleXor(lmax, 8u));
+                    lmax = max(lmax, subgroupShuffleXor(lmax, 4u));
+                    lmax = max(lmax, subgroupShuffleXor(lmax, 2u));
+                    lmax = max(lmax, subgroupShuffleXor(lmax, 1u));
+                } else {
+                    int sg_m = subgroupMax(lmax);
+                    if (subgroupElect()) smem_raw_exp_max[gl_SubgroupID] = sg_m;
+                    barrier();
+                    uint sg_per_vg = 32u / SPEC_SG_SIZE;
+                    uint sg_base   = vgroup_id * sg_per_vg;
+                    lmax = -1000000;
+                    [[dont_unroll]] for (uint si = 0u; si < sg_per_vg; ++si) {
+                        lmax = max(lmax, smem_raw_exp_max[sg_base + si]);
+                    }
+                }
+                if (blk_active) {
+                    if (lmax == -1000000) {
+                        blk_active = false;
+                    } else {
+                        act_block_exp2 = lmax;
+                        int d0 = lmax - raw_e0;
+                        int d1 = lmax - raw_e1;
+                        int b0 = 0, b1 = 0;
+                        if (raw_m0 != 0u && d0 >= 0 && d0 <= 6) {
+                            int sm0 = -int(raw_s0);
+                            b0 = (int(raw_m0 >> uint(d0 + 4)) ^ sm0) - sm0;
+                        }
+                        if (raw_m1 != 0u && d1 >= 0 && d1 <= 6) {
+                            int sm1 = -int(raw_s1);
+                            b1 = (int(raw_m1 >> uint(d1 + 4)) ^ sm1) - sm1;
+                        }
+                        uint p_pair = (uint(b0) & 0xFFu) | ((uint(b1) & 0xFFu) << 8u);
+                        uint p_nbr  = subgroupShuffleXor(p_pair, 1u);
+                        if ((lane32 & 1u) == 0u) {
+                            smem_act_b0_hi[act_lds_base + (lane32 >> 1u)] = p_pair | (p_nbr << 16u);
+                        }
+                    }
+                }
+                if (SPEC_SG_SIZE < 32u) barrier();
+            } else if (blk_active && lane32 < 16u) {
                 smem_act_b0_hi[act_lds_base + lane32] = activation_buf.data[act_b0_base + B0_OFF_HI_U32 + lane32];
             }
 

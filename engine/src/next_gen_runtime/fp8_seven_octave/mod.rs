@@ -10,13 +10,15 @@
 //! Used by: `crate::next_gen_runtime::{dispatch_matrix, transformer_runner}`.
 //! Calls: `crate::next_gen_runtime::{abi, buffer_arena, dispatch_matrix, vulkan_context}`.
 
+use crate::next_gen_runtime::subtractive_seven_octave::clamp_subtractive_wg_size;
 use crate::next_gen_runtime::abi::{
     FormatId, NextGenDtype, NextGenLayoutKind, PC_FLAG_HAS_BIAS, PC_FLAG_IS_MODE_A_DRAFT,
-    PC_FLAG_IS_SPLIT_K_PASS1,
+    PC_FLAG_IS_SPLIT_K_PASS1, PC_FLAG_KULISCH_SLOT_1,
 };
 use crate::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
 use crate::next_gen_runtime::dispatch_matrix::{
-    ctx_has_coop_mat, ctx_has_int_dot, MatrixDispatchScratch,
+    ctx_has_coop_mat, ctx_has_int_dot, record_batched_kulisch_indirects, KulischLaneLease,
+    MatrixDispatchScratch, KULISCH_COLD_LANES,
 };
 use crate::next_gen_runtime::vulkan_context::{
     BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
@@ -113,13 +115,17 @@ pub fn record_fp8_seven_octave_draft_n1(
     let raw_act_token_stride_u32 = orig_k.div_ceil(2);
 
     let has_int_dot = ctx_has_int_dot(ctx);
-    let use_wave32_fast = ctx.base_spec.subgroup_size == 32 && has_int_dot;
-    let (shader_name, wg_x) = if use_wave32_fast {
-        ("gemv_fp8_draft_seven_octave", 128u32)
-    } else if has_int_dot {
-        ("gemv_fp8_draft_seven_octave_sdot", 128u32.min(ctx.profile.default_local_size_x.max(64)))
+    let num_cus = ctx.estimated_compute_units().max(1);
+    let desired_wg_x = if num_m_tiles < num_cus.saturating_mul(4) && num_blk64 >= 16 {
+        256u32
     } else {
-        ("gemv_fp8_draft_seven_octave_swar", 128u32.min(ctx.profile.default_local_size_x.max(64)))
+        128u32
+    };
+    let wg_x = desired_wg_x.min(ctx.profile.default_local_size_x.max(64));
+    let shader_name = if has_int_dot {
+        "gemv_fp8_draft_seven_octave_sdot"
+    } else {
+        "gemv_fp8_draft_seven_octave_core13"
     };
 
     let mut flags = pack_fp8_flags(
@@ -197,6 +203,47 @@ pub fn record_fp8_seven_octave_draft_n1(
 }
 
 
+struct PendingFp8DenseCold {
+    weight_buf1: BufferBinding,
+    weight_buf2: BufferBinding,
+    input_act: BufferBinding,
+    bias_binding: BufferBinding,
+    output_buf: BufferBinding,
+    push_constants: Fp8SevenOctavePushConstants,
+    kulisch_lane: KulischLaneLease,
+}
+
+/// Dispatch one or more `epilogue_fp8_kulisch_cold_seven_octave_core13` (`LayoutB`, `WG=64`)
+/// indirect failovers sharing a single `compute_to_indirect` and `compute_and_indirect_read_to_compute`
+/// barrier pair.
+fn record_fp8_dense_cold_indirects(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    pending_items: &[PendingFp8DenseCold],
+) -> Result<(), String> {
+    let cold_pipe = ctx.load_pipeline(
+        "epilogue_fp8_kulisch_cold_seven_octave_core13",
+        NextGenLayoutKind::LayoutB,
+        Some(clamp_subtractive_wg_size(ctx, 64)),
+    )?;
+    record_batched_kulisch_indirects(rec, pending_items, true, |rec, item| {
+        rec.dispatch_indirect_raw_pc(
+            &cold_pipe,
+            &[
+                item.weight_buf1,
+                item.weight_buf2,
+                item.input_act,
+                item.bias_binding,
+                item.output_buf,
+                item.kulisch_lane.worklist_binding,
+            ],
+            bytemuck::bytes_of(&item.push_constants),
+            item.kulisch_lane.indirect_buffer,
+            item.kulisch_lane.indirect_offset,
+        )
+    })
+}
+
 /// Concurrent sibling dispatcher for QKV and Gate+Up FP8 projections sharing one `input_act`:
 /// eliminates 66 serial `compute_barrier()`s per token in Draft & Exact `N = 1`, and shares
 /// a single Stage-A pre-slice across all siblings in Verify `N >= 2`.
@@ -219,13 +266,31 @@ pub fn record_fp8_seven_octave_siblings(
     // Case 1: Mode-A Draft (N = 1) — dispatch all siblings concurrently with 1 trailing barrier!
     if is_mode_a_draft && n_tokens == 1 {
         let has_int_dot = ctx_has_int_dot(ctx);
-        let use_wave32_fast = ctx.base_spec.subgroup_size == 32 && has_int_dot;
-        let (shader_name, wg_x) = if use_wave32_fast {
-            ("gemv_fp8_draft_seven_octave", 128u32)
-        } else if has_int_dot {
-            ("gemv_fp8_draft_seven_octave_sdot", 128u32.min(ctx.profile.default_local_size_x.max(64)))
+        let num_cus = ctx.estimated_compute_units().max(1);
+        let (sum_num_m_tiles, min_blk64) =
+            siblings.iter().fold((0u32, u32::MAX), |(m_sum, k_min), &(w, _, _)| {
+                match w.buf1_header.as_ref() {
+                    Some(h) => (
+                        m_sum.saturating_add(h.orig_m.div_ceil(16)),
+                        k_min.min(h.orig_k.div_ceil(64)),
+                    ),
+                    None => (m_sum, 0),
+                }
+            });
+        let desired_wg_x = if sum_num_m_tiles < num_cus.saturating_mul(4) && min_blk64 >= 16 {
+            256u32
         } else {
-            ("gemv_fp8_draft_seven_octave_swar", 128u32.min(ctx.profile.default_local_size_x.max(64)))
+            128u32
+        };
+        let wg_x = desired_wg_x.min(ctx.profile.default_local_size_x.max(64));
+        let all_have_buf2 = siblings
+            .iter()
+            .all(|&(w, _, _)| w.weight_buf2.is_some() && w.buf2_header.is_some());
+        let use_sdot_draft = has_int_dot && all_have_buf2;
+        let shader_name = if use_sdot_draft {
+            "gemv_fp8_draft_seven_octave_sdot"
+        } else {
+            "gemv_fp8_draft_seven_octave_core13"
         };
         let pipe = ctx.load_pipeline(shader_name, NextGenLayoutKind::LayoutB, Some(wg_x))?;
         for &(weight, bias_opt, output) in siblings {
@@ -252,13 +317,21 @@ pub fn record_fp8_seven_octave_siblings(
                 }
                 None => dummy_binding,
             };
-            let buf2_binding = weight
-                .weight_buf2
-                .as_ref()
-                .map(|b| BufferBinding::whole(b))
-                .unwrap_or(dummy_binding);
-            let hdr2_tile_off = weight.buf2_header.map(|h| h.tile_off_word_off).unwrap_or(0);
-            let hdr2_tiles_data = weight.buf2_header.map(|h| h.tiles_data_word_off).unwrap_or(0);
+            let (buf2_binding, hdr2_tile_off, hdr2_tiles_data) = if use_sdot_draft {
+                let buf2 = weight.weight_buf2.as_ref().ok_or_else(|| {
+                    format!("{}: missing Fp8SevenOctave weight_buf2", weight.logical_name)
+                })?;
+                let hdr2 = weight.buf2_header.ok_or_else(|| {
+                    format!("{}: missing Fp8SevenOctave Buffer2Header", weight.logical_name)
+                })?;
+                (
+                    BufferBinding::whole(buf2),
+                    hdr2.tile_off_word_off,
+                    hdr2.tiles_data_word_off,
+                )
+            } else {
+                (dummy_binding, 0, 0)
+            };
             let pc = Fp8SevenOctavePushConstants {
                 m: orig_m,
                 n: 1,
@@ -309,91 +382,144 @@ pub fn record_fp8_seven_octave_siblings(
         return Ok(());
     }
 
-    // Case 2: Exact N = 1 (Wave32 + OpSDot) — dispatch all siblings concurrently with 1 trailing barrier!
-    if !is_mode_a_draft && n_tokens == 1 && ctx.base_spec.subgroup_size == 32 && ctx_has_int_dot(ctx) {
-        let exact_pipe =
-            ctx.load_pipeline("gemv_fp8_exact_n1", NextGenLayoutKind::LayoutB, Some(256))?;
-        for &(weight, bias_opt, output) in siblings {
-            let hdr1 = weight.buf1_header.ok_or_else(|| {
-                format!("{}: missing Fp8SevenOctave Buffer1Header", weight.logical_name)
-            })?;
-            let hdr2 = weight.buf2_header.ok_or_else(|| {
-                format!("{}: missing Fp8SevenOctave Buffer2Header", weight.logical_name)
-            })?;
-            let buf2 = weight.weight_buf2.as_ref().ok_or_else(|| {
-                format!("{}: missing Fp8SevenOctave weight_buf2", weight.logical_name)
-            })?;
-            let orig_m = hdr1.orig_m;
-            let orig_k = hdr1.orig_k;
-            let num_m_tiles = orig_m.div_ceil(16);
-            let num_blk64 = orig_k.div_ceil(64);
-            let out_row_stride_u32 = match out_dtype {
-                NextGenDtype::Fp32 => orig_m,
-                _ => orig_m.div_ceil(2),
-            };
-            let mut exact_flags = pack_fp8_flags(
-                out_dtype,
-                NextGenDtype::Bf16,
-                FormatId::Fp8E4M3SevenOctaveSplitDraft,
-            );
-            let bias_binding = match bias_opt {
-                Some(b) => {
-                    exact_flags |= PC_FLAG_HAS_BIAS;
-                    b
-                }
-                None => dummy_binding,
-            };
-            let exact_pc = Fp8SevenOctavePushConstants {
-                m: orig_m,
-                n: 1,
-                k: orig_k,
-                num_blk64,
-                flags: exact_flags,
-                split_k_slices: 1,
-                split_k_tiles_per_slice: num_blk64,
-                num_experts_or_survivors: 1,
-                buf1_tiles_data_u32: hdr1.tiles_data_word_off,
-                buf2_tile_off_u32: hdr2.tile_off_word_off,
-                buf2_tiles_data_u32: hdr2.tiles_data_word_off,
-                weight_scale_bf16_u32: fp8_weight_scale_bf16_u32(weight),
-                act_sliced_base_u32: 0,
-                act_raw_bf16_base_u32: 0,
-                out_row_stride_u32,
-                bias_word_offset: 0,
-                num_m_tiles,
-                recip_num_blk64_mul: 0,
-                recip_num_blk64_shift: 0,
-                token_offset: 0,
-                aux_word_offset: 0,
-                moe_expert_desc_u32: 0,
-                split_k_output_stride_u32: 0,
-                extra_control_flags: 0,
-                raw_act_token_stride_u32: orig_k.div_ceil(2),
-                sliced_act_token_stride_u32: 0,
-                layer_debug_tag: 0,
-                unused_zero_guard: 0,
-            };
-            rec.dispatch_raw_pc(
-                &exact_pipe,
-                &[
-                    BufferBinding::whole(&weight.weight_buf1),
-                    BufferBinding::whole(buf2),
+    // Case 2: Exact N = 1 (Universal OpSDot across S in {8, 16, 32, 64}) — batch siblings in chunks
+    // of `KULISCH_COLD_LANES` with 1 batched `compute_to_indirect` + cold indirects +
+    // `compute_and_indirect_read_to_compute` per chunk!
+    if !is_mode_a_draft && n_tokens == 1 && ctx_has_int_dot(ctx) {
+        let exact_wg_x = 256u32.min(ctx.profile.default_local_size_x.max(64));
+        let exact_pipe = ctx.load_pipeline(
+            "gemv_fp8_exact_n1_sdot",
+            NextGenLayoutKind::LayoutE,
+            Some(exact_wg_x),
+        )?;
+        for chunk in siblings.chunks(KULISCH_COLD_LANES) {
+            let mut pending_cold = Vec::with_capacity(chunk.len());
+            for (lane_index, &(weight, bias_opt, output)) in chunk.iter().enumerate() {
+                let hdr1 = weight.buf1_header.ok_or_else(|| {
+                    format!("{}: missing Fp8SevenOctave Buffer1Header", weight.logical_name)
+                })?;
+                let hdr2 = weight.buf2_header.ok_or_else(|| {
+                    format!("{}: missing Fp8SevenOctave Buffer2Header", weight.logical_name)
+                })?;
+                let buf2 = weight.weight_buf2.as_ref().ok_or_else(|| {
+                    format!("{}: missing Fp8SevenOctave weight_buf2", weight.logical_name)
+                })?;
+                let orig_m = hdr1.orig_m;
+                let orig_k = hdr1.orig_k;
+                let num_m_tiles = orig_m.div_ceil(16);
+                let num_blk64 = orig_k.div_ceil(64);
+                let out_row_stride_u32 = match out_dtype {
+                    NextGenDtype::Fp32 => orig_m,
+                    _ => orig_m.div_ceil(2),
+                };
+                let kulisch_lane = scratch.lease_kulisch_lane(lane_index);
+                let mut exact_flags = pack_fp8_flags(
+                    out_dtype,
+                    NextGenDtype::Bf16,
+                    FormatId::Fp8E4M3SevenOctaveSplitDraft,
+                ) | kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
+                let bias_binding = match bias_opt {
+                    Some(b) => {
+                        exact_flags |= PC_FLAG_HAS_BIAS;
+                        b
+                    }
+                    None => dummy_binding,
+                };
+                let exact_pc = Fp8SevenOctavePushConstants {
+                    m: orig_m,
+                    n: 1,
+                    k: orig_k,
+                    num_blk64,
+                    flags: exact_flags,
+                    split_k_slices: 1,
+                    split_k_tiles_per_slice: num_blk64,
+                    num_experts_or_survivors: 1,
+                    buf1_tiles_data_u32: hdr1.tiles_data_word_off,
+                    buf2_tile_off_u32: hdr2.tile_off_word_off,
+                    buf2_tiles_data_u32: hdr2.tiles_data_word_off,
+                    weight_scale_bf16_u32: fp8_weight_scale_bf16_u32(weight),
+                    act_sliced_base_u32: 0,
+                    act_raw_bf16_base_u32: 0,
+                    out_row_stride_u32,
+                    bias_word_offset: 0,
+                    num_m_tiles,
+                    recip_num_blk64_mul: 0,
+                    recip_num_blk64_shift: 0,
+                    token_offset: 0,
+                    aux_word_offset: 0,
+                    moe_expert_desc_u32: 0,
+                    split_k_output_stride_u32: 0,
+                    extra_control_flags: 0,
+                    raw_act_token_stride_u32: orig_k.div_ceil(2),
+                    sliced_act_token_stride_u32: 0,
+                    layer_debug_tag: 0,
+                    unused_zero_guard: 0,
+                };
+                let weight_buf1 = BufferBinding::whole(&weight.weight_buf1);
+                let weight_buf2 = BufferBinding::whole(buf2);
+                rec.dispatch_raw_pc(
+                    &exact_pipe,
+                    &[
+                        weight_buf1,
+                        weight_buf2,
+                        input_act,
+                        bias_binding,
+                        output,
+                        dummy_binding,
+                        kulisch_lane.producer_binding,
+                    ],
+                    bytemuck::bytes_of(&exact_pc),
+                    num_m_tiles,
+                    1,
+                    1,
+                )?;
+                pending_cold.push(PendingFp8DenseCold {
+                    weight_buf1,
+                    weight_buf2,
                     input_act,
                     bias_binding,
-                    output,
-                    dummy_binding,
-                ],
-                bytemuck::bytes_of(&exact_pc),
-                num_m_tiles,
-                1,
-                1,
-            )?;
+                    output_buf: output,
+                    push_constants: exact_pc,
+                    kulisch_lane,
+                });
+            }
+            record_fp8_dense_cold_indirects(ctx, rec, &pending_cold)?;
         }
-        rec.compute_barrier();
         return Ok(());
     }
 
     // Case 3: Verify N >= 2 — share ONE Stage-A pre-slice across all siblings sharing `input_act`!
+    // Pairwise-disjoint output-buffer guard: if any two siblings alias the same output range,
+    // fall back cleanly to serial Verify.
+    let outputs_disjoint = {
+        let mut ok = true;
+        for i in 0..siblings.len() {
+            let a = siblings[i].2;
+            let a_end = a.offset.saturating_add(a.range);
+            for j in (i + 1)..siblings.len() {
+                let b = siblings[j].2;
+                let b_end = b.offset.saturating_add(b.range);
+                if a.buffer == b.buffer && a.offset < b_end && b.offset < a_end {
+                    ok = false;
+                }
+            }
+        }
+        ok
+    };
+    if !outputs_disjoint {
+        for &(w, bias_opt, out) in siblings {
+            let b = bias_opt.map(|bb| (bb, 0u32));
+            let stride = match out_dtype {
+                NextGenDtype::Fp32 => w.buf1_header.map(|h| h.orig_m).unwrap_or(0),
+                _ => w.buf1_header.map(|h| h.orig_m.div_ceil(2)).unwrap_or(0),
+            };
+            record_fp8_seven_octave_verify(
+                ctx, rec, scratch, w, input_act, b, out, n_tokens, 0, stride, out_dtype,
+            )?;
+        }
+        return Ok(());
+    }
+
     let first_hdr1 = siblings[0].0.buf1_header.ok_or_else(|| {
         format!("{}: missing Fp8SevenOctave Buffer1Header", siblings[0].0.logical_name)
     })?;
@@ -408,7 +534,7 @@ pub fn record_fp8_seven_octave_siblings(
         ));
     }
     let stage_a_pipe = ctx.load_pipeline(
-        "act_preslice_fp8_bf16_verify",
+        "stage_a_fp8_activation_preslice_bf16_verify_core13",
         NextGenLayoutKind::LayoutA,
         Some(64),
     )?;
@@ -462,151 +588,320 @@ pub fn record_fp8_seven_octave_siblings(
     rec.compute_barrier();
     scratch.clear_stage_a_cache();
 
-    let use_coop =
-        n_tokens > 32 && ctx_has_coop_mat(ctx) && matches!(ctx.base_spec.subgroup_size, 16 | 32 | 64);
-    let num_token_tiles = n_tokens.div_ceil(16);
-    for &(weight, bias_opt, output) in siblings {
-        let hdr1 = weight.buf1_header.ok_or_else(|| {
-            format!("{}: missing Fp8SevenOctave Buffer1Header", weight.logical_name)
-        })?;
-        let hdr2 = weight.buf2_header.ok_or_else(|| {
-            format!("{}: missing Fp8SevenOctave Buffer2Header", weight.logical_name)
-        })?;
-        let buf2 = weight.weight_buf2.as_ref().ok_or_else(|| {
-            format!("{}: missing Fp8SevenOctave weight_buf2", weight.logical_name)
-        })?;
-        let orig_m = hdr1.orig_m;
-        let orig_k = hdr1.orig_k;
-        let num_m_tiles = orig_m.div_ceil(16);
-        let num_blk64 = orig_k.div_ceil(64);
-        let out_row_stride_u32 = match out_dtype {
-            NextGenDtype::Fp32 => orig_m,
-            _ => orig_m.div_ceil(2),
-        };
-        let (verify_shader, wg_x, grid_x) = if use_coop {
-            let coop_wg_x = if ctx.base_spec.subgroup_size == 32 { 64u32 } else { 256u32 };
-            let active_sg = (coop_wg_x / ctx.base_spec.subgroup_size).min(8).max(1);
-            ("gemm_fp8_seven_octave_verify_coop", coop_wg_x, num_m_tiles.div_ceil(active_sg))
-        } else if ctx_has_int_dot(ctx) {
-            ("gemm_fp8_seven_octave_verify_sdot", 256u32, num_m_tiles)
+    // Unlock de-uberized Split-K CoopMat (`n4/n8/n16`, `row_deep_72`, `LDS=9,216 B`) across N >= 4.
+    // Whenever a sibling falls back to `desired_slices == 1` (`!is_split_k`), dispatch the full
+    // `gemm_fp8_seven_octave_verify_coop` pipeline (never a Split-K-only shader with slices == 1).
+    let use_coop = n_tokens >= 4
+        && ctx_has_coop_mat(ctx)
+        && matches!(ctx.base_spec.subgroup_size, 16 | 32 | 64);
+    let (max_tok, coop_splitk_shader) = if use_coop {
+        if n_tokens <= 4 {
+            (4u32, "gemm_fp8_seven_octave_verify_splitk_n4_coop")
+        } else if n_tokens <= 8 {
+            (8u32, "gemm_fp8_seven_octave_verify_splitk_n8_coop")
         } else {
-            ("gemm_fp8_seven_octave_verify_swar", 256u32, num_m_tiles)
-        };
-        let per_slice_elems = (n_tokens as usize) * (orig_m as usize);
-        let max_slices_by_mem = if per_slice_elems > 0 {
-            (scratch.splitk_partials_buf.byte_len / (per_slice_elems * 16)).min(8) as u32
-        } else {
-            1
-        };
-        let desired_slices = if grid_x * num_token_tiles <= 384 && num_blk64 >= 16 {
-            4u32.min(num_blk64 / 4).min(max_slices_by_mem).max(1)
-        } else {
-            1u32
-        };
-        let is_split_k = desired_slices > 1;
-        let split_k_tiles_per_slice = num_blk64.div_ceil(desired_slices);
-        let split_k_output_stride_u32 = if is_split_k {
-            u32::try_from(per_slice_elems)
-                .map_err(|_| format!("FP8 split-K stride overflow: {}", per_slice_elems))?
-        } else {
-            0
-        };
-        let mut verify_flags = pack_fp8_flags(
-            out_dtype,
-            NextGenDtype::Bf16,
-            FormatId::Fp8E4M3SevenOctaveSplitDraft,
-        );
-        let bias_binding = match bias_opt {
-            Some(b) => {
-                verify_flags |= PC_FLAG_HAS_BIAS;
-                b
-            }
-            None => dummy_binding,
-        };
-        if is_split_k {
-            verify_flags |= PC_FLAG_IS_SPLIT_K_PASS1;
+            (16u32, "gemm_fp8_seven_octave_verify_splitk_n16_coop")
         }
-        let pass1_out_binding = if is_split_k {
-            BufferBinding::whole(&scratch.splitk_partials_buf)
+    } else {
+        (16u32, "gemm_fp8_seven_octave_verify_coop")
+    };
+    let num_token_tiles = n_tokens.div_ceil(max_tok);
+    let (verify_shader, wg_x, active_sg) = if use_coop {
+        // lx=128 keeps Wave32 LDS=9,216 B / VGPR=96 (no LDS occupancy cliff).
+        let coop_wg_x = clamp_subtractive_wg_size(ctx, 128).max(ctx.base_spec.subgroup_size);
+        let sg = (coop_wg_x / ctx.base_spec.subgroup_size).min(8).max(1);
+        (coop_splitk_shader, coop_wg_x, sg)
+    } else if ctx_has_int_dot(ctx) {
+        ("gemm_fp8_seven_octave_verify_sdot", 256u32, 1u32)
+    } else {
+        ("gemm_fp8_seven_octave_verify_core13", 256u32, 1u32)
+    };
+    let verify_pipe =
+        ctx.load_pipeline(verify_shader, NextGenLayoutKind::LayoutE, Some(wg_x))?;
+    let ep_pipe = ctx.load_pipeline(
+        "epilogue_fp8_splitk_rne_core13",
+        NextGenLayoutKind::LayoutA,
+        Some(256),
+    )?;
+    let num_cus = ctx.estimated_compute_units().max(1);
+    let fp8_splitk_wg_threshold = num_cus.saturating_mul(6);
+    let slice_align = (ctx.caps.min_storage_buffer_offset_alignment as usize).max(256);
+
+    // Sibling-group sum_grid_x prevents useless Split-K on gate+up while scaling Split-K=8..16 on narrow layers.
+    let sum_grid_x: u32 = siblings
+        .iter()
+        .filter_map(|&(w, _, _)| w.buf1_header.as_ref())
+        .map(|h| {
+            let m_tiles = h.orig_m.div_ceil(16);
+            if use_coop {
+                m_tiles.div_ceil(active_sg)
+            } else {
+                m_tiles
+            }
+        })
+        .sum();
+    let group_desired_slices = if sum_grid_x.saturating_mul(num_token_tiles)
+        <= fp8_splitk_wg_threshold
+        && shared_num_blk64 >= 16
+    {
+        if use_coop
+            && sum_grid_x.saturating_mul(num_token_tiles) <= num_cus
+            && shared_num_blk64 >= 16
+        {
+            16u32.min(shared_num_blk64 / 2).max(1)
+        } else if use_coop
+            && sum_grid_x.saturating_mul(num_token_tiles) <= num_cus.saturating_mul(2)
+            && shared_num_blk64 >= 32
+        {
+            8u32.min(shared_num_blk64 / 4).max(1)
         } else {
-            output
+            4u32.min(shared_num_blk64 / 4).max(1)
+        }
+    } else {
+        1u32
+    };
+
+    struct PendingSplitkEp {
+        partials_binding: BufferBinding,
+        bias_binding: BufferBinding,
+        output_buf: BufferBinding,
+        orig_m: u32,
+        ep_pc: Fp8SevenOctavePushConstants,
+        cold_item: PendingFp8DenseCold,
+    }
+    for chunk in siblings.chunks(KULISCH_COLD_LANES) {
+        let mut partials_cursor = 0usize;
+        let mut pending_splitk: Vec<PendingSplitkEp> = Vec::with_capacity(chunk.len());
+        let mut pending_direct: Vec<PendingFp8DenseCold> = Vec::with_capacity(chunk.len());
+
+        let flush_chunk = |pending_splitk: &mut Vec<PendingSplitkEp>,
+                           pending_direct: &mut Vec<PendingFp8DenseCold>,
+                           rec: &mut NextGenCommandRecorder<'_>|
+         -> Result<(), String> {
+            let mut all_cold: Vec<PendingFp8DenseCold> =
+                Vec::with_capacity(pending_splitk.len() + pending_direct.len());
+            if !pending_splitk.is_empty() {
+                rec.compute_barrier();
+                for ep in pending_splitk.drain(..) {
+                    rec.dispatch_raw_pc(
+                        &ep_pipe,
+                        &[
+                            ep.partials_binding,
+                            ep.bias_binding,
+                            ep.output_buf,
+                            ep.cold_item.kulisch_lane.producer_binding,
+                        ],
+                        bytemuck::bytes_of(&ep.ep_pc),
+                        ep.orig_m.div_ceil(256),
+                        n_tokens,
+                        1,
+                    )?;
+                    all_cold.push(ep.cold_item);
+                }
+            }
+            all_cold.append(pending_direct);
+            if !all_cold.is_empty() {
+                record_fp8_dense_cold_indirects(ctx, rec, &all_cold)?;
+            }
+            Ok(())
         };
-        let verify_pipe =
-            ctx.load_pipeline(verify_shader, NextGenLayoutKind::LayoutB, Some(wg_x))?;
-        let verify_pc = Fp8SevenOctavePushConstants {
-            m: orig_m,
-            n: n_tokens,
-            k: orig_k,
-            num_blk64,
-            flags: verify_flags,
-            split_k_slices: desired_slices,
-            split_k_tiles_per_slice,
-            num_experts_or_survivors: 1,
-            buf1_tiles_data_u32: hdr1.tiles_data_word_off,
-            buf2_tile_off_u32: hdr2.tile_off_word_off,
-            buf2_tiles_data_u32: hdr2.tiles_data_word_off,
-            weight_scale_bf16_u32: fp8_weight_scale_bf16_u32(weight),
-            act_sliced_base_u32: 0,
-            act_raw_bf16_base_u32: 0,
-            out_row_stride_u32,
-            bias_word_offset: 0,
-            num_m_tiles,
-            recip_num_blk64_mul: 0,
-            recip_num_blk64_shift: 0,
-            token_offset: 0,
-            aux_word_offset: 0,
-            moe_expert_desc_u32: 0,
-            split_k_output_stride_u32,
-            extra_control_flags: 0,
-            raw_act_token_stride_u32: shared_raw_stride,
-            sliced_act_token_stride_u32: num_blk64 * 52,
-            layer_debug_tag: 0,
-            unused_zero_guard: 0,
-        };
-        rec.dispatch_raw_pc(
-            &verify_pipe,
-            &[
-                BufferBinding::whole(&weight.weight_buf1),
-                BufferBinding::whole(buf2),
-                BufferBinding::whole(&scratch.sliced_act_buf),
-                input_act,
-                pass1_out_binding,
-                bias_binding,
-            ],
-            bytemuck::bytes_of(&verify_pc),
-            grid_x,
-            desired_slices,
-            num_token_tiles,
-        )?;
-        rec.compute_barrier();
-        if is_split_k {
-            let ep_pipe = ctx.load_pipeline(
-                "epilogue_fp8_splitk_rne",
-                NextGenLayoutKind::LayoutC,
-                Some(256),
-            )?;
+
+        for (lane_index, &(weight, bias_opt, output)) in chunk.iter().enumerate() {
+            let hdr1 = weight.buf1_header.ok_or_else(|| {
+                format!("{}: missing Fp8SevenOctave Buffer1Header", weight.logical_name)
+            })?;
+            let hdr2 = weight.buf2_header.ok_or_else(|| {
+                format!("{}: missing Fp8SevenOctave Buffer2Header", weight.logical_name)
+            })?;
+            let buf2 = weight.weight_buf2.as_ref().ok_or_else(|| {
+                format!("{}: missing Fp8SevenOctave weight_buf2", weight.logical_name)
+            })?;
+            let orig_m = hdr1.orig_m;
+            let orig_k = hdr1.orig_k;
+            let num_m_tiles = orig_m.div_ceil(16);
+            let num_blk64 = orig_k.div_ceil(64);
+            let grid_x = if use_coop {
+                num_m_tiles.div_ceil(active_sg)
+            } else {
+                num_m_tiles
+            };
+            let out_row_stride_u32 = match out_dtype {
+                NextGenDtype::Fp32 => orig_m,
+                _ => orig_m.div_ceil(2),
+            };
+            let per_slice_elems = (n_tokens as usize) * (orig_m as usize);
+            let max_slices_here = if per_slice_elems > 0 {
+                (scratch.splitk_partials_buf.byte_len / (per_slice_elems * 16)).min(16) as u32
+            } else {
+                1
+            };
+            let min_blks_per_slice = if use_coop && group_desired_slices > 8 { 2 } else { 4 };
+            let mut desired_slices = group_desired_slices
+                .min(num_blk64 / min_blks_per_slice)
+                .min(max_slices_here)
+                .max(1);
+            let mut partials_bytes = if desired_slices > 1 {
+                (per_slice_elems * (desired_slices as usize) * 16)
+                    .div_ceil(slice_align)
+                    .saturating_mul(slice_align)
+            } else {
+                0
+            };
+            if desired_slices > 1 && partials_bytes > scratch.splitk_partials_buf.byte_len {
+                desired_slices = desired_slices.saturating_sub(1).max(1);
+                partials_bytes = if desired_slices > 1 {
+                    (per_slice_elems * (desired_slices as usize) * 16)
+                        .div_ceil(slice_align)
+                        .saturating_mul(slice_align)
+                } else {
+                    0
+                };
+            }
+            if desired_slices > 1
+                && partials_cursor + partials_bytes > scratch.splitk_partials_buf.byte_len
+            {
+                // Flush in-flight siblings once so this sibling can claim a fresh slice from offset 0.
+                flush_chunk(&mut pending_splitk, &mut pending_direct, rec)?;
+                partials_cursor = 0;
+                if partials_bytes > scratch.splitk_partials_buf.byte_len {
+                    desired_slices = 1;
+                }
+            }
+            let is_split_k = desired_slices > 1;
+            let split_k_tiles_per_slice = num_blk64.div_ceil(desired_slices);
+            let split_k_output_stride_u32 = if is_split_k {
+                u32::try_from(per_slice_elems)
+                    .map_err(|_| format!("FP8 split-K stride overflow: {}", per_slice_elems))?
+            } else {
+                0
+            };
+
+            let mut verify_flags = pack_fp8_flags(
+                out_dtype,
+                NextGenDtype::Bf16,
+                FormatId::Fp8E4M3SevenOctaveSplitDraft,
+            );
+            let bias_binding = match bias_opt {
+                Some(b) => {
+                    verify_flags |= PC_FLAG_HAS_BIAS;
+                    b
+                }
+                None => dummy_binding,
+            };
+            // Every sibling in the chunk leases its own unique Kulisch lane (partner clear stays disjoint!).
+            let kulisch_lane = scratch.lease_kulisch_lane(lane_index);
+            let (pass1_out_binding, pass1_kulisch_binding, partials_binding_opt) = if is_split_k {
+                verify_flags |= PC_FLAG_IS_SPLIT_K_PASS1;
+                let slice_binding = BufferBinding::slice(
+                    &scratch.splitk_partials_buf,
+                    partials_cursor as u64,
+                    partials_bytes as u64,
+                );
+                partials_cursor += partials_bytes;
+                (slice_binding, dummy_binding, Some(slice_binding))
+            } else {
+                verify_flags |= kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
+                (output, kulisch_lane.producer_binding, None)
+            };
+            let verify_pc = Fp8SevenOctavePushConstants {
+                m: orig_m,
+                n: n_tokens,
+                k: orig_k,
+                num_blk64,
+                flags: verify_flags,
+                split_k_slices: desired_slices,
+                split_k_tiles_per_slice,
+                num_experts_or_survivors: 1,
+                buf1_tiles_data_u32: hdr1.tiles_data_word_off,
+                buf2_tile_off_u32: hdr2.tile_off_word_off,
+                buf2_tiles_data_u32: hdr2.tiles_data_word_off,
+                weight_scale_bf16_u32: fp8_weight_scale_bf16_u32(weight),
+                act_sliced_base_u32: 0,
+                act_raw_bf16_base_u32: 0,
+                out_row_stride_u32,
+                bias_word_offset: 0,
+                num_m_tiles,
+                recip_num_blk64_mul: 0,
+                recip_num_blk64_shift: 0,
+                token_offset: 0,
+                aux_word_offset: 0,
+                moe_expert_desc_u32: 0,
+                split_k_output_stride_u32,
+                extra_control_flags: 0,
+                raw_act_token_stride_u32: shared_raw_stride,
+                sliced_act_token_stride_u32: num_blk64 * 52,
+                layer_debug_tag: 0,
+                unused_zero_guard: 0,
+            };
+            let weight_buf1 = BufferBinding::whole(&weight.weight_buf1);
+            let weight_buf2 = BufferBinding::whole(buf2);
+            // Explicitly dispatch the full verify_coop pipeline whenever a CoopMat sibling falls back to !is_split_k.
+            let direct_coop_pipe = if use_coop && !is_split_k {
+                Some(ctx.load_pipeline(
+                    "gemm_fp8_seven_octave_verify_coop",
+                    NextGenLayoutKind::LayoutE,
+                    Some(wg_x),
+                )?)
+            } else {
+                None
+            };
+            let active_verify_pipe = direct_coop_pipe.as_ref().unwrap_or(&verify_pipe);
             rec.dispatch_raw_pc(
-                &ep_pipe,
+                active_verify_pipe,
                 &[
-                    BufferBinding::whole(&scratch.splitk_partials_buf),
+                    weight_buf1,
+                    weight_buf2,
+                    BufferBinding::whole(&scratch.sliced_act_buf),
+                    input_act,
+                    pass1_out_binding,
                     bias_binding,
-                    output,
+                    pass1_kulisch_binding,
                 ],
                 bytemuck::bytes_of(&verify_pc),
-                orig_m.div_ceil(256),
-                n_tokens,
-                1,
+                grid_x,
+                desired_slices,
+                num_token_tiles,
             )?;
-            rec.compute_barrier();
+            let mut cold_pc = verify_pc;
+            if let Some(partials_binding) = partials_binding_opt {
+                cold_pc.flags |= kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
+                pending_splitk.push(PendingSplitkEp {
+                    partials_binding,
+                    bias_binding,
+                    output_buf: output,
+                    orig_m,
+                    ep_pc: cold_pc,
+                    cold_item: PendingFp8DenseCold {
+                        weight_buf1,
+                        weight_buf2,
+                        input_act,
+                        bias_binding,
+                        output_buf: output,
+                        push_constants: cold_pc,
+                        kulisch_lane,
+                    },
+                });
+            } else {
+                pending_direct.push(PendingFp8DenseCold {
+                    weight_buf1,
+                    weight_buf2,
+                    input_act,
+                    bias_binding,
+                    output_buf: output,
+                    push_constants: cold_pc,
+                    kulisch_lane,
+                });
+            }
         }
+        flush_chunk(&mut pending_splitk, &mut pending_direct, rec)?;
     }
     Ok(())
 }
 
 
 /// Record Exact Verify (`N >= 1`) for `FormatId::Fp8E4M3SevenOctaveSplitDraft = 14`:
-/// Stage-A (`act_preslice_fp8_bf16_verify`) -> `Tier A` `CoopMat` (or `Tier B/C` fallback) ->
-/// optional Split-K `epilogue_fp8_splitk_rne` when `split_k_slices > 1`.
+/// Stage-A (`stage_a_fp8_activation_preslice_bf16_verify_core13`) -> `Tier A` `CoopMat` (or `Tier B/C` fallback) ->
+/// optional Split-K `epilogue_fp8_splitk_rne_core13` when `split_k_slices > 1`.
 #[allow(clippy::too_many_arguments)]
 pub fn record_fp8_seven_octave_verify(
     ctx: &NextGenVulkanContext,
@@ -642,13 +937,14 @@ pub fn record_fp8_seven_octave_verify(
     let raw_act_token_stride_u32 = orig_k.div_ceil(2);
     let weight_scale_u32 = fp8_weight_scale_bf16_u32(weight);
 
-    // Fast 1-dispatch Wave32 exact N = 1 GEMV (0 Stage-A launch, 0 epilogue launch, 0 CoopMat waste!).
-    if n_tokens == 1 && ctx.base_spec.subgroup_size == 32 && ctx_has_int_dot(ctx) {
+    // Fast 1-dispatch universal exact N = 1 GEMV (`LayoutE` + zero-D2H cold Kulisch failover).
+    if n_tokens == 1 && ctx_has_int_dot(ctx) {
+        let kulisch_lane = scratch.lease_kulisch_lane(0);
         let mut exact_flags = pack_fp8_flags(
             out_dtype,
             NextGenDtype::Bf16,
             FormatId::Fp8E4M3SevenOctaveSplitDraft,
-        );
+        ) | kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
         if bias.is_some() {
             exact_flags |= PC_FLAG_HAS_BIAS;
         }
@@ -657,8 +953,12 @@ pub fn record_fp8_seven_octave_verify(
             Some((b, off)) => (b, off),
             None => (dummy_binding, 0),
         };
-        let exact_pipe =
-            ctx.load_pipeline("gemv_fp8_exact_n1", NextGenLayoutKind::LayoutB, Some(256))?;
+        let exact_wg_x = 256u32.min(ctx.profile.default_local_size_x.max(64));
+        let exact_pipe = ctx.load_pipeline(
+            "gemv_fp8_exact_n1_sdot",
+            NextGenLayoutKind::LayoutE,
+            Some(exact_wg_x),
+        )?;
         let exact_pc = Fp8SevenOctavePushConstants {
             m: orig_m,
             n: 1,
@@ -689,22 +989,34 @@ pub fn record_fp8_seven_octave_verify(
             layer_debug_tag: 0,
             unused_zero_guard: 0,
         };
+        let weight_buf1 = BufferBinding::whole(&weight.weight_buf1);
+        let weight_buf2 = BufferBinding::whole(buf2);
         rec.dispatch_raw_pc(
             &exact_pipe,
             &[
-                BufferBinding::whole(&weight.weight_buf1),
-                BufferBinding::whole(buf2),
+                weight_buf1,
+                weight_buf2,
                 input_act,
                 bias_binding,
                 output,
                 dummy_binding,
+                kulisch_lane.producer_binding,
             ],
             bytemuck::bytes_of(&exact_pc),
             num_m_tiles,
             1,
             1,
         )?;
-        rec.compute_barrier();
+        let pending = PendingFp8DenseCold {
+            weight_buf1,
+            weight_buf2,
+            input_act,
+            bias_binding,
+            output_buf: output,
+            push_constants: exact_pc,
+            kulisch_lane,
+        };
+        record_fp8_dense_cold_indirects(ctx, rec, &[pending])?;
         return Ok(());
     }
 
@@ -719,7 +1031,7 @@ pub fn record_fp8_seven_octave_verify(
 
     // Step 1: Stage-A exact BF16 -> (x_hi, x_lo, max_exp, deep_mask, flags).
     let stage_a_pipe = ctx.load_pipeline(
-        "act_preslice_fp8_bf16_verify",
+        "stage_a_fp8_activation_preslice_bf16_verify_core13",
         NextGenLayoutKind::LayoutA,
         Some(64),
     )?;
@@ -774,37 +1086,74 @@ pub fn record_fp8_seven_octave_verify(
     rec.compute_barrier();
     scratch.clear_stage_a_cache();
 
-    // Step 2: Select fast 1-slot-per-thread OpSDot Verify for speculative burst sizes (N <= 32,
-    // VGPRs=48 max occupancy, 1 sticky_merge_i64/blk, 0 w_deep scan overhead) vs Tier A CoopMat
-    // for larger prefill batches (N > 32), with Tier C SWAR fallback when OpSDot is absent.
-    let use_coop =
-        n_tokens > 32 && ctx_has_coop_mat(ctx) && matches!(ctx.base_spec.subgroup_size, 16 | 32 | 64);
-    let num_token_tiles = n_tokens.div_ceil(16);
-
-    let (verify_shader, wg_x, grid_x) = if use_coop {
-        // Use lx=64 (2 subgroups/WG, 6.2 KB LDS) on Wave32 for 4x more WGs & full 64-CU saturation!
-        let coop_wg_x = if ctx.base_spec.subgroup_size == 32 { 64u32 } else { 256u32 };
-        let active_sg = (coop_wg_x / ctx.base_spec.subgroup_size).min(8).max(1);
-        ("gemm_fp8_seven_octave_verify_coop", coop_wg_x, num_m_tiles.div_ceil(active_sg))
-    } else if ctx_has_int_dot(ctx) {
-        ("gemm_fp8_seven_octave_verify_sdot", 256u32, num_m_tiles)
+    // Step 2: Unlock de-uberized Tier-A Split-K CoopMat (`n4/n8/n16`, `row_deep_72`, `LDS=9,216 B`)
+    // across N >= 4, falling back to full `gemm_fp8_seven_octave_verify_coop` whenever `!is_split_k`.
+    let use_coop = n_tokens >= 4
+        && ctx_has_coop_mat(ctx)
+        && matches!(ctx.base_spec.subgroup_size, 16 | 32 | 64);
+    let (max_tok, coop_splitk_shader) = if use_coop {
+        if n_tokens <= 4 {
+            (4u32, "gemm_fp8_seven_octave_verify_splitk_n4_coop")
+        } else if n_tokens <= 8 {
+            (8u32, "gemm_fp8_seven_octave_verify_splitk_n8_coop")
+        } else {
+            (16u32, "gemm_fp8_seven_octave_verify_splitk_n16_coop")
+        }
     } else {
-        ("gemm_fp8_seven_octave_verify_swar", 256u32, num_m_tiles)
+        (16u32, "gemm_fp8_seven_octave_verify_coop")
+    };
+    let num_token_tiles = n_tokens.div_ceil(max_tok);
+
+    let (wg_x, grid_x) = if use_coop {
+        // lx=128 keeps Wave32 LDS=9,216 B / VGPR=96 (no LDS occupancy cliff).
+        let coop_wg_x = clamp_subtractive_wg_size(ctx, 128).max(ctx.base_spec.subgroup_size);
+        let active_sg = (coop_wg_x / ctx.base_spec.subgroup_size).min(8).max(1);
+        (coop_wg_x, num_m_tiles.div_ceil(active_sg))
+    } else {
+        (256u32, num_m_tiles)
     };
 
-    // Use Split-K on narrow-M and medium-M projections (M <= 2048 -> 4x K-parallelism for verify_sdot!)
+    // CU-scaled Split-K = 8..16 on narrow/medium layers for full RDNA 4 wave saturation.
     let per_slice_elems = (n_tokens as usize) * (orig_m as usize);
     let max_slices_by_mem = if per_slice_elems > 0 {
-        (scratch.splitk_partials_buf.byte_len / (per_slice_elems * 16)).min(8) as u32
+        (scratch.splitk_partials_buf.byte_len / (per_slice_elems * 16)).min(16) as u32
     } else {
         1
     };
-    let desired_slices = if grid_x * num_token_tiles <= 384 && num_blk64 >= 16 {
-        4u32.min(num_blk64 / 4).min(max_slices_by_mem).max(1)
+    let num_cus = ctx.estimated_compute_units().max(1);
+    let fp8_splitk_wg_threshold = num_cus.saturating_mul(6);
+    let desired_slices = if grid_x.saturating_mul(num_token_tiles) <= fp8_splitk_wg_threshold
+        && num_blk64 >= 16
+    {
+        let (cap, min_blks) = if use_coop
+            && grid_x.saturating_mul(num_token_tiles) <= num_cus
+            && num_blk64 >= 16
+        {
+            (16u32, 2u32)
+        } else if use_coop
+            && grid_x.saturating_mul(num_token_tiles) <= num_cus.saturating_mul(2)
+            && num_blk64 >= 32
+        {
+            (8u32, 4u32)
+        } else {
+            (4u32, 4u32)
+        };
+        cap.min(num_blk64 / min_blks).min(max_slices_by_mem).max(1)
     } else {
         1u32
     };
     let is_split_k = desired_slices > 1;
+    let verify_shader = if use_coop {
+        if is_split_k {
+            coop_splitk_shader
+        } else {
+            "gemm_fp8_seven_octave_verify_coop"
+        }
+    } else if ctx_has_int_dot(ctx) {
+        "gemm_fp8_seven_octave_verify_sdot"
+    } else {
+        "gemm_fp8_seven_octave_verify_core13"
+    };
     let split_k_tiles_per_slice = num_blk64.div_ceil(desired_slices);
     let split_k_output_stride_u32 = if is_split_k {
         u32::try_from(per_slice_elems)
@@ -821,9 +1170,14 @@ pub fn record_fp8_seven_octave_verify(
     if bias.is_some() {
         verify_flags |= PC_FLAG_HAS_BIAS;
     }
-    if is_split_k {
+    let direct_lane_opt = if is_split_k {
         verify_flags |= PC_FLAG_IS_SPLIT_K_PASS1;
-    }
+        None
+    } else {
+        let lane = scratch.lease_kulisch_lane(0);
+        verify_flags |= lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
+        Some(lane)
+    };
 
     let (bias_binding, bias_word_offset) = match bias {
         Some((b, off)) => (b, off),
@@ -834,9 +1188,12 @@ pub fn record_fp8_seven_octave_verify(
     } else {
         output
     };
+    let pass1_kulisch_binding = direct_lane_opt
+        .map(|lane| lane.producer_binding)
+        .unwrap_or(dummy_binding);
 
     let verify_pipe =
-        ctx.load_pipeline(verify_shader, NextGenLayoutKind::LayoutB, Some(wg_x))?;
+        ctx.load_pipeline(verify_shader, NextGenLayoutKind::LayoutE, Some(wg_x))?;
     let verify_pc = Fp8SevenOctavePushConstants {
         m: orig_m,
         n: n_tokens,
@@ -867,29 +1224,36 @@ pub fn record_fp8_seven_octave_verify(
         layer_debug_tag: 0,
         unused_zero_guard: 0,
     };
+    let weight_buf1 = BufferBinding::whole(&weight.weight_buf1);
+    let weight_buf2 = BufferBinding::whole(buf2);
 
     rec.dispatch_raw_pc(
         &verify_pipe,
         &[
-            BufferBinding::whole(&weight.weight_buf1),
-            BufferBinding::whole(buf2),
+            weight_buf1,
+            weight_buf2,
             BufferBinding::whole(&scratch.sliced_act_buf),
             input_act,
             pass1_out_binding,
             bias_binding,
+            pass1_kulisch_binding,
         ],
         bytemuck::bytes_of(&verify_pc),
         grid_x,
         desired_slices,
         num_token_tiles,
     )?;
-    rec.compute_barrier();
 
-    // Step 3: Split-K epilogue reduction when split_k_slices > 1.
+    // Step 3: Split-K epilogue reduction + zero-D2H cold Kulisch indirect failover when split_k_slices > 1,
+    // or direct cold Kulisch indirect failover when !is_split_k.
     if is_split_k {
+        rec.compute_barrier();
+        let kulisch_lane = scratch.lease_kulisch_lane(0);
+        let mut ep_pc = verify_pc;
+        ep_pc.flags |= kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
         let ep_pipe = ctx.load_pipeline(
-            "epilogue_fp8_splitk_rne",
-            NextGenLayoutKind::LayoutC,
+            "epilogue_fp8_splitk_rne_core13",
+            NextGenLayoutKind::LayoutA,
             Some(256),
         )?;
         let ep_grid_x = orig_m.div_ceil(256);
@@ -899,13 +1263,34 @@ pub fn record_fp8_seven_octave_verify(
                 BufferBinding::whole(&scratch.splitk_partials_buf),
                 bias_binding,
                 output,
+                kulisch_lane.producer_binding,
             ],
-            bytemuck::bytes_of(&verify_pc),
+            bytemuck::bytes_of(&ep_pc),
             ep_grid_x,
             n_tokens,
             1,
         )?;
-        rec.compute_barrier();
+        let pending = PendingFp8DenseCold {
+            weight_buf1,
+            weight_buf2,
+            input_act,
+            bias_binding,
+            output_buf: output,
+            push_constants: ep_pc,
+            kulisch_lane,
+        };
+        record_fp8_dense_cold_indirects(ctx, rec, &[pending])?;
+    } else if let Some(kulisch_lane) = direct_lane_opt {
+        let pending = PendingFp8DenseCold {
+            weight_buf1,
+            weight_buf2,
+            input_act,
+            bias_binding,
+            output_buf: output,
+            push_constants: verify_pc,
+            kulisch_lane,
+        };
+        record_fp8_dense_cold_indirects(ctx, rec, &[pending])?;
     }
 
     Ok(())

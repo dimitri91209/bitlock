@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// Cold-ONLY Exact 640-Bit Kulisch Failover Shader: `cold_kulisch_int8_moe_passthrough.comp`
+//   - Layout E (7 SSBOs):
+//       0 = w_buf, 1 = scale_buf, 2 = act_buf, 3 = bias_buf,
+//       4 = out_buf (read-modify-write atomics for BF16), 5 = aux_buf, 6 = worklist_buf.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "int8_split_draft_abi.glsl"
+#include "exact_kulisch_dynamic.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly buffer WeightRawBuf { uint  data[]; } w_buf;
+layout(std430, binding = 1) readonly buffer ScaleRawBuf  { uint  data[]; } scale_buf;
+layout(std430, binding = 2) readonly buffer ActRawBuf    { uint  data[]; } act_buf;
+layout(std430, binding = 3) readonly buffer BiasScaleBuf { uint  data[]; } bias_buf;
+layout(std430, binding = 4)          buffer OutBuf       { uint  data[]; } out_buf;
+layout(std430, binding = 5) readonly buffer AuxIdxBuf    { uint  data[]; } aux_buf;
+layout(std430, binding = 6) readonly buffer WorklistBuf  { uvec4 data[]; } worklist_buf;
+
+void decode_bf16_local(uint u, out uint s, out uint sig, out int e2, out uint nf) {
+    s = (u >> 15u) & 1u;
+    uint eb = (u >> 7u) & 0xFFu;
+    uint mb = u & 0x7Fu;
+    if (eb == 0xFFu) { sig = 0u; e2 = 0; nf = (mb != 0u) ? 2u : 1u; return; }
+    nf = 0u;
+    if (eb == 0u) { sig = mb; e2 = -133; }
+    else { sig = 0x80u | mb; e2 = int(eb) - 134; }
+}
+
+void main() {
+    uint local_tid = gl_LocalInvocationID.x;
+    uvec4 job      = worklist_buf.data[gl_WorkGroupID.x];
+    uint row_idx   = job.x;
+    uint a_idx     = job.y;
+    uint top_word  = kulisch_top_word_from_max_exp(job.z);
+    if (row_idx >= pc.M || a_idx >= pc.N) return;
+
+    kulisch_init(local_tid);
+
+    uint aux_base  = pc.aux_word_offset + (a_idx << 1u);
+    uint act_tok   = aux_buf.data[aux_base + 0u];
+    uint expert_id = aux_buf.data[aux_base + 1u];
+    uint e_row     = expert_id * pc.M + row_idx;
+
+    uint sc_s = 0u, sc_sig = 1u, sc_nf = 0u;
+    int  sc_e2 = 0;
+    if ((pc.flags & PC_FLAG_HAS_ROW_SCALE) != 0u) {
+        uint sw = scale_buf.data[pc.row_scale_word_offset + (e_row >> 1u)];
+        decode_bf16_local((sw >> ((e_row & 1u) << 4u)) & 0xFFFFu, sc_s, sc_sig, sc_e2, sc_nf);
+    }
+
+    uint w_row_byte  = (pc.buf1_tiles_data_u32 << 2u) + e_row * pc.K;
+    uint a_elem_base = (pc.act_xT_u32 != 0u) ? ((pc.token_offset + act_tok) * (pc.act_xT_u32 << 1u)) : ((pc.token_offset + act_tok) * pc.K);
+
+    [[dont_unroll]] for (uint col = local_tid; col < pc.K; col += SPEC_LOCAL_SIZE_X) {
+        uint wb_pos = w_row_byte + col;
+        int  w_s8   = bitfieldExtract(int(w_buf.data[wb_pos >> 2u]), int((wb_pos & 3u) << 3u), 8);
+        uint ae_pos = a_elem_base + col;
+        uint a_bf16 = (act_buf.data[ae_pos >> 1u] >> ((ae_pos & 1u) << 4u)) & 0xFFFFu;
+        uint xs, xsig, xnf;
+        int  xe2;
+        decode_bf16_local(a_bf16, xs, xsig, xe2, xnf);
+        if (xnf == 2u || sc_nf == 2u) atomicOr(s_kulisch_nonfin, 4u);
+        else if (xnf == 1u || sc_nf == 1u) {
+            if (w_s8 == 0 || xsig == 0u || sc_sig == 0u) atomicOr(s_kulisch_nonfin, 4u);
+            else atomicOr(s_kulisch_nonfin, ((uint(w_s8 < 0) ^ xs ^ sc_s) != 0u) ? 2u : 1u);
+        } else if (w_s8 != 0 && xsig != 0u && sc_sig != 0u) {
+            int prod = w_s8 * int(xsig * sc_sig);
+            if ((xs ^ sc_s) != 0u) prod = -prod;
+            kulisch_add_i32_exp(prod, xe2 + sc_e2, top_word);
+        }
+    }
+
+    bool is_fp32_out = (pc_out_dtype() == DTYPE_FP32);
+    if (local_tid == 0u && (pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+        if (is_fp32_out) {
+            kulisch_add_fp32_bias(bias_buf.data[pc.bias_word_offset + e_row], top_word);
+        } else {
+            uint bw = bias_buf.data[pc.bias_word_offset + (e_row >> 1u)];
+            kulisch_add_bf16_bias((bw >> ((e_row & 1u) << 4u)) & 0xFFFFu, top_word);
+        }
+    }
+
+    uint out_bits = kulisch_finalize_rne(local_tid, top_word, is_fp32_out ? 2u : 0u);
+    if (local_tid == 0u) {
+        if (is_fp32_out) {
+            out_buf.data[a_idx * pc.out_row_stride_u32 + row_idx] = out_bits;
+        } else {
+            uint word_idx = a_idx * pc.out_row_stride_u32 + (row_idx >> 1u);
+            uint shift    = (row_idx & 1u) << 4u;
+            atomicAnd(out_buf.data[word_idx], ~(0xFFFFu << shift));
+            atomicOr(out_buf.data[word_idx], (out_bits & 0xFFFFu) << shift);
+        }
+    }
+}

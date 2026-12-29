@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#if BITLOCK_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#endif
+
+// gpu_vulkan/backbone/norm/backbone_add3_layernorm_fp16.comp — Fused Pure-FP16 Parallel
+// Residual Add3 (`hidden_inout = hidden_inout + attn_out + mlp_out`) + Dual LayerNorm
+// (`out1 = LN1(hidden)`, optional `out2 = LN2(hidden)`) for GPT-NeoX layers 1..L-1 & final ln_f
+// (< 24 KB L0 I-cache, 0 double-rounding, Core Rules 2, 4, 14 & 16).
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py ->
+//       gpu_vulkan/bin/backbone_add3_layernorm_fp16_{full,core13}.spv
+//   - Dispatched by engine/src/next_gen_runtime/backbone_ops/normalization.rs
+//
+// Calls:
+//   - gpu_vulkan/backbone/norm/norm_common.glsl
+//   - gpu_vulkan/backbone/fp16_backbone_common.glsl
+
+#define BITLOCK_VK_NORM_NO_H_PAIRS 1
+#include "norm_common.glsl"
+#include "../fp16_backbone_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
+
+layout(set = 0, binding = 0, std430) buffer HiddenInOutBuf { uint data[]; } hidden_inout_buf;
+layout(set = 0, binding = 1, std430) readonly buffer AttnOutBuf { uint data[]; } attn_out_buf;
+layout(set = 0, binding = 2, std430) readonly buffer MlpOutBuf { uint data[]; } mlp_out_buf;
+layout(set = 0, binding = 3, std430) readonly buffer W1Buf { uint data[]; } w1_buf;
+layout(set = 0, binding = 4, std430) readonly buffer B1Buf { uint data[]; } b1_buf;
+layout(set = 0, binding = 5, std430) buffer Out1Buf { uint data[]; } out1_buf;
+layout(set = 0, binding = 6, std430) readonly buffer W2Buf { uint data[]; } w2_buf;
+layout(set = 0, binding = 7, std430) readonly buffer B2Buf { uint data[]; } b2_buf;
+layout(set = 0, binding = 8, std430) buffer Out2Buf { uint data[]; } out2_buf;
+
+layout(push_constant) uniform BackboneAdd3LayerNormFp16Push {
+    uint N;          // number of rows
+    uint D;          // row width (even)
+    uint flags;      // bit0=has_bias1, bit1=has_bias2, bit2=single_ln_only
+    float eps;
+    uint row_stride; // 0 -> D (even)
+    uint reserved;
+} push_consts;
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= push_consts.N || push_consts.D == 0u) {
+        return;
+    }
+    uint local_idx = gl_LocalInvocationID.x;
+    uint stride = (push_consts.row_stride != 0u) ? push_consts.row_stride : push_consts.D;
+    uint dim_pairs = push_consts.D >> 1u;
+    uint row_pair_base = (row * stride) >> 1u;
+    bool has_bias1 = (push_consts.flags & 1u) != 0u;
+    bool has_bias2 = (push_consts.flags & 2u) != 0u;
+    bool single_ln_only = (push_consts.flags & 4u) != 0u;
+    bool is_pow2_dim = ((push_consts.D & (push_consts.D - 1u)) == 0u);
+    int log2_dim = int(findLSB(push_consts.D));
+
+    bool fp16_cached = (dim_pairs <= (BITLOCK_VK_SPEC_LOCAL_SIZE_X << 2u));
+    uint fp16_pair0 = 0u, fp16_pair1 = 0u, fp16_pair2 = 0u, fp16_pair3 = 0u;
+    float mean_f32 = 0.0;
+    float var_f32 = 0.0;
+    bool fast_mean_ok = false;
+    bool fast_var_ok = false;
+    bool diff_cached = false;
+    uint diff_bits0 = 0u, diff_bits1 = 0u, diff_bits2 = 0u, diff_bits3 = 0u;
+
+    // Pass 0: fused in-place exact FP16 add3 (`hidden += attn + mlp`) + register cache + exact int64 mean sum.
+    {
+#if BITLOCK_VK_USE_INT64 == 1
+        int64_t sum_i64 = int64_t(0);
+        uint row_any_nonfin = 0u;
+#endif
+        uint iter_idx = 0u;
+        [[dont_unroll]]
+        for (uint pair_idx = local_idx; pair_idx < dim_pairs; pair_idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+            uint packed_hidden = hidden_inout_buf.data[row_pair_base + pair_idx];
+            uint packed_attn = attn_out_buf.data[row_pair_base + pair_idx];
+            uint packed_mlp = mlp_out_buf.data[row_pair_base + pair_idx];
+            uint sum_lo = 0u;
+            uint sum_hi = 0u;
+            [[dont_unroll]]
+            for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+                uint half_shift = half_idx << 4u;
+                uint elem_f16 = backbone_fp16_add_exact(
+                    (packed_hidden >> half_shift) & 0xFFFFu,
+                    (packed_attn >> half_shift) & 0xFFFFu,
+                    (packed_mlp >> half_shift) & 0xFFFFu,
+                    true
+                );
+                if (half_idx == 0u) sum_lo = elem_f16; else sum_hi = elem_f16;
+#if BITLOCK_VK_USE_INT64 == 1
+                if (push_consts.D <= 65536u) {
+                    uint elem_mag = elem_f16 & 0x7FFFu;
+                    if (elem_mag >= 0x7C00u) {
+                        row_any_nonfin = 1u;
+                    } else if (elem_mag != 0u) {
+                        uint exp_raw = elem_mag >> 10u;
+                        uint exp_eff = (exp_raw == 0u) ? 1u : exp_raw;
+                        uint sig11 = (exp_raw == 0u) ? (elem_mag & 0x3FFu) : (0x400u | (elem_mag & 0x3FFu));
+                        int signed_sig = ((elem_f16 & 0x8000u) != 0u) ? -int(sig11) : int(sig11);
+                        sum_i64 += int64_t(signed_sig) << (exp_eff - 1u);
+                    }
+                }
+#endif
+            }
+            uint packed_sum = (sum_lo & 0xFFFFu) | ((sum_hi & 0xFFFFu) << 16u);
+            hidden_inout_buf.data[row_pair_base + pair_idx] = packed_sum;
+            if (fp16_cached) {
+                if (iter_idx == 0u) fp16_pair0 = packed_sum;
+                else if (iter_idx == 1u) fp16_pair1 = packed_sum;
+                else if (iter_idx == 2u) fp16_pair2 = packed_sum;
+                else fp16_pair3 = packed_sum;
+            }
+            iter_idx += 1u;
+        }
+#if BITLOCK_VK_USE_INT64 == 1
+        if (push_consts.D <= 65536u) {
+            int64_t sg_sum_i64 = subgroupAdd(sum_i64);
+            uint sg_nonfin = subgroupOr(row_any_nonfin);
+            int64_t wg_sum_i64 = sg_sum_i64;
+            uint wg_nonfin = sg_nonfin;
+            if (gl_NumSubgroups > 1u) {
+                if (subgroupElect()) {
+                    uvec2 sum_words = bitlock_i64_to_uvec2(sg_sum_i64);
+                    s_sg_sticky[gl_SubgroupID] = uvec4(sum_words.x, sum_words.y, sg_nonfin, 0u);
+                }
+                barrier();
+                if (subgroupElect()) {
+                    wg_sum_i64 = int64_t(0);
+                    wg_nonfin = 0u;
+                    [[dont_unroll]]
+                    for (uint sg_idx = 0u; sg_idx < gl_NumSubgroups; ++sg_idx) {
+                        uvec4 sg_entry = s_sg_sticky[sg_idx];
+                        wg_sum_i64 += bitlock_i64_from_uvec2(sg_entry.xy);
+                        wg_nonfin |= sg_entry.z;
+                    }
+                }
+            }
+            uint mean_bits = 0u;
+            if (subgroupElect() && wg_nonfin == 0u) {
+                float mean_val = 0.0;
+                if (wg_sum_i64 != int64_t(0)) {
+                    bool sum_neg = (wg_sum_i64 < int64_t(0));
+                    uint64_t sum_mag = sum_neg ? uint64_t(-wg_sum_i64) : uint64_t(wg_sum_i64);
+                    mean_val = uintBitsToFloat(rne_u64_exp2_to_ieee_bits(
+                        sum_neg ? 0x80000000u : 0u,
+                        sum_mag,
+                        -24 - (is_pow2_dim ? log2_dim : 0),
+                        8u,
+                        23u,
+                        127,
+                        254
+                    ));
+                }
+                if (!is_pow2_dim) {
+                    precise float div_val = mean_val / float(push_consts.D);
+                    mean_val = div_val;
+                }
+                mean_bits = floatBitsToUint(mean_val);
+            }
+            if (subgroupBroadcastFirst(wg_nonfin) == 0u) {
+                mean_f32 = uintBitsToFloat(subgroupBroadcastFirst(mean_bits));
+                fast_mean_ok = true;
+            }
+        }
+#endif
+    }
+
+#if BITLOCK_VK_USE_INT64 == 1
+    if (fast_mean_ok && fp16_cached && push_consts.D <= 4096u) {
+        fast_var_ok = backbone_fp16_layernorm_fast_var_cached(
+            dim_pairs,
+            local_idx,
+            push_consts.D,
+            is_pow2_dim,
+            log2_dim,
+            fp16_pair0,
+            fp16_pair1,
+            fp16_pair2,
+            fp16_pair3,
+            mean_f32,
+            diff_cached,
+            diff_bits0,
+            diff_bits1,
+            diff_bits2,
+            diff_bits3,
+            var_f32
+        );
+    }
+#endif
+
+    uint first_stat_pass = fast_mean_ok ? (fast_var_ok ? 2u : 1u) : 0u;
+    [[dont_unroll]]
+    for (uint stat_pass = first_stat_pass; stat_pass < 2u; ++stat_pass) {
+        StickyAccI64 stat_acc = sticky_acc_i64_zero();
+        uint stat_nonfin = 0u;
+        uint stat_zero_neg = 1u;
+        uint iter_idx = 0u;
+        [[dont_unroll]]
+        for (uint pair_idx = local_idx; pair_idx < dim_pairs; pair_idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+            uint packed_x = fp16_cached
+                ? ((iter_idx == 0u) ? fp16_pair0
+                    : ((iter_idx == 1u) ? fp16_pair1 : ((iter_idx == 2u) ? fp16_pair2 : fp16_pair3)))
+                : hidden_inout_buf.data[row_pair_base + pair_idx];
+            iter_idx += 1u;
+            [[dont_unroll]]
+            for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+                uint x_f32_bits = f16_to_f32_bits_int((half_idx == 0u) ? (packed_x & 0xFFFFu) : (packed_x >> 16u));
+                uint factor_a = x_f32_bits;
+                uint factor_b = 0x3F800000u;
+                if (stat_pass == 1u) {
+                    precise float diff_f32 = uintBitsToFloat(x_f32_bits) - mean_f32;
+                    factor_a = floatBitsToUint(diff_f32);
+                    factor_b = factor_a;
+                }
+                backbone_norm_accum_f32_prod_bits(factor_a, factor_b, stat_acc, stat_nonfin, stat_zero_neg);
+            }
+        }
+        backbone_wg_sum_sticky_i64(stat_acc, stat_nonfin, stat_zero_neg, local_idx);
+        if (is_pow2_dim && stat_nonfin == 0u && !bitlock_i64_is_zero(stat_acc.acc)) {
+            stat_acc.exp2 -= log2_dim;
+        }
+        uint stat_f32_bits = (stat_nonfin != 0u)
+            ? stat_nonfin
+            : (bitlock_i64_is_zero(stat_acc.acc)
+                ? (stat_zero_neg << 31u)
+                : rne_sticky_i64_to_f32_bits(stat_acc));
+        float stat_val = uintBitsToFloat(stat_f32_bits);
+        if (!is_pow2_dim) {
+            precise float div_val = stat_val / float(push_consts.D);
+            stat_val = div_val;
+        }
+        if (stat_pass == 0u) {
+            mean_f32 = stat_val;
+        } else {
+            var_f32 = stat_val;
+        }
+    }
+
+    precise float var_plus_eps = var_f32 + push_consts.eps;
+    uint inv_std_bits = floatBitsToUint(1.0 / sqrt(var_plus_eps));
+    BackboneFp16InvStdState inv_state = backbone_fp16_decompose_inv_std(inv_std_bits);
+
+    uint norm_count = single_ln_only ? 1u : 2u;
+    uint out_iter = 0u;
+    [[dont_unroll]]
+    for (uint pair_idx = local_idx; pair_idx < dim_pairs; pair_idx += BITLOCK_VK_SPEC_LOCAL_SIZE_X) {
+        uint packed_x = fp16_cached
+            ? ((out_iter == 0u) ? fp16_pair0
+                : ((out_iter == 1u) ? fp16_pair1 : ((out_iter == 2u) ? fp16_pair2 : fp16_pair3)))
+            : hidden_inout_buf.data[row_pair_base + pair_idx];
+        uint diff_lo, diff_hi;
+        if (diff_cached) {
+            uint slot_base = out_iter << 1u;
+            diff_lo = (slot_base == 0u) ? diff_bits0 : diff_bits2;
+            diff_hi = (slot_base == 0u) ? diff_bits1 : diff_bits3;
+        } else {
+            precise float diff_f0 = uintBitsToFloat(f16_to_f32_bits_int(packed_x & 0xFFFFu)) - mean_f32;
+            precise float diff_f1 = uintBitsToFloat(f16_to_f32_bits_int(packed_x >> 16u)) - mean_f32;
+            diff_lo = floatBitsToUint(diff_f0);
+            diff_hi = floatBitsToUint(diff_f1);
+        }
+        [[dont_unroll]]
+        for (uint norm_idx = 0u; norm_idx < norm_count; ++norm_idx) {
+            uint packed_weight = (norm_idx == 0u) ? w1_buf.data[pair_idx] : w2_buf.data[pair_idx];
+            bool has_bias = (norm_idx == 0u) ? has_bias1 : has_bias2;
+            uint packed_bias = has_bias ? ((norm_idx == 0u) ? b1_buf.data[pair_idx] : b2_buf.data[pair_idx]) : 0u;
+            uint encoded_lo = 0u;
+            uint encoded_hi = 0u;
+            [[dont_unroll]]
+            for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+                uint half_shift = half_idx << 4u;
+                uint encoded_f16 = backbone_fp16_apply_layernorm_elem_hoisted(
+                    (half_idx == 0u) ? diff_lo : diff_hi,
+                    inv_state,
+                    (packed_weight >> half_shift) & 0xFFFFu,
+                    has_bias,
+                    (packed_bias >> half_shift) & 0xFFFFu
+                );
+                if (half_idx == 0u) encoded_lo = encoded_f16; else encoded_hi = encoded_f16;
+            }
+            uint packed_out = (encoded_lo & 0xFFFFu) | ((encoded_hi & 0xFFFFu) << 16u);
+            if (norm_idx == 0u) {
+                out1_buf.data[row_pair_base + pair_idx] = packed_out;
+            } else {
+                out2_buf.data[row_pair_base + pair_idx] = packed_out;
+            }
+        }
+        out_iter += 1u;
+    }
+}

@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+// Cold-ONLY Exact 640-Bit Kulisch Failover Shader: `cold_kulisch_nvfp4_moe_passthrough.comp`
+//   - Layout E (7 SSBOs):
+//       0 = weight_packed, 1 = weight_scale, 2 = input_act, 3 = expert_gscale,
+//       4 = out_buf (read-modify-write atomics for 16-bit), 5 = aux_routes_buf, 6 = worklist_buf.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "nvfp4_kulisch_finalize.glsl"
+#include "nvfp4_e2m1_delta4_scales_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly buffer RawWeightPackedBuffer { uint  data[]; } raw_weight_buf;
+layout(std430, binding = 1) readonly buffer RawWeightScaleBuffer  { uint  data[]; } raw_scale_buf;
+layout(std430, binding = 2) readonly buffer RawInputBuffer        { uint  data[]; } raw_input_buf;
+layout(std430, binding = 3) readonly buffer ExpertGscaleBuffer    { uint  data[]; } expert_gscale_buf;
+layout(std430, binding = 4)          buffer OutputBuffer          { uint  data[]; } out_buf;
+layout(std430, binding = 5) readonly buffer AuxRoutesBuffer       { uint  data[]; } aux_routes_buf;
+layout(std430, binding = 6) readonly buffer WorklistBuffer        { uvec4 data[]; } worklist_buf;
+
+uint read_byte_u32(uint byte_idx, uint word_val) {
+    return (word_val >> ((byte_idx & 3u) << 3u)) & 0xFFu;
+}
+
+void main() {
+    uint local_tid  = gl_LocalInvocationID.x;
+    uvec4 job       = worklist_buf.data[gl_WorkGroupID.x];
+    uint row_idx    = job.x;
+    uint assign_idx = job.y;
+    if (row_idx >= pc.M || assign_idx >= pc.N) return;
+
+    kulisch_init(local_tid);
+
+    uint route_base      = pc.aux_word_offset + (assign_idx << 1u);
+    uint act_tok         = aux_routes_buf.data[route_base + 0u];
+    uint expert_id       = aux_routes_buf.data[route_base + 1u];
+    uint num_cols        = pc.K;
+    uint num_g16         = (num_cols + 15u) >> 4u;
+    uint row_w_bytes     = (num_cols + 1u) >> 1u;
+    uint act_tok_base    = (pc.token_offset + act_tok) * ((num_cols + 1u) >> 1u);
+    uint row_w_byte_base = (expert_id * pc.M + row_idx) * row_w_bytes;
+    uint row_s_byte_base = (expert_id * pc.M + row_idx) * num_g16;
+    bool is_fp16_act     = (pc_act_dtype() == DTYPE_FP16);
+
+    [[dont_unroll]] for (uint g16 = local_tid; g16 < num_g16; g16 += SPEC_LOCAL_SIZE_X) {
+        uint s_byte_idx = row_s_byte_base + g16;
+        uint sbyte      = read_byte_u32(s_byte_idx, raw_scale_buf.data[s_byte_idx >> 2u]);
+        bool s_nan      = (((sbyte >> 3u) & 0xFu) == 15u) && ((sbyte & 7u) == 7u);
+        uint s_sign, s_sig4;
+        int  s_eff_exp;
+        nvfp4_decode_f8_e4m3_scale(sbyte, s_sign, s_sig4, s_eff_exp);
+        int s_signed = (s_sign != 0u) ? -int(s_sig4) : int(s_sig4);
+
+        uint col_base = g16 << 4u;
+        [[dont_unroll]] for (uint pair = 0u; pair < 8u; ++pair) {
+            uint col0 = col_base + (pair << 1u);
+            if (col0 >= num_cols) break;
+            uint w_byte_idx = row_w_byte_base + (col0 >> 1u);
+            uint w_byte     = read_byte_u32(w_byte_idx, raw_weight_buf.data[w_byte_idx >> 2u]);
+            uint act_word   = raw_input_buf.data[act_tok_base + (col0 >> 1u)];
+            [[dont_unroll]] for (uint sub = 0u; sub < 2u; ++sub) {
+                if (col0 + sub >= num_cols) break;
+                int w2 = nvfp4_decode_e2m1_twice((w_byte >> (sub << 2u)) & 0xFu);
+                uint act_raw16 = (act_word >> (sub << 4u)) & 0xFFFFu;
+                uint x_exp = is_fp16_act ? ((act_raw16 >> 10u) & 0x1Fu) : ((act_raw16 >> 7u) & 0xFFu);
+                uint x_frc = is_fp16_act ? (act_raw16 & 0x3FFu) : (act_raw16 & 0x7Fu);
+                uint x_max = is_fp16_act ? 31u : 255u;
+                if (s_nan || (x_exp == x_max && x_frc != 0u)) {
+                    atomicOr(s_kulisch_nonfin, 4u);
+                } else if (x_exp == x_max) {
+                    if (w2 == 0 || s_sig4 == 0u) atomicOr(s_kulisch_nonfin, 4u);
+                    else {
+                        uint neg = (s_sign ^ (act_raw16 >> 15u) ^ uint(w2 < 0)) & 1u;
+                        atomicOr(s_kulisch_nonfin, (neg != 0u) ? 2u : 1u);
+                    }
+                } else if (w2 != 0 && s_sig4 != 0u && (x_exp | x_frc) != 0u) {
+                    int x_mag = is_fp16_act
+                        ? ((x_exp == 0u) ? int(x_frc) : int(1024u + x_frc))
+                        : ((x_exp == 0u) ? int(x_frc) : int(128u + x_frc));
+                    int x_e2 = is_fp16_act
+                        ? ((x_exp == 0u) ? -24 : (int(x_exp) - 25))
+                        : ((x_exp == 0u) ? -133 : (int(x_exp) - 134));
+                    int x_signed = ((act_raw16 >> 15u) != 0u) ? -x_mag : x_mag;
+                    kulisch_add_i32_exp(w2 * s_signed * x_signed, (s_eff_exp - 11) + x_e2, 19u);
+                }
+            }
+        }
+    }
+
+    bool has_gscale = (pc.nvfp4_header_flags & NVFP4_FLAG_HAS_GLOBAL_SCALE) != 0u;
+    uint gscale_bits = has_gscale ? expert_gscale_buf.data[expert_id] : 0x3F800000u;
+    uint out_dt  = pc_out_dtype();
+    uint mode_id = (out_dt == DTYPE_FP32) ? 2u : ((out_dt == DTYPE_FP16) ? 1u : 0u);
+    uint out_bits = nvfp4_kulisch_finalize_scaled_bias(
+        local_tid, has_gscale, gscale_bits, false, 0u, is_fp16_act, mode_id
+    );
+    if (local_tid == 0u) {
+        if (out_dt == DTYPE_FP32) {
+            out_buf.data[assign_idx * pc.out_row_stride_u32 + row_idx] = out_bits;
+        } else {
+            uint word_idx = assign_idx * pc.out_row_stride_u32 + (row_idx >> 1u);
+            uint shift    = (row_idx & 1u) << 4u;
+            atomicAnd(out_buf.data[word_idx], ~(0xFFFFu << shift));
+            atomicOr(out_buf.data[word_idx], (out_bits & 0xFFFFu) << shift);
+        }
+    }
+}

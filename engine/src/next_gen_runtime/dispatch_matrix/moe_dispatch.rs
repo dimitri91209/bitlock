@@ -23,7 +23,19 @@ use crate::next_gen_runtime::vulkan_context::{
     BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
 };
 
-/// Record `moe_pack_routes_{bf16,fp16}.comp` (`Layout B`, `local_size_x = 64`):
+/// Dedicated `24 B` (`6 x u32`) push-constant block for `moe_{bf16,fp16}_pack_routes_core13.comp`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MoePackRoutesPushConstants {
+    batch_tokens: u32,
+    top_k: u32,
+    topk_ids_word_offset: u32,
+    topk_vals_word_offset: u32,
+    top_k_recip_mul: u32,
+    top_k_recip_shift: u32,
+}
+
+/// Record `moe_{bf16,fp16}_pack_routes_core13.comp` (`Layout B`, `24 B` PC, `local_size_x = 64`):
 /// reads `topk_ids [N * top_k]` (`b0`) and `topk_vals_f32 [N * top_k]` (`b1`),
 /// writes packed `[0..2A) aux_gate_up | [2A..4A) aux_down | [4A..4A+ceil(A/2)) router_weights`
 /// into `packed_routes_out` (`b4`), where `A = n_tokens * top_k` (`0` host syncs, `0` floats).
@@ -39,19 +51,24 @@ pub fn record_moe_pack_routes_typed(
     act_dtype: NextGenDtype,
 ) -> Result<(), String> {
     let shader = if act_dtype == NextGenDtype::Fp16 {
-        "moe_pack_routes_fp16"
+        "moe_fp16_pack_routes_core13"
     } else {
-        "moe_pack_routes_bf16"
+        "moe_bf16_pack_routes_core13"
     };
     let pipe = ctx.load_pipeline(shader, NextGenLayoutKind::LayoutB, Some(64))?;
-    let mut pc = MatrixPushConstants::default();
-    pc.n = n_tokens;
-    pc.k = top_k;
-    if top_k >= 2 {
-        let (mul, shift) = compute_umul_hi_recip(top_k);
-        pc.recip_num_blk64_mul = mul;
-        pc.recip_num_blk64_shift = shift;
-    }
+    let (top_k_recip_mul, top_k_recip_shift) = if top_k >= 2 {
+        compute_umul_hi_recip(top_k)
+    } else {
+        (0, 0)
+    };
+    let pc = MoePackRoutesPushConstants {
+        batch_tokens: n_tokens,
+        top_k,
+        topk_ids_word_offset: 0,
+        topk_vals_word_offset: 0,
+        top_k_recip_mul,
+        top_k_recip_shift,
+    };
     let bindings = [
         topk_ids,
         topk_vals_f32,
@@ -61,12 +78,12 @@ pub fn record_moe_pack_routes_typed(
         ctx.dummy_binding(),
     ];
     let assignments = n_tokens.saturating_mul(top_k).max(1);
-    rec.dispatch(&pipe, &bindings, &pc, assignments.div_ceil(64), 1, 1)?;
+    rec.dispatch_raw_pc(&pipe, &bindings, bytemuck::bytes_of(&pc), assignments.div_ceil(64), 1, 1)?;
     rec.compute_barrier();
     Ok(())
 }
 
-/// Record `moe_pack_routes_bf16.comp` (`Layout B`, `local_size_x = 64`).
+/// Record `moe_bf16_pack_routes_core13.comp` (`Layout B`, `local_size_x = 64`).
 #[allow(clippy::too_many_arguments)]
 pub fn record_moe_pack_routes_bf16(
     ctx: &NextGenVulkanContext,
@@ -89,7 +106,7 @@ pub fn record_moe_pack_routes_bf16(
     )
 }
 
-/// Record `moe_group_routes_bf16.comp` (`Layout B`, single `WG = 64`) to pack `{act_tok, eid}`
+/// Record `moe_bf16_group_routes_core13.comp` (`Layout B`, single `WG = 64`) to pack `{act_tok, eid}`
 /// routed assignments into expert-grouped `<= 16`-token `CoopMat` tile descriptors in
 /// `scratch.moe_grouped_routes_buf` (`0` host syncs!). Returns `max_groups`.
 pub(crate) fn record_moe_group_routes_bf16(
@@ -113,7 +130,7 @@ pub(crate) fn record_moe_group_routes_bf16(
     )
 }
 
-/// Record `moe_group_routes_bf16.comp` with `<= 4`-token expert groups (`pc.flags = 2`),
+/// Record `moe_bf16_group_routes_core13.comp` with `<= 4`-token expert groups (`pc.flags = 2`),
 /// guaranteeing `valid_token_count <= 4` across both `gate/up` and `down` projections for all `N`
 /// (`dual_window_coop` `SLOT_CAP=2` + `deep_bands_mad` `Pre=26`).
 pub(crate) fn record_moe_group_routes_bf16_cap4(
@@ -137,14 +154,14 @@ pub(crate) fn record_moe_group_routes_bf16_cap4(
     )
 }
 
-/// Maximum expert count handled by `moe_group_routes_bf16.comp`'s fast LDS histogram path.
-/// For `E > 512`, `moe_group_routes_bf16.comp` automatically switches to its global-memory
+/// Maximum expert count handled by `moe_bf16_group_routes_core13.comp`'s fast LDS histogram path.
+/// For `E > 512`, `moe_bf16_group_routes_core13.comp` automatically switches to its global-memory
 /// tail-scratch fallback requiring `+ E` extra `u32` words in `scratch.moe_grouped_routes_buf`
 /// (`0` dropped routes, `0` silent truncation).
 pub(crate) const MOE_GROUP_ROUTES_LDS_EXPERTS: u32 = 512;
 
 /// Compute exact `u32` words required in `scratch.moe_grouped_routes_buf` for
-/// `moe_group_routes_bf16.comp` across both the `E <= 512` LDS path and the `E > 512`
+/// `moe_bf16_group_routes_core13.comp` across both the `E <= 512` LDS path and the `E > 512`
 /// global-memory tail-scratch fallback.
 #[inline]
 pub(crate) fn required_moe_route_words(
@@ -168,7 +185,7 @@ pub(crate) fn required_moe_route_words(
 }
 
 /// Largest assignment chunk (`0` if even `chunk_assignments = 1` exceeds `routes_buf_bytes`)
-/// that fits inside `scratch.moe_grouped_routes_buf` for `moe_group_routes_bf16.comp`.
+/// that fits inside `scratch.moe_grouped_routes_buf` for `moe_bf16_group_routes_core13.comp`.
 #[inline]
 pub(crate) fn max_moe_assignments_for_routes_buf(
     num_experts: u32,
@@ -212,21 +229,21 @@ pub(super) fn record_moe_group_routes_bf16_with_cap_shift(
 ) -> Result<u32, String> {
     if num_experts == 0 || n_assignments == 0 {
         return Err(format!(
-            "moe_group_routes_bf16 requires num_experts >= 1 and n_assignments >= 1 (got E={num_experts}, n_assignments={n_assignments})"
+            "moe_bf16_group_routes_core13 requires num_experts >= 1 and n_assignments >= 1 (got E={num_experts}, n_assignments={n_assignments})"
         ));
     }
     let shift = group_cap_shift.clamp(2, 4);
     let req_bytes = required_moe_route_words(num_experts, n_assignments, shift).saturating_mul(4);
     if req_bytes > scratch.moe_grouped_routes_buf.byte_len {
         return Err(format!(
-            "moe_group_routes_bf16 requires {req_bytes} B for E={num_experts} n_assignments={n_assignments} shift={shift}, exceeding moe_grouped_routes_buf capacity {} B",
+            "moe_bf16_group_routes_core13 requires {req_bytes} B for E={num_experts} n_assignments={n_assignments} shift={shift}, exceeding moe_grouped_routes_buf capacity {} B",
             scratch.moe_grouped_routes_buf.byte_len
         ));
     }
     let max_groups = n_assignments
         .min(num_experts.saturating_add(n_assignments >> shift))
         .max(1);
-    let pipe = ctx.load_pipeline("moe_group_routes_bf16", NextGenLayoutKind::LayoutB, Some(64))?;
+    let pipe = ctx.load_pipeline("moe_bf16_group_routes_core13", NextGenLayoutKind::LayoutB, Some(64))?;
     let mut pc = MatrixPushConstants::default();
     pc.m = max_groups;
     pc.n = n_assignments;
@@ -250,7 +267,7 @@ pub(super) fn record_moe_group_routes_bf16_with_cap_shift(
     Ok(max_groups)
 }
 
-/// Record a `3D [E, M, K]` MoE projection (`moe_gemm_3d_bf16.comp` / `moe_gemm_3d_bf16_coop.comp`,
+/// Record a `3D [E, M, K]` MoE projection (active format-specific MoE shaders,
 /// `Layout B`) using pre-routed `{act_tok, expert_id}` pairs in `aux_routing_buf`.
 ///
 /// `n_input_tokens` is the number of distinct input rows in `input_bf16` (e.g. `N` for `gate`/`up`,
@@ -320,7 +337,7 @@ pub fn record_moe_3d_bf16_mode(
 }
 
 /// Record `{gate_slab, up_slab}` 3D MoE sibling projections concurrently with a single shared
-/// Stage-A barrier (and single shared `moe_group_routes_bf16` when batched on `CoopMat`)
+/// Stage-A barrier (and single shared `moe_bf16_group_routes_core13` when batched on `CoopMat`)
 /// plus a single trailing compute barrier when both slabs share shift/mode.
 #[allow(clippy::too_many_arguments)]
 pub fn record_moe_3d_bf16_pair(
@@ -537,7 +554,49 @@ pub fn record_moe_3d_bf16_pair_mode(
         && gate_slab.buf1_header.as_ref().map(|h| h.orig_k)
             == up_slab.buf1_header.as_ref().map(|h| h.orig_k);
 
-    if both_pass || both_quant {
+    if both_pass {
+        let mut pending_cold = Vec::with_capacity(2);
+        if let Some(gate_cold) = super::record_moe_3d_passthrough_producer(
+            ctx,
+            rec,
+            scratch,
+            gate_slab,
+            input_bf16,
+            aux_routing_buf,
+            aux_word_offset,
+            gate_out_bf16,
+            n_assignments,
+            out_dtype,
+            0,
+        )? {
+            pending_cold.push(gate_cold);
+        }
+        if let Some(up_cold) = super::record_moe_3d_passthrough_producer(
+            ctx,
+            rec,
+            scratch,
+            up_slab,
+            input_bf16,
+            aux_routing_buf,
+            aux_word_offset,
+            up_out_bf16,
+            n_assignments,
+            out_dtype,
+            1,
+        )? {
+            pending_cold.push(up_cold);
+        }
+        if pending_cold.is_empty() {
+            rec.compute_barrier();
+        } else {
+            super::record_batched_kulisch_indirects(rec, &pending_cold, true, |rec, pending| {
+                super::record_moe_3d_passthrough_cold_indirect(ctx, rec, pending)
+            })?;
+        }
+        return Ok(());
+    }
+
+    if both_quant {
         let mut shared_max_groups = None;
         if both_quant {
             let b1 = gate_slab
@@ -645,7 +704,92 @@ pub fn record_moe_3d_bf16_pair_mode(
 }
 
 
-/// Record `moe_combine_sticky_i64` / `moe_combine_sticky_i32` / `moe_combine_sticky_i64_fp16`
+/// Record `moe_bf16_combine_sticky_i64_core13` (with zero-D2H cold Kulisch failover on `BF16`) or
+/// `moe_fp16_combine_fixed128_core13` (`Fixed128`, unconditionally exact on `FP16`).
+#[allow(clippy::too_many_arguments)]
+pub fn record_moe_combine_sticky_i64_with_cold(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut MatrixDispatchScratch,
+    expert_outputs: BufferBinding,
+    shared_expert: Option<BufferBinding>,
+    router_weights: BufferBinding,
+    out_buf: BufferBinding,
+    n_tokens: u32,
+    hidden_size: u32,
+    top_k: u32,
+    act_dtype: NextGenDtype,
+) -> Result<(), String> {
+    let is_fp16 = act_dtype == NextGenDtype::Fp16;
+    let combine_shader = if is_fp16 {
+        "moe_fp16_combine_fixed128_core13"
+    } else {
+        "moe_bf16_combine_sticky_i64_core13"
+    };
+    let lease = if is_fp16 {
+        None
+    } else {
+        Some(scratch.lease_kulisch_lane(0))
+    };
+    let pipe = ctx.load_pipeline(combine_shader, NextGenLayoutKind::LayoutB, None)?;
+    let mut pc = MatrixPushConstants::default();
+    pc.m = hidden_size;
+    pc.n = n_tokens;
+    pc.num_experts_or_survivors = top_k;
+    pc.out_row_stride_u32 = hidden_size.div_ceil(2);
+    if shared_expert.is_some() {
+        pc.flags |= PC_FLAG_HAS_BIAS;
+    }
+    if let Some(lease) = lease {
+        pc.flags |= lease.slot_flag(crate::next_gen_runtime::abi::PC_FLAG_KULISCH_SLOT_1);
+    }
+    let sh_bind = shared_expert.unwrap_or_else(|| ctx.dummy_binding());
+    let kulisch_binding = lease.map_or_else(|| ctx.dummy_binding(), |l| l.producer_binding);
+    let bindings = [
+        expert_outputs,
+        sh_bind,
+        router_weights,
+        kulisch_binding,
+        out_buf,
+        ctx.dummy_binding(),
+    ];
+    let lx = ctx.base_spec.local_size_x.max(64);
+    rec.dispatch(
+        &pipe,
+        &bindings,
+        &pc,
+        pc.out_row_stride_u32.div_ceil(lx),
+        n_tokens,
+        1,
+    )?;
+    if let Some(lease) = lease {
+        rec.compute_to_indirect_barrier();
+        let cold_pipe = ctx.load_pipeline(
+            "epilogue_bf16_kulisch_cold_moe_combine_core13",
+            NextGenLayoutKind::LayoutD,
+            Some(super::clamp_wg_override(ctx, 64)),
+        )?;
+        rec.dispatch_indirect(
+            &cold_pipe,
+            &[
+                expert_outputs,
+                sh_bind,
+                router_weights,
+                out_buf,
+                lease.worklist_binding,
+            ],
+            &pc,
+            lease.indirect_buffer,
+            lease.indirect_offset,
+        )?;
+        rec.compute_and_indirect_read_to_compute_barrier();
+    } else {
+        rec.compute_barrier();
+    }
+    Ok(())
+}
+
+/// Record `moe_bf16_combine_sticky_i64_core13` / `moe_bf16_combine_sticky_i32_core13` / `moe_fp16_combine_fixed128_core13`
 /// (`Layout B`) combining `top_k` routed expert outputs (plus optional `shared_expert` output)
 /// via single-step exact sticky-integer RNE.
 #[allow(clippy::too_many_arguments)]
@@ -665,11 +809,11 @@ pub fn record_moe_combine_sticky_i64_typed(
     // (0 i64 over-promotion) when no shared expert is present; larger top_k / shared expert / FP16
     // uses StickyAccI64 (two 11-bit FP16 products >= 8 octaves apart exceed StickyAccI32's 29-bit window).
     let combine_shader = if act_dtype == NextGenDtype::Fp16 {
-        "moe_combine_sticky_i64_fp16"
+        "moe_fp16_combine_fixed128_core13"
     } else if top_k <= 8 && shared_expert.is_none() {
-        "moe_combine_sticky_i32"
+        "moe_bf16_combine_sticky_i32_core13"
     } else {
-        "moe_combine_sticky_i64"
+        "moe_bf16_combine_sticky_i64_core13"
     };
     let pipe = ctx.load_pipeline(combine_shader, NextGenLayoutKind::LayoutB, None)?;
     let mut pc = MatrixPushConstants::default();
@@ -677,6 +821,8 @@ pub fn record_moe_combine_sticky_i64_typed(
     pc.n = n_tokens;
     pc.num_experts_or_survivors = top_k;
     pc.out_row_stride_u32 = hidden_size.div_ceil(2);
+    // Bug 4A-2: disable cold-Kulisch worklist append & partner-slot clear when binding `dummy_ssbo`.
+    pc.flags |= crate::next_gen_runtime::abi::PC_FLAG_IS_MODE_A_DRAFT;
     if shared_expert.is_some() {
         pc.flags |= PC_FLAG_HAS_BIAS;
     }
@@ -701,7 +847,7 @@ pub fn record_moe_combine_sticky_i64_typed(
     Ok(())
 }
 
-/// Record `moe_combine_sticky_i64.comp` / `moe_combine_sticky_i32.comp` (`BF16`).
+/// Record `moe_bf16_combine_sticky_i64_core13.comp` / `moe_bf16_combine_sticky_i32_core13.comp` (`BF16`).
 #[allow(clippy::too_many_arguments)]
 pub fn record_moe_combine_sticky_i64(
     ctx: &NextGenVulkanContext,

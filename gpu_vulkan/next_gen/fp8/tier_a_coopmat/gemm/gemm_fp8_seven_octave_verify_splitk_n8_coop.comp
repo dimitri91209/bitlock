@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production Exact Tier-A Split-K-Only CoopMat Verify GEMM (MAX_TOK = 8) for Format 14
+//   Used by: engine/src/next_gen_runtime/fp8_seven_octave/mod.rs (Verify N in 5..=8, is_split_k)
+//   Calls:   fp8_seven_octave_verify_splitk_coop_body.glsl
+//   Proofs:  proofs/BitLock/NextGenFp8SevenOctaveSpec.lean
+#version 460
+#define FP8_SPLITK_MAX_TOK 8u
+#include "fp8_seven_octave_verify_splitk_coop_body.glsl"

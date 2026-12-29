@@ -7,8 +7,124 @@
 //! effective memory bandwidth, Infinity Cache capacity, wavefront lane counts, and benchmark throughput formulas.
 //!
 //! Used by: `crate::common::disable_flags`, `crate::backends::hip::driver_ffi`,
-//! `crate::verification::backend_bench_runner`, quantization cascade roofline selectors, and parity tests.
-//! Calls: `std::env` and `std::fs` (for host GPU architecture discovery) plus pure arithmetic.
+//! `crate::backends::vulkan::device_caps`, `crate::next_gen_runtime::vulkan_context`,
+//! `crate::cli`, `crate::serve`, `crate::verification::backend_bench_runner`,
+//! quantization cascade roofline selectors, and parity tests.
+//! Calls: `std::env`, `std::fs`, `std::sync::atomic` plus pure arithmetic.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Default estimated Compute Unit count for discrete Vulkan GPUs when no explicit override is set
+/// (Vulkan exposes no standard API to query AMD CU / NVIDIA SM / Intel Xe-Core count).
+/// Used by: `crate::backends::vulkan::device_caps`, `crate::next_gen_runtime::vulkan_context`,
+/// `crate::cli`, and `crate::serve`.
+/// Calls: None (constant).
+pub const DEFAULT_DISCRETE_COMPUTE_UNITS: u32 = 64;
+
+/// Default estimated Compute Unit count for integrated Vulkan GPUs (`VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU`).
+/// Used by: `crate::backends::vulkan::device_caps` and `crate::next_gen_runtime::vulkan_context`.
+/// Calls: None (constant).
+pub const DEFAULT_INTEGRATED_COMPUTE_UNITS: u32 = 16;
+
+/// Upper bound on user-configurable Vulkan Compute Units (`1..=4096`).
+/// Used by: `parse_compute_units_spec`, `set_vulkan_compute_units_override`, CLI, and Web UI validation.
+/// Calls: None (constant).
+pub const MAX_CONFIGURABLE_COMPUTE_UNITS: u32 = 4096;
+
+/// Process-wide atomic runtime override for Vulkan GPU Compute Units (`0` = auto / unset).
+static VULKAN_COMPUTE_UNITS_OVERRIDE: AtomicU32 = AtomicU32::new(0);
+
+/// Parse a `--compute-units` specification string into `Ok(None)` (`"auto"` or `"0"`) or
+/// `Ok(Some(n))` for `1..=MAX_CONFIGURABLE_COMPUTE_UNITS`, returning a descriptive error otherwise.
+///
+/// Used by: `effective_vulkan_compute_units`, `crate::cli`, and `crate::serve`.
+/// Calls: `str::trim`, `str::eq_ignore_ascii_case`, `str::parse`.
+pub fn parse_compute_units_spec(raw: &str) -> Result<Option<u32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "invalid --compute-units value '': expected 'auto', '0', or an integer in 1..={}",
+            MAX_CONFIGURABLE_COMPUTE_UNITS
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let parsed = trimmed.parse::<u32>().map_err(|_| {
+        format!(
+            "invalid --compute-units value '{}': expected 'auto', '0', or an integer in 1..={}",
+            trimmed, MAX_CONFIGURABLE_COMPUTE_UNITS
+        )
+    })?;
+    if parsed == 0 {
+        return Ok(None);
+    }
+    if parsed > MAX_CONFIGURABLE_COMPUTE_UNITS {
+        return Err(format!(
+            "invalid --compute-units value '{}': must be between 1 and {} (or 'auto')",
+            parsed, MAX_CONFIGURABLE_COMPUTE_UNITS
+        ));
+    }
+    Ok(Some(parsed))
+}
+
+/// Set or clear the process-wide runtime Vulkan Compute Units override (`None` restores auto/env).
+///
+/// Used by: `crate::cli`, `crate::serve`, and unit tests.
+/// Calls: `AtomicU32::store`.
+#[inline]
+pub fn set_vulkan_compute_units_override(override_cus: Option<u32>) {
+    let encoded = match override_cus {
+        Some(n) if n >= 1 => n.min(MAX_CONFIGURABLE_COMPUTE_UNITS),
+        _ => 0,
+    };
+    VULKAN_COMPUTE_UNITS_OVERRIDE.store(encoded, Ordering::Release);
+}
+
+/// Read the active process-wide runtime Vulkan Compute Units override (`None` when auto/unset).
+///
+/// Used by: `effective_vulkan_compute_units`, `crate::cli`, and `crate::serve`.
+/// Calls: `AtomicU32::load`.
+#[inline]
+pub fn vulkan_compute_units_override() -> Option<u32> {
+    match VULKAN_COMPUTE_UNITS_OVERRIDE.load(Ordering::Acquire) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
+/// Resolve the effective Vulkan Compute Unit count using strict precedence:
+/// 1. Process-wide runtime atomic override (`set_vulkan_compute_units_override`),
+/// 2. `BITLOCK_COMPUTE_UNITS` environment variable (`"auto"` / `"0"` -> `auto_default`, `1..=4096`),
+/// 3. Legacy `BITLOCK_VULKAN_CU_COUNT` environment variable (`1..=4096`),
+/// 4. `auto_default` clamped to `1..=MAX_CONFIGURABLE_COMPUTE_UNITS`.
+///
+/// Used by: `crate::next_gen_runtime::vulkan_context::NextGenVulkanContext::estimated_compute_units`,
+/// `crate::cli`, and `crate::serve`.
+/// Calls: `vulkan_compute_units_override`, `std::env::var`, `parse_compute_units_spec`.
+pub fn effective_vulkan_compute_units(auto_default: u32) -> u32 {
+    let clamped_auto = auto_default.clamp(1, MAX_CONFIGURABLE_COMPUTE_UNITS);
+    if let Some(override_cus) = vulkan_compute_units_override() {
+        return override_cus.clamp(1, MAX_CONFIGURABLE_COMPUTE_UNITS);
+    }
+    if let Ok(raw) = std::env::var("BITLOCK_COMPUTE_UNITS") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(parsed) = parse_compute_units_spec(trimmed) {
+                return parsed.unwrap_or(clamped_auto);
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("BITLOCK_VULKAN_CU_COUNT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(Some(parsed)) = parse_compute_units_spec(trimmed) {
+                return parsed;
+            }
+        }
+    }
+    clamped_auto
+}
 
 /// Peak 2-of-4 structured sparse 4-bit integer (`v_swmmac_i32_16x16x64_iu4`) throughput on AMD RDNA 4 (`1,531.0 TOPS`).
 /// Used by: `rdna4_v3_tier_peak_tops`, `rdna4_legacy_tier_peak_tops`, and cascade roofline gates.
@@ -297,5 +413,75 @@ mod tests {
         assert_eq!(format_kfd_gfx_target_version(90500).as_deref(), Some("gfx950"));
         assert_eq!(format_kfd_gfx_target_version(120500).as_deref(), Some("gfx1250"));
         assert_eq!(format_kfd_gfx_target_version(120501).as_deref(), Some("gfx1251"));
+    }
+
+    #[test]
+    fn test_parse_compute_units_spec() {
+        assert_eq!(parse_compute_units_spec("auto"), Ok(None));
+        assert_eq!(parse_compute_units_spec("  AUTO "), Ok(None));
+        assert_eq!(parse_compute_units_spec("0"), Ok(None));
+        assert_eq!(parse_compute_units_spec("1"), Ok(Some(1)));
+        assert_eq!(parse_compute_units_spec("64"), Ok(Some(64)));
+        assert_eq!(
+            parse_compute_units_spec("4096"),
+            Ok(Some(MAX_CONFIGURABLE_COMPUTE_UNITS))
+        );
+        assert!(parse_compute_units_spec("").is_err());
+        assert!(parse_compute_units_spec("4097").is_err());
+        assert!(parse_compute_units_spec("-4").is_err());
+        assert!(parse_compute_units_spec("abc").is_err());
+    }
+
+    #[test]
+    fn test_vulkan_compute_units_override_and_env_precedence() {
+        let prev_override = vulkan_compute_units_override();
+        let prev_new_env = std::env::var("BITLOCK_COMPUTE_UNITS").ok();
+        let prev_legacy_env = std::env::var("BITLOCK_VULKAN_CU_COUNT").ok();
+
+        set_vulkan_compute_units_override(None);
+        std::env::remove_var("BITLOCK_COMPUTE_UNITS");
+        std::env::remove_var("BITLOCK_VULKAN_CU_COUNT");
+
+        // 1. Auto default fallback.
+        assert_eq!(vulkan_compute_units_override(), None);
+        assert_eq!(
+            effective_vulkan_compute_units(DEFAULT_DISCRETE_COMPUTE_UNITS),
+            64
+        );
+        assert_eq!(
+            effective_vulkan_compute_units(DEFAULT_INTEGRATED_COMPUTE_UNITS),
+            16
+        );
+
+        // 2. Legacy env BITLOCK_VULKAN_CU_COUNT overrides auto_default.
+        std::env::set_var("BITLOCK_VULKAN_CU_COUNT", "48");
+        assert_eq!(effective_vulkan_compute_units(64), 48);
+
+        // 3. BITLOCK_COMPUTE_UNITS overrides legacy BITLOCK_VULKAN_CU_COUNT.
+        std::env::set_var("BITLOCK_COMPUTE_UNITS", "84");
+        assert_eq!(effective_vulkan_compute_units(64), 84);
+        std::env::set_var("BITLOCK_COMPUTE_UNITS", "auto");
+        assert_eq!(effective_vulkan_compute_units(16), 16);
+
+        // 4. Runtime atomic override takes highest precedence over both env vars.
+        std::env::set_var("BITLOCK_COMPUTE_UNITS", "84");
+        set_vulkan_compute_units_override(Some(128));
+        assert_eq!(vulkan_compute_units_override(), Some(128));
+        assert_eq!(effective_vulkan_compute_units(64), 128);
+
+        // Clearing runtime override restores env precedence.
+        set_vulkan_compute_units_override(None);
+        assert_eq!(effective_vulkan_compute_units(64), 84);
+
+        // Restore process state cleanly.
+        set_vulkan_compute_units_override(prev_override);
+        match prev_new_env {
+            Some(v) => std::env::set_var("BITLOCK_COMPUTE_UNITS", v),
+            None => std::env::remove_var("BITLOCK_COMPUTE_UNITS"),
+        }
+        match prev_legacy_env {
+            Some(v) => std::env::set_var("BITLOCK_VULKAN_CU_COUNT", v),
+            None => std::env::remove_var("BITLOCK_VULKAN_CU_COUNT"),
+        }
     }
 }

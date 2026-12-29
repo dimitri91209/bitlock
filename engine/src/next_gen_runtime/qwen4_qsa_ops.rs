@@ -2,7 +2,7 @@
 // Copyright (c) 2026 BitLock Maintainers & Contributors
 //! Typed push-constant structs, grid helpers, and `NextGenCommandRecorder` launchers for all
 //! `S4` QSA / Lightning Indexer Vulkan shaders (`gpu_vulkan/next_gen/bf16/qwen4_qsa/` +
-//! `gpu_vulkan/backbone/qwen4_qsa/`) and `ARGMAX_FLAG_BF16_INPUT` (`argmax_f32_rows.comp`).
+//! `gpu_vulkan/backbone/qwen4_qsa/`) and `ARGMAX_FLAG_BF16_INPUT` (`lmhead_fp32_argmax_rows_core13.comp`).
 //!
 //! Pure-integer math on all `next_gen/` entrypoints (`0 OpTypeFloat`, `0 Int64`, `0` div);
 //! isolated transcendentals (`rsqrt`, `exp2`, `sigmoid`) strictly inside `backbone/qwen4_qsa/`.
@@ -30,14 +30,14 @@ pub use crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::nvfp4_kv_cache::{
     NVFP4_KV_SLAB_TOKENS,
 };
 
-/// `argmax_f32_rows.comp` flag enabling packed `BF16` pair logits (`b16 << 16u` into `fp32_to_ordered_u32`).
+/// `lmhead_fp32_argmax_rows_core13.comp` flag enabling packed `BF16` pair logits (`b16 << 16u` into `fp32_to_ordered_u32`).
 pub const ARGMAX_FLAG_BF16_INPUT: u32 = 1u32 << 3;
 
-/// `qsa_score_blocks_bf16.comp` push-constant flags.
+/// `qwen4_qsa_bf16_score_blocks_core13.comp` push-constant flags.
 pub const QSA_SCORE_FLAG_POS_ARRAY: u32 = 1u32 << 0;
 pub const QSA_SCORE_FLAG_USE_HOST: u32 = 1u32 << 1;
 
-/// `qsa_topk_blocks_radix.comp` push-constant flags.
+/// `qwen4_qsa_bf16_topk_blocks_radix_core13.comp` push-constant flags.
 pub const QSA_TOPK_FLAG_POS_ARRAY: u32 = 1u32 << 0;
 
 /// `qsa_prep_and_kv_write_nvfp4.comp` push-constant flags.
@@ -136,7 +136,7 @@ pub const fn qsa_compute_per_split_hint(seq_k: u32, use_sparse: bool, splits: u3
     v_total.div_ceil(eff_splits)
 }
 
-/// Return `flags | ARGMAX_FLAG_BF16_INPUT` when dispatching `argmax_f32_rows.comp` over packed `BF16` logits.
+/// Return `flags | ARGMAX_FLAG_BF16_INPUT` when dispatching `lmhead_fp32_argmax_rows_core13.comp` over packed `BF16` logits.
 #[inline]
 pub const fn argmax_flags_with_bf16_input(base_flags: u32, is_bf16_input: bool) -> u32 {
     if is_bf16_input {
@@ -281,7 +281,7 @@ pub fn qsa_rollback_kv_overflow<B: KvPrefetchBackend>(
     Ok(reclaimed)
 }
 
-/// Build `MatrixPushConstants` for `qsa_score_blocks_bf16.comp` (Layout B, `6` SSBOs, `0 OpTypeFloat`).
+/// Build `MatrixPushConstants` for `qwen4_qsa_bf16_score_blocks_core13.comp` (Layout B, `6` SSBOs, `0 OpTypeFloat`).
 #[inline]
 pub fn build_qsa_score_blocks_push(
     num_tokens: u32,
@@ -304,7 +304,7 @@ pub fn build_qsa_score_blocks_push(
     }
 }
 
-/// Build `MatrixPushConstants` for `qsa_topk_blocks_radix.comp` (Layout C, `3` SSBOs, `0 OpTypeFloat`).
+/// Build `MatrixPushConstants` for `qwen4_qsa_bf16_topk_blocks_radix_core13.comp` (Layout C, `3` SSBOs, `0 OpTypeFloat`).
 #[inline]
 pub fn build_qsa_topk_blocks_push(
     num_tokens: u32,
@@ -323,7 +323,7 @@ pub fn build_qsa_topk_blocks_push(
     }
 }
 
-/// Record `qsa_score_blocks_bf16.comp` (`0 OpTypeFloat`, Layout B, `6` SSBOs).
+/// Record `qwen4_qsa_bf16_score_blocks_core13.comp` (`0 OpTypeFloat`, Layout B, `6` SSBOs).
 /// Bindings: `[idx_q, bk_vram, bk_host, aux_unused, pos_buf, scores_out]`.
 #[allow(clippy::too_many_arguments)]
 pub fn record_qsa_score_blocks_bf16(
@@ -343,7 +343,7 @@ pub fn record_qsa_score_blocks_bf16(
         return Ok(());
     }
     let pipe = ctx.load_pipeline(
-        "qsa_score_blocks_bf16",
+        "qwen4_qsa_bf16_score_blocks_core13",
         NextGenLayoutKind::LayoutB,
         Some(QSA_SCORE_LOCAL_X),
     )?;
@@ -362,7 +362,7 @@ pub fn record_qsa_score_blocks_bf16(
     Ok(())
 }
 
-/// Record `qsa_topk_blocks_radix.comp` (`0 OpTypeFloat`, Layout C, `3` SSBOs).
+/// Record `qwen4_qsa_bf16_topk_blocks_radix_core13.comp` (`0 OpTypeFloat`, Layout C, `3` SSBOs).
 /// Bindings: `[scores, pos_buf, selected_blocks_out]`.
 #[allow(clippy::too_many_arguments)]
 pub fn record_qsa_topk_blocks_radix(
@@ -379,7 +379,7 @@ pub fn record_qsa_topk_blocks_radix(
         return Ok(());
     }
     let pipe = ctx.load_pipeline(
-        "qsa_topk_blocks_radix",
+        "qwen4_qsa_bf16_topk_blocks_radix_core13",
         NextGenLayoutKind::LayoutC,
         Some(QSA_TOPK_LOCAL_X),
     )?;

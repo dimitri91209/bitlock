@@ -3,10 +3,10 @@
 //! Typed push-constant structs and `NextGenCommandRecorder` launchers for the `11`
 //! Qwen3.8-Flash-Next (`qwen4_exp`) **S3** (`§4a`) Vulkan shaders:
 //! - Pure-integer `next_gen/bf16/` (`0 OpTypeFloat`, `112 B` `MatrixPushConstants`):
-//!   - `embed_hc_gather` (`LayoutB`, fused `mm_scatter_replace` replicated across `4` HC streams)
-//!   - `hc_residual_add` (`LayoutA`, `StickyAccI64` residual update)
-//!   - `ple_dequant` (`LayoutC`, `F8_E4M3 x BF16 -> BF16` `l == 1`)
-//!   - `ple_state_ring_commit` (`LayoutC`, `20`-row dilated conv ring commit, `n_adv == 0` no-op)
+//!   - `embed_bf16_hyperconn_gather_core13` (`LayoutB`, fused `mm_scatter_replace` replicated across `4` HC streams)
+//!   - `qwen4_bf16_hyperconn_residual_add_core13` (`LayoutA`, `StickyAccI64` residual update)
+//!   - `qwen4_bf16_per_layer_embed_dequant_core13` (`LayoutC`, `F8_E4M3 x BF16 -> BF16` `l == 1`)
+//!   - `qwen4_bf16_per_layer_embed_state_ring_commit_core13` (`LayoutC`, `20`-row dilated conv ring commit, `n_adv == 0` no-op)
 //! - Transcendental-only `backbone/` (`_full.spv` / `_core13.spv`, `SpecId 0..5`):
 //!   - `qwen4_hc_premix` (`1`-stream `5,120 B` LDS, `(1 + w)` RMSNorm)
 //!   - `qwen4_hc_mix` (`StickyAccI64`, `exp2 -= 2` mean + `inj = 2 * sigmoid(logit / 4)`)
@@ -146,7 +146,7 @@ pub struct Qwen4GdnGatedNormPush {
     pub reserved1: u32,
 }
 
-/// Record `embed_hc_gather` (`0 OpTypeFloat`, `LayoutB`, replicates across all `hc_count` streams).
+/// Record `embed_bf16_hyperconn_gather_core13` (`0 OpTypeFloat`, `LayoutB`, replicates across all `hc_count` streams).
 #[allow(clippy::too_many_arguments)]
 pub fn record_embed_hc_gather(
     ctx: &NextGenVulkanContext,
@@ -170,7 +170,7 @@ pub fn record_embed_hc_gather(
         return Ok(());
     }
     let pipe = ctx.load_pipeline(
-        "embed_hc_gather",
+        "embed_bf16_hyperconn_gather_core13",
         NextGenLayoutKind::LayoutB,
         Some(QWEN4_S3_LOCAL_X_128),
     )?;
@@ -198,7 +198,7 @@ pub fn record_embed_hc_gather(
     Ok(())
 }
 
-/// Record `hc_residual_add` (`0 OpTypeFloat`, `LayoutA`, exact `StickyAccI64`).
+/// Record `qwen4_bf16_hyperconn_residual_add_core13` (`0 OpTypeFloat`, `LayoutA`, exact `StickyAccI64`).
 #[allow(clippy::too_many_arguments)]
 pub fn record_hc_residual_add(
     ctx: &NextGenVulkanContext,
@@ -220,7 +220,7 @@ pub fn record_hc_residual_add(
         return Ok(());
     }
     let pipe = ctx.load_pipeline(
-        "hc_residual_add",
+        "qwen4_bf16_hyperconn_residual_add_core13",
         NextGenLayoutKind::LayoutA,
         Some(QWEN4_S3_LOCAL_X_128),
     )?;
@@ -246,7 +246,7 @@ pub fn record_hc_residual_add(
     Ok(())
 }
 
-/// Record `ple_dequant` (`0 OpTypeFloat`, `LayoutC`, exact `F8_E4M3 x BF16 -> BF16`).
+/// Record `qwen4_bf16_per_layer_embed_dequant_core13` (`0 OpTypeFloat`, `LayoutC`, exact `F8_E4M3 x BF16 -> BF16`).
 #[allow(clippy::too_many_arguments)]
 pub fn record_ple_dequant(
     ctx: &NextGenVulkanContext,
@@ -264,7 +264,7 @@ pub fn record_ple_dequant(
         return Ok(());
     }
     let pipe = ctx.load_pipeline(
-        "ple_dequant",
+        "qwen4_bf16_per_layer_embed_dequant_core13",
         NextGenLayoutKind::LayoutC,
         Some(QWEN4_S3_LOCAL_X_128),
     )?;
@@ -287,7 +287,7 @@ pub fn record_ple_dequant(
     Ok(())
 }
 
-/// Record `ple_state_ring_commit` (`0 OpTypeFloat`, `LayoutC`, no-op when `n_adv == 0`).
+/// Record `qwen4_bf16_per_layer_embed_state_ring_commit_core13` (`0 OpTypeFloat`, `LayoutC`, no-op when `n_adv == 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn record_ple_state_ring_commit(
     ctx: &NextGenVulkanContext,
@@ -307,7 +307,7 @@ pub fn record_ple_state_ring_commit(
         return Ok(());
     }
     let pipe = ctx.load_pipeline(
-        "ple_state_ring_commit",
+        "qwen4_bf16_per_layer_embed_state_ring_commit_core13",
         NextGenLayoutKind::LayoutC,
         Some(QWEN4_S3_LOCAL_X_128),
     )?;

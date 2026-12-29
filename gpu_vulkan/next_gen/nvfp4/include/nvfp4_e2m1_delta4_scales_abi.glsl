@@ -160,79 +160,137 @@ void nvfp4_decode_f8_e4m3_scale(uint sbyte, out uint sign_bit, out uint sig4, ou
 }
 
 #ifdef NEXTGEN_NVFP4_NEED_STICKY64
+// Canonical 16-bit NVFP4 CoopMat slice-accumulator metadata packers (`10`-bit biased exp2 +
+// `5`-bit low flags + `1`-bit DIRTY flag; backed by Lean `meta16_13_dirty_and_nvfp4_meta16_dirty_sound`
+// and `tracked_meta16_err_enc_upper_bound_sound`).
+// Used by: gpu_vulkan/next_gen/nvfp4/tier_a_coopmat/{gemm,moe}/*.comp (Core Rule 2).
+uint nvfp4_pack_slice_meta16_tracked(int exp2_val, uint flags_val, inout uint tracked_max_err_enc) {
+    if ((flags_val & STICKY64_FLAG_DIRTY) != 0u) {
+        uint slot_err_enc = (flags_val >> STICKY64_ERR_EXP_SHIFT) & STICKY64_EXP_MASK;
+        tracked_max_err_enc = max(tracked_max_err_enc, (slot_err_enc != 0u) ? slot_err_enc : 1023u);
+    }
+    uint biased_exp2 = uint(exp2_val + 512) & 0x03FFu;
+    uint low_flags   = (flags_val & 0x1Fu) << 10u;
+    uint dirty_bit   = ((flags_val & STICKY64_FLAG_DIRTY) != 0u) ? 0x8000u : 0u;
+    return biased_exp2 | low_flags | dirty_bit;
+}
+
+uint nvfp4_unpack_slice_meta16_flags_tracked(uint packed_meta16, uint tracked_max_err_enc) {
+    uint low_flags = (packed_meta16 >> 10u) & 0x1Fu;
+    if ((packed_meta16 & 0x8000u) == 0u) {
+        return low_flags;
+    }
+    uint eff_err_enc = (tracked_max_err_enc != 0u) ? tracked_max_err_enc : 1023u;
+    return low_flags | STICKY64_FLAG_DIRTY | (eff_err_enc << STICKY64_ERR_EXP_SHIFT);
+}
+
+int nvfp4_unpack_slice_meta16_exp2(uint packed_meta16) {
+    return int(packed_meta16 & 0x03FFu) - 512;
+}
+
 // Exact pure-integer post-scale of `StickyAccI64` by an IEEE-754 FP32 scalar (`f32_bits`),
 // using `umulExtended` (`u64 x u32 -> 62-bit StickyAccI64`, `0` u128 state, full IEEE-754 ±Inf/NaN/0).
 StickyAccI64 nvfp4_apply_f32_scale_sticky_i64(StickyAccI64 acc, uint f32_bits) {
     if (f32_bits == 0x3F800000u) return acc;
 
-    uint f_sign   = f32_bits >> 31u;
-    uint f_exp    = (f32_bits >> 23u) & 0xFFu;
-    uint f_mant   = f32_bits & 0x007FFFFFu;
-    uint acc_sign = ((acc.flags & STICKY64_FLAG_NEG_INF) != 0u) ? 1u : (acc.flags & STICKY64_FLAG_SIGN);
-    uint out_sign = acc_sign ^ f_sign;
+    uint scale_sign = f32_bits >> 31u;
+    uint scale_exp  = (f32_bits >> 23u) & 0xFFu;
+    uint scale_mant = f32_bits & 0x007FFFFFu;
+    uint acc_sign   = ((acc.flags & STICKY64_FLAG_NEG_INF) != 0u) ? 1u : (acc.flags & STICKY64_FLAG_SIGN);
+    uint out_sign   = acc_sign ^ scale_sign;
 
-    if ((acc.flags & (STICKY64_FLAG_NAN | STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u
-        || f_exp == 0xFFu) {
-        if ((acc.flags & STICKY64_FLAG_NAN) != 0u || (f_exp == 0xFFu && f_mant != 0u)) {
-            StickyAccI64 r = sticky_i64_zero();
-            r.flags = STICKY64_FLAG_NAN;
-            return r;
+    bool acc_is_nonfin = (acc.flags & (STICKY64_FLAG_NAN | STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u;
+    if (acc_is_nonfin || scale_exp == 0xFFu) {
+        if ((acc.flags & STICKY64_FLAG_NAN) != 0u || (scale_exp == 0xFFu && scale_mant != 0u)) {
+            StickyAccI64 nan_acc = sticky_i64_zero();
+            nan_acc.flags = STICKY64_FLAG_NAN;
+            return nan_acc;
         }
-        bool acc_is_zero = ((acc.flags & STICKY64_FLAG_NONZERO) == 0u)
-            && ((acc.flags & (STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) == 0u);
-        bool f_is_zero = (f_exp == 0u && f_mant == 0u);
-        if (acc_is_zero || f_is_zero) {
-            StickyAccI64 r = sticky_i64_zero();
-            r.flags = STICKY64_FLAG_NAN;
-            return r;
+        // Bug S4b: +/-Inf scale * finite DIRTY accumulator must force cold 640-bit Kulisch
+        // because the true pre-rounded sum may be zero (0 * Inf -> NaN) or opposite-signed.
+        if (scale_exp == 0xFFu && !acc_is_nonfin && (acc.flags & STICKY64_FLAG_DIRTY) != 0u) {
+            StickyAccI64 cold_acc = sticky_i64_zero();
+            cold_acc.flags = out_sign | STICKY64_FORCE_COLD_FLAGS;
+            return cold_acc;
         }
-        StickyAccI64 r = sticky_i64_zero();
-        r.flags = (out_sign != 0u) ? (STICKY64_FLAG_NEG_INF | STICKY64_FLAG_SIGN) : STICKY64_FLAG_POS_INF;
-        return r;
+        bool acc_is_zero   = ((acc.flags & STICKY64_FLAG_NONZERO) == 0u) && !acc_is_nonfin;
+        bool scale_is_zero = (scale_exp == 0u && scale_mant == 0u);
+        if (acc_is_zero || scale_is_zero) {
+            StickyAccI64 nan_acc = sticky_i64_zero();
+            nan_acc.flags = STICKY64_FLAG_NAN;
+            return nan_acc;
+        }
+        StickyAccI64 inf_acc = sticky_i64_zero();
+        inf_acc.flags = (out_sign != 0u) ? (STICKY64_FLAG_NEG_INF | STICKY64_FLAG_SIGN) : STICKY64_FLAG_POS_INF;
+        return inf_acc;
     }
-    if ((acc.flags & STICKY64_FLAG_NONZERO) == 0u || (f_exp | f_mant) == 0u) {
-        StickyAccI64 r = sticky_i64_zero();
-        r.flags = out_sign;
-        return r;
+    // Exact +/-0.0 scale * finite accumulator -> clean zero (all RNE outputs canonicalize zero).
+    if ((scale_exp | scale_mant) == 0u) {
+        StickyAccI64 zero_acc = sticky_i64_zero();
+        zero_acc.flags = out_sign;
+        return zero_acc;
     }
-    uint f_sig24 = (f_exp == 0u) ? f_mant : (0x00800000u | f_mant);
-    int  f_e2    = (f_exp == 0u) ? -149 : (int(f_exp) - 150);
+    // Bug S4a: finite non-zero scale * dirty zero must preserve DIRTY + force-cold flags.
+    if ((acc.flags & STICKY64_FLAG_NONZERO) == 0u) {
+        StickyAccI64 zero_acc = sticky_i64_zero();
+        zero_acc.flags = ((acc.flags & STICKY64_FLAG_DIRTY) != 0u)
+            ? (out_sign | STICKY64_FORCE_COLD_FLAGS)
+            : out_sign;
+        return zero_acc;
+    }
+    uint scale_sig24 = (scale_exp == 0u) ? scale_mant : (0x00800000u | scale_mant);
+    int  scale_exp2  = (scale_exp == 0u) ? -149 : (int(scale_exp) - 150);
 
-    // 62-bit mag * 24-bit f_sig24 -> up to 86 bits in (p_hi_u32, p_mid_u32, p_lo_u32)
-    uint lo_hi, lo_lo;
-    umulExtended(acc.mag.x, f_sig24, lo_hi, lo_lo);
-    uint hi_hi, hi_lo;
-    umulExtended(acc.mag.y, f_sig24, hi_hi, hi_lo);
-    uint c1;
-    uint mid = uaddCarry(lo_hi, hi_lo, c1);
-    uint top = hi_hi + c1; // <= 24 bits (since acc.mag < 2^62 and f_sig24 < 2^24 -> product < 2^86)
+    // 62-bit mag * 24-bit scale_sig24 -> up to 86 bits in (top_word, mid_word, low_lo)
+    uint low_hi, low_lo;
+    umulExtended(acc.mag.x, scale_sig24, low_hi, low_lo);
+    uint high_hi, high_lo;
+    umulExtended(acc.mag.y, scale_sig24, high_hi, high_lo);
+    uint carry_mid;
+    uint mid_word = uaddCarry(low_hi, high_lo, carry_mid);
+    uint top_word = high_hi + carry_mid; // <= 24 bits (acc.mag < 2^62, scale_sig24 < 2^24 -> product < 2^86)
 
     uvec2 out_mag;
-    int   out_exp = acc.exp2 + f_e2;
-    if (top != 0u) {
-        int  msb_top = findMSB(top); // 0..23
-        uint shr     = uint(msb_top + 3); // shift right by (64 + msb_top - 61) = msb_top + 3 in [3..26]
-        uint dropped = lo_lo << (32u - shr);
-        out_mag.x    = (lo_lo >> shr) | (mid << (32u - shr));
-        out_mag.y    = (mid >> shr) | (top << (32u - shr));
-        out_mag.x   |= uint(dropped != 0u);
-        out_exp     += int(shr);
-    } else if ((mid >> 30u) != 0u) {
-        uint shr   = ((mid >> 31u) != 0u) ? 2u : 1u;
-        uint drop  = lo_lo << (32u - shr);
-        out_mag.x  = (lo_lo >> shr) | (mid << (32u - shr));
-        out_mag.y  = mid >> shr;
-        out_mag.x |= uint(drop != 0u);
-        out_exp   += int(shr);
+    int   out_exp = acc.exp2 + scale_exp2;
+    bool  dropped_nz = false;
+    if (top_word != 0u) {
+        int  msb_top = findMSB(top_word); // 0..23
+        uint shift_bits = uint(msb_top + 3); // shift right by (64 + msb_top - 61) in [3..26]
+        uint dropped = low_lo << (32u - shift_bits);
+        dropped_nz   = (dropped != 0u);
+        out_mag.x    = (low_lo >> shift_bits) | (mid_word << (32u - shift_bits));
+        out_mag.y    = (mid_word >> shift_bits) | (top_word << (32u - shift_bits));
+        out_mag.x   |= uint(dropped_nz);
+        out_exp     += int(shift_bits);
+    } else if ((mid_word >> 30u) != 0u) {
+        uint shift_bits = ((mid_word >> 31u) != 0u) ? 2u : 1u;
+        uint dropped    = low_lo << (32u - shift_bits);
+        dropped_nz = (dropped != 0u);
+        out_mag.x  = (low_lo >> shift_bits) | (mid_word << (32u - shift_bits));
+        out_mag.y  = mid_word >> shift_bits;
+        out_mag.x |= uint(dropped_nz);
+        out_exp   += int(shift_bits);
     } else {
-        out_mag = uvec2(lo_lo, mid);
+        out_mag = uvec2(low_lo, mid_word);
     }
 
-    StickyAccI64 res;
-    res.mag   = out_mag;
-    res.exp2  = out_exp;
-    res.flags = ((acc.flags & STICKY64_FLAG_SIGN) ^ f_sign) | STICKY64_FLAG_NONZERO;
-    return res;
+    uint old_err_enc = (acc.flags >> STICKY64_ERR_EXP_SHIFT) & STICKY64_EXP_MASK;
+    uint dirty_flag  = acc.flags & STICKY64_FLAG_DIRTY;
+    uint new_err_enc = (old_err_enc == 0u || old_err_enc == 1023u)
+        ? old_err_enc
+        : sticky64_encode_exp(sticky64_decode_exp(old_err_enc) + scale_exp2 + 24);
+    if (dropped_nz) {
+        dirty_flag  = STICKY64_FLAG_DIRTY;
+        new_err_enc = max(new_err_enc, sticky64_encode_exp(out_exp));
+    }
+
+    StickyAccI64 scaled_acc;
+    scaled_acc.mag   = out_mag;
+    scaled_acc.exp2  = out_exp;
+    scaled_acc.flags = ((acc.flags & STICKY64_FLAG_SIGN) ^ scale_sign) | STICKY64_FLAG_NONZERO
+                     | dirty_flag
+                     | (new_err_enc << STICKY64_ERR_EXP_SHIFT);
+    return scaled_acc;
 }
 
 // Convert exact StickyAccI64 to BF16 (u16) via single final IEEE-754 RNE cast.

@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+// Production-Spec MoE `moe_combine_sticky_i64.comp` (Layout B, 112 B PC, SpecId 0..5)
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv/OpUMod, 0 Int64)
+//   - Exact StickyAccI64 single-step BF16 RNE combine across top_k >= 1 experts & arbitrary
+//     BF16 router weights (gpu_vulkan/AGENTS.md §5), plus optional shared-expert addition!
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout B (6 SSBOs)
+//   binding 0: expert_outputs_bf16 ([N * top_k, hidden_size] packed u32 BF16 pairs)
+//   binding 1: shared_expert_bf16  (optional [N, hidden_size] packed u32 BF16 pairs when PC_FLAG_HAS_BIAS != 0)
+//   binding 2: router_weights_bf16 ([N, top_k] packed u32 BF16 pairs or 1 u32/weight)
+//   binding 3: kulisch_buf         (cold-failover worklist when PC_FLAG_IS_MODE_A_DRAFT == 0)
+//   binding 4: out_bf16            ([N, hidden_size] packed u32 BF16 pairs)
+//   binding 5: unused
+layout(std430, binding = 0) readonly  buffer ExpertOutBuf  { uint data[]; } exp_out;
+layout(std430, binding = 1) readonly  buffer SharedExpBuf  { uint data[]; } shared_out;
+layout(std430, binding = 2) readonly  buffer RouterWBuf    { uint data[]; } router_w;
+layout(std430, binding = 3)           buffer KulischBuf    { uint data[]; } kulisch_buf;
+layout(std430, binding = 4) writeonly buffer OutCombined   { uint data[]; } out_buf;
+layout(std430, binding = 5) readonly  buffer UnusedBuf5    { uint data[]; } unused_buf5;
+
+// pc.M = hidden_size, pc.N = num_tokens, pc.num_experts_or_survivors = top_k
+// pc.out_row_stride_u32 = (hidden_size + 1) >> 1
+void main() {
+    uint pair_idx = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint tok      = gl_WorkGroupID.y;
+    uint col0     = pair_idx << 1u;
+    if (col0 >= pc.M || tok >= pc.N) return;
+
+    uint top_k       = pc.num_experts_or_survivors;
+    uint slot_idx    = ((pc.flags & PC_FLAG_KULISCH_SLOT_1) != 0u) ? 1u : 0u;
+    bool emit_cold   = (pc.flags & PC_FLAG_IS_MODE_A_DRAFT) == 0u;
+    uint k_log2_ceil = (top_k <= 1u) ? 1u : uint(findMSB(top_k) + 1);
+    bool has_shared  = (pc.flags & PC_FLAG_HAS_BIAS) != 0u;
+    uint packed_out  = 0u;
+
+    [[dont_unroll]] for (uint h = 0u; h < 2u; ++h) {
+        uint col = col0 + h;
+        uint bf16_bits = 0u;
+        if (col < pc.M) {
+            StickyAccI64 acc = sticky_i64_zero();
+            [[dont_unroll]] for (uint k = 0u; k < top_k; ++k) {
+                uint router_weight_idx  = tok * top_k + k;
+                uint router_weight_word = router_w.data[router_weight_idx >> 1u];
+                uint router_weight_bf16 = (router_weight_word >> ((router_weight_idx & 1u) << 4u)) & 0xFFFFu;
+
+                uint expert_out_base = (tok * top_k + k) * pc.out_row_stride_u32;
+                uint expert_out_word = exp_out.data[expert_out_base + pair_idx];
+                uint expert_out_bf16 = (expert_out_word >> (h << 4u)) & 0xFFFFu;
+
+                acc = sticky_merge_i64(acc, sticky_i64_from_bf16_product(expert_out_bf16, router_weight_bf16));
+            }
+            if (has_shared) {
+                uint shared_out_word = shared_out.data[tok * pc.out_row_stride_u32 + pair_idx];
+                uint shared_out_bf16 = (shared_out_word >> (h << 4u)) & 0xFFFFu;
+                acc = sticky_merge_i64(acc, sticky_i64_from_bf16_bits(shared_out_bf16));
+            }
+            bf16_bits = sticky_i64_to_bf16_rne(acc);
+            if (emit_cold && sticky64_interval_needs_cold(acc, k_log2_ceil, 0u)) {
+                uint worklist_idx      = atomicAdd(kulisch_buf.data[slot_idx * 64u], 1u);
+                uint worklist_word_off = 128u + (worklist_idx << 2u);
+                kulisch_buf.data[worklist_word_off + 0u] = col;
+                kulisch_buf.data[worklist_word_off + 1u] = tok;
+                kulisch_buf.data[worklist_word_off + 2u] = 1023u;
+                kulisch_buf.data[worklist_word_off + 3u] = (acc.flags >> STICKY64_ERR_EXP_SHIFT) & STICKY64_EXP_MASK;
+            }
+        }
+        packed_out |= (bf16_bits << (h << 4u));
+    }
+
+    out_buf.data[(pc.token_offset + tok) * pc.out_row_stride_u32 + pair_idx] = packed_out;
+
+    if (emit_cold && gl_WorkGroupID.x == 0u && tok == 0u && gl_LocalInvocationID.x == 0u) {
+        kulisch_buf.data[(slot_idx ^ 1u) * 64u] = 0u;
+    }
+}

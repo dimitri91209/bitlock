@@ -17,17 +17,17 @@ pub use moe_dispatch::{
 use crate::next_gen_runtime::abi::{
     Buffer1Header, Buffer2Header, FormatId, MatrixPushConstants, NextGenDtype, NextGenLayoutKind,
     ACT_LAYOUT_MODE_STANDARD_A0_A1, PC_FLAG_ACT_LAYOUT_MODE_SHIFT, PC_FLAG_HAS_BIAS,
-    PC_FLAG_IS_MODE_A_DRAFT, PC_FLAG_IS_SPLIT_K_PASS1, PC_FLAG_NONFINITE_RESET_CONSUMERS_SHIFT,
-    PC_FLAG_RESET_NONFINITE_INDIRECT,
+    PC_FLAG_IS_MODE_A_DRAFT, PC_FLAG_IS_SPLIT_K_PASS1, PC_FLAG_KULISCH_SLOT_1,
+    PC_FLAG_NONFINITE_RESET_CONSUMERS_SHIFT, PC_FLAG_RESET_NONFINITE_INDIRECT,
 };
 use crate::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
 use crate::next_gen_runtime::dispatch_matrix::{
-    ctx_has_coop_mat, ctx_has_int_dot, plan_mode_a_swar_coop_split_k, record_stage_a_bf16,
-    MatrixDispatchScratch, VerifyStageFilter, STAGE_A_BLK_STRIDE_BYTES,
+    ctx_has_coop_mat, ctx_has_int_dot, plan_mode_a_swar_coop_split_k,
+    record_batched_kulisch_indirects, record_stage_a_bf16, KulischLaneLease, MatrixDispatchScratch,
+    VerifyStageFilter, KULISCH_COLD_LANES, STAGE_A_BLK_STRIDE_BYTES,
 };
 use crate::next_gen_runtime::subtractive_seven_octave::{
     clamp_subtractive_wg_size, record_subtractive_seven_octave_stage_a_slice_pass,
-    subtractive_coop_active_subgroups, subtractive_coop_rows_per_wg, subtractive_coop_wg_size,
 };
 use crate::next_gen_runtime::vulkan_context::{
     BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
@@ -73,6 +73,17 @@ pub struct Nvfp4Delta4PushConstants {
     pub aux_word_offset: u32,
     pub token_offset: u32,
     pub group_k_blocks: u32,
+}
+
+/// Exact zero-idle-wave (`S=32,64`) and zero-skipped-row (`S=16,32,64`) WG/SG selector
+/// matching `const uint MAX_SG = 2u;` in NVFP4 Tier-A CoopMat shaders.
+#[inline]
+pub(crate) fn nvfp4_coop_wg_and_subgroups(ctx: &NextGenVulkanContext) -> (u32, u32, u32) {
+    let cap = ctx.caps.max_compute_work_group_invocations.max(64);
+    let wg = ctx.base_spec.subgroup_size.saturating_mul(2).max(64).min(cap);
+    let active_sgs = (wg / ctx.base_spec.subgroup_size.max(1)).clamp(1, 2);
+    let rows_per_wg = active_sgs * 16;
+    (wg, active_sgs, rows_per_wg)
 }
 
 /// Return `true` when `weight` uses `FormatId::Nvfp4E2M1Delta4Scales = 9`.
@@ -164,9 +175,9 @@ pub fn record_nvfp4_draft_n1_ex(
     }
 
     let shader_name = if use_sdot_inline {
-        "gemv_nvfp4_draft_e2m1_delta4"
+        "gemv_nvfp4_draft_inline_bf16_e2m1_delta4_sdot"
     } else {
-        "gemv_nvfp4_draft_e2m1_delta4_swar"
+        "gemv_nvfp4_draft_e2m1_delta4_core13"
     };
     let wg_x = clamp_subtractive_wg_size(ctx, 64);
     let pipe = ctx.load_pipeline(shader_name, NextGenLayoutKind::LayoutB, Some(wg_x))?;
@@ -288,8 +299,185 @@ pub fn record_nvfp4_verify(
     )
 }
 
+struct PendingNvfp4DenseCold {
+    weight_buf1: BufferBinding,
+    weight_buf2: BufferBinding,
+    input_act: BufferBinding,
+    bias_binding: BufferBinding,
+    output_buf: BufferBinding,
+    push_constants: MatrixPushConstants,
+    kulisch_lane: KulischLaneLease,
+}
+
+/// Dispatch one or more `epilogue_nvfp4_kulisch_cold_e2m1_delta4_core13` (`LayoutB`, `WG=64`)
+/// indirect failovers sharing a single `compute_to_indirect` and optional
+/// `compute_and_indirect_read_to_compute` barrier pair.
+fn record_nvfp4_dense_cold_indirects(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    pending_items: &[PendingNvfp4DenseCold],
+    emit_trailing_barrier: bool,
+) -> Result<(), String> {
+    let cold_pipe = ctx.load_pipeline(
+        "epilogue_nvfp4_kulisch_cold_e2m1_delta4_core13",
+        NextGenLayoutKind::LayoutB,
+        Some(clamp_subtractive_wg_size(ctx, 64)),
+    )?;
+    record_batched_kulisch_indirects(rec, pending_items, emit_trailing_barrier, |rec, item| {
+        rec.dispatch_indirect(
+            &cold_pipe,
+            &[
+                item.weight_buf1,
+                item.weight_buf2,
+                item.input_act,
+                item.bias_binding,
+                item.output_buf,
+                item.kulisch_lane.worklist_binding,
+            ],
+            &item.push_constants,
+            item.kulisch_lane.indirect_buffer,
+            item.kulisch_lane.indirect_offset,
+        )
+    })
+}
+
+/// Dispatch one `LayoutE` NVFP4 direct producer (`gemv_nvfp4_direct_e2m1_delta4_{sdot,core13}`
+/// at `N == 1`, or `gemm_nvfp4_verify_e2m1_delta4_sdot` at `2 <= N <= 16` with `OpSDot`) bound
+/// to `kulisch_lane` and return its pending cold-Kulisch indirect descriptor.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_nvfp4_direct_producer(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut MatrixDispatchScratch,
+    weight: &LoadedNextGenWeight,
+    input_act: BufferBinding,
+    bias: Option<(BufferBinding, u32)>,
+    output: BufferBinding,
+    n_tokens: u32,
+    token_offset: u32,
+    out_row_stride_u32: u32,
+    out_dtype: NextGenDtype,
+    kulisch_lane: KulischLaneLease,
+) -> Result<PendingNvfp4DenseCold, String> {
+    let (
+        orig_m,
+        orig_k,
+        num_blk64,
+        nvfp4_flags,
+        b1_tiles_off,
+        bmp_off,
+        tbl_off,
+        exc_cnt,
+        inv_s2_bits,
+        buf2_tiles_off,
+    ) = extract_nvfp4_header_fields(weight)?;
+    let buf2 = weight
+        .weight_buf2
+        .as_ref()
+        .ok_or_else(|| format!("{}: missing NVFP4 weight_buf2", weight.logical_name))?;
+    let num_m_tiles = orig_m.div_ceil(16);
+    let (bias_bind, bias_word_off) = bias.unwrap_or_else(|| (ctx.dummy_binding(), 0));
+    let mut flags = pack_nvfp4_flags(out_dtype) | kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
+    if bias.is_some() {
+        flags |= PC_FLAG_HAS_BIAS;
+    }
+
+    let (shader_name, act_binding, b1_act_off, xt_act_off, grid_z) = if n_tokens == 1 {
+        if ctx_has_int_dot(ctx) {
+            (
+                "gemv_nvfp4_direct_e2m1_delta4_sdot",
+                input_act,
+                0u32,
+                0u32,
+                1u32,
+            )
+        } else {
+            let (b1_off, xt_off) =
+                record_stage_a_bf16(ctx, rec, scratch, input_act, None, 1, orig_k, false, false)?;
+            (
+                "gemv_nvfp4_direct_e2m1_delta4_core13",
+                BufferBinding::whole(&scratch.sliced_act_buf),
+                b1_off,
+                xt_off,
+                1u32,
+            )
+        }
+    } else {
+        let (b1_off, xt_off) = record_stage_a_bf16(
+            ctx, rec, scratch, input_act, None, n_tokens, orig_k, false, false,
+        )?;
+        (
+            "gemm_nvfp4_verify_e2m1_delta4_sdot",
+            BufferBinding::whole(&scratch.sliced_act_buf),
+            b1_off,
+            xt_off,
+            n_tokens.div_ceil(4).max(1),
+        )
+    };
+
+    let wg_x = clamp_subtractive_wg_size(ctx, 128);
+    let pipe = ctx.load_pipeline(shader_name, NextGenLayoutKind::LayoutE, Some(wg_x))?;
+    let push_constants: MatrixPushConstants = bytemuck::cast(Nvfp4Delta4PushConstants {
+        m: orig_m,
+        n: n_tokens,
+        k: orig_k,
+        num_blk64,
+        flags,
+        split_k_slices: 1,
+        split_k_tiles_per_slice: num_blk64,
+        num_experts_or_survivors: 1,
+        buf1_tiles_data_u32: b1_tiles_off,
+        wide_scale_bitmap_u32: bmp_off,
+        wide_scale_table_u32: tbl_off,
+        wide_scale_exception_count: exc_cnt,
+        buf2_tiles_data_u32: buf2_tiles_off,
+        weight_global_scale_inv_f32_bits: inv_s2_bits,
+        act_b1_or_rem_u32: b1_act_off,
+        act_x_t_u32: xt_act_off,
+        out_row_stride_u32,
+        bias_word_offset: bias_word_off,
+        activation_pair_index: 0,
+        moe_expert_desc_u32: 0,
+        num_m_tiles,
+        recip_num_blk64_mul: 0,
+        recip_num_blk64_shift: 0,
+        nvfp4_header_flags: nvfp4_flags,
+        funnel_norms_word_off: 0,
+        aux_word_offset: 0,
+        token_offset,
+        group_k_blocks: 1,
+    });
+    let weight_buf1 = BufferBinding::whole(&weight.weight_buf1);
+    let weight_buf2 = BufferBinding::whole(buf2);
+    rec.dispatch(
+        &pipe,
+        &[
+            weight_buf1,
+            weight_buf2,
+            act_binding,
+            bias_bind,
+            output,
+            ctx.dummy_binding(),
+            kulisch_lane.producer_binding,
+        ],
+        &push_constants,
+        num_m_tiles,
+        1,
+        grid_z,
+    )?;
+    Ok(PendingNvfp4DenseCold {
+        weight_buf1,
+        weight_buf2,
+        input_act,
+        bias_binding: bias_bind,
+        output_buf: output,
+        push_constants,
+        kulisch_lane,
+    })
+}
+
 /// Record concurrent NVFP4 sibling projections (`q/k/v` or `gate/up`) sharing `input_act` with
-/// ZERO intervening barriers and ONE single trailing `compute_barrier()` (`-66` barriers/token!).
+/// batched 4-lane cold-Kulisch indirect failovers (`chunks(KULISCH_COLD_LANES)`).
 #[allow(clippy::too_many_arguments)]
 pub fn record_nvfp4_siblings(
     ctx: &NextGenVulkanContext,
@@ -301,49 +489,492 @@ pub fn record_nvfp4_siblings(
     is_mode_a_draft: bool,
     out_dtype: NextGenDtype,
 ) -> Result<(), String> {
-    let can_fuse = is_mode_a_draft || n_tokens == 1 || (n_tokens <= 16 && ctx_has_int_dot(ctx));
-    for &(w, bias, out) in siblings {
-        let out_stride_u32 = if out_dtype == NextGenDtype::Fp32 {
-            w.orig_shape[0] as u32
-        } else {
-            w.orig_shape[0].div_ceil(2) as u32
-        };
-        let bias_arg = bias.map(|b| (b, 0u32));
-        if is_mode_a_draft {
+    if siblings.is_empty() {
+        return Ok(());
+    }
+    if is_mode_a_draft {
+        for &(weight, bias_opt, output) in siblings {
+            let out_stride_u32 = if out_dtype == NextGenDtype::Fp32 {
+                weight.orig_shape[0] as u32
+            } else {
+                weight.orig_shape[0].div_ceil(2) as u32
+            };
             record_nvfp4_draft_n1_ex(
                 ctx,
                 rec,
                 scratch,
-                w,
+                weight,
                 input_act,
-                bias_arg,
-                out,
+                bias_opt.map(|binding| (binding, 0u32)),
+                output,
                 n_tokens,
                 0,
                 out_stride_u32,
                 out_dtype,
-                !can_fuse,
-            )?;
-        } else {
-            record_nvfp4_verify_ex(
-                ctx,
-                rec,
-                scratch,
-                w,
-                input_act,
-                bias_arg,
-                out,
-                n_tokens,
-                0,
-                out_stride_u32,
-                out_dtype,
-                VerifyStageFilter::All,
-                !can_fuse,
+                false,
             )?;
         }
-    }
-    if can_fuse && !siblings.is_empty() {
         rec.compute_barrier();
+        return Ok(());
+    }
+
+    let can_batch_direct = n_tokens == 1 || (n_tokens <= 16 && ctx_has_int_dot(ctx));
+    if can_batch_direct {
+        let needs_stage_a =
+            (n_tokens == 1 && !ctx_has_int_dot(ctx)) || (n_tokens >= 2 && ctx_has_int_dot(ctx));
+        if needs_stage_a {
+            let first_k = siblings[0].0.orig_shape[1] as u32;
+            let _ = record_stage_a_bf16(
+                ctx, rec, scratch, input_act, None, n_tokens, first_k, false, false,
+            )?;
+        }
+        for chunk in siblings.chunks(KULISCH_COLD_LANES) {
+            let mut pending_cold = Vec::with_capacity(chunk.len());
+            for (lane_index, &(weight, bias_opt, output)) in chunk.iter().enumerate() {
+                let out_stride_u32 = if out_dtype == NextGenDtype::Fp32 {
+                    weight.orig_shape[0] as u32
+                } else {
+                    weight.orig_shape[0].div_ceil(2) as u32
+                };
+                let kulisch_lane = scratch.lease_kulisch_lane(lane_index);
+                let pending = dispatch_nvfp4_direct_producer(
+                    ctx,
+                    rec,
+                    scratch,
+                    weight,
+                    input_act,
+                    bias_opt.map(|binding| (binding, 0u32)),
+                    output,
+                    n_tokens,
+                    0,
+                    out_stride_u32,
+                    out_dtype,
+                    kulisch_lane,
+                )?;
+                pending_cold.push(pending);
+            }
+            record_nvfp4_dense_cold_indirects(ctx, rec, &pending_cold, true)?;
+        }
+        return Ok(());
+    }
+
+    let can_coop = n_tokens > 16
+        && ctx_has_coop_mat(ctx)
+        && matches!(ctx.base_spec.subgroup_size, 16 | 32 | 64)
+        && matches!(
+            (ctx.base_spec.cm_m, ctx.base_spec.cm_n, ctx.base_spec.cm_k),
+            (16, 16, 32) | (16, 16, 16) | (8, 16, 32) | (8, 8, 32) | (8, 16, 16)
+        );
+    let first_k = siblings[0].0.orig_shape[1] as u32;
+    let shared_k_and_valid = siblings.len() > 1
+        && siblings.iter().all(|(w, _, _)| {
+            w.orig_shape[1] as u32 == first_k
+                && w.buf1_header.is_some()
+                && w.buf2_header.is_some()
+                && w.weight_buf2.is_some()
+        });
+
+    if can_coop && shared_k_and_valid {
+        let (coop_wg, active_sgs, rows_per_wg) = nvfp4_coop_wg_and_subgroups(ctx);
+        let num_token_tiles = n_tokens.div_ceil(16).max(1);
+        let partials_align = (ctx.caps.min_storage_buffer_offset_alignment as usize).max(256);
+        let partials_cap = scratch.splitk_partials_buf.byte_len;
+        let coop_pipe = ctx.load_pipeline(
+            "gemm_nvfp4_verify_e2m1_delta4_coop",
+            NextGenLayoutKind::LayoutB,
+            Some(coop_wg),
+        )?;
+        let fixup_wg = clamp_subtractive_wg_size(ctx, 64);
+        let fixup_pipe = ctx.load_pipeline(
+            "epilogue_nvfp4_nonfinite_ieee754_core13",
+            NextGenLayoutKind::LayoutB,
+            Some(fixup_wg),
+        )?;
+        let ep_wg = clamp_subtractive_wg_size(ctx, 64);
+        let ep_pipe = ctx.load_pipeline(
+            "epilogue_nvfp4_splitk_scale_rne_core13",
+            NextGenLayoutKind::LayoutB,
+            Some(ep_wg),
+        )?;
+
+        struct PreparedNvfp4CoopSibling {
+            weight_buf1: BufferBinding,
+            weight_buf2: BufferBinding,
+            bias_bind: BufferBinding,
+            output: BufferBinding,
+            partials_slice: BufferBinding,
+            orig_m: u32,
+            orig_k: u32,
+            num_blk64: u32,
+            nvfp4_flags: u32,
+            b1_tiles_off: u32,
+            bmp_off: u32,
+            tbl_off: u32,
+            exc_cnt: u32,
+            inv_s2_bits: u32,
+            buf2_tiles_off: u32,
+            num_m_tiles: u32,
+            out_row_stride_u32: u32,
+            bias_word_off: u32,
+            base_flags: u32,
+            sk_slices: u32,
+            sk_tiles_per_slice: u32,
+            aligned_bytes: usize,
+            pass1_pc: MatrixPushConstants,
+        }
+
+        for chunk in siblings.chunks(KULISCH_COLD_LANES) {
+            if chunk.len() == 1 {
+                let (weight, bias_opt, output) = chunk[0];
+                let out_stride_u32 = if out_dtype == NextGenDtype::Fp32 {
+                    weight.orig_shape[0] as u32
+                } else {
+                    weight.orig_shape[0].div_ceil(2) as u32
+                };
+                record_nvfp4_verify_ex(
+                    ctx,
+                    rec,
+                    scratch,
+                    weight,
+                    input_act,
+                    bias_opt.map(|binding| (binding, 0u32)),
+                    output,
+                    n_tokens,
+                    0,
+                    out_stride_u32,
+                    out_dtype,
+                    VerifyStageFilter::All,
+                    true,
+                )?;
+                continue;
+            }
+
+            let chunk_sum_wg_x: u32 = chunk
+                .iter()
+                .map(|(w, _, _)| (w.orig_shape[0] as u32).div_ceil(rows_per_wg).max(1))
+                .sum();
+            let per_sib_budget = partials_cap / chunk.len();
+            let mut prepared: Vec<PreparedNvfp4CoopSibling> = Vec::with_capacity(chunk.len());
+            let mut total_partials_bytes = 0usize;
+            for &(weight, bias_opt, output) in chunk {
+                let (
+                    orig_m,
+                    orig_k,
+                    num_blk64,
+                    nvfp4_flags,
+                    b1_tiles_off,
+                    bmp_off,
+                    tbl_off,
+                    exc_cnt,
+                    inv_s2_bits,
+                    buf2_tiles_off,
+                ) = extract_nvfp4_header_fields(weight)?;
+                let buf2 = weight
+                    .weight_buf2
+                    .as_ref()
+                    .ok_or_else(|| format!("{}: missing NVFP4 weight_buf2", weight.logical_name))?;
+                let out_row_stride_u32 = if out_dtype == NextGenDtype::Fp32 {
+                    orig_m
+                } else {
+                    orig_m.div_ceil(2)
+                };
+                let (sk_slices, sk_tiles_per_slice) = plan_mode_a_swar_coop_split_k(
+                    orig_m,
+                    orig_k,
+                    n_tokens,
+                    active_sgs,
+                    ctx.estimated_compute_units(),
+                    chunk_sum_wg_x,
+                    1,
+                    per_sib_budget,
+                )
+                .map(|(slices, tiles_per, _)| (slices, tiles_per))
+                .unwrap_or((1u32, num_blk64));
+                let aligned_bytes = (sk_slices.max(1) as usize)
+                    .saturating_mul(orig_m as usize)
+                    .saturating_mul(n_tokens as usize)
+                    .saturating_mul(16)
+                    .max(partials_align)
+                    .div_ceil(partials_align)
+                    .saturating_mul(partials_align);
+                total_partials_bytes = total_partials_bytes.saturating_add(aligned_bytes);
+                let (bias_bind, bias_word_off) = bias_opt
+                    .map(|binding| (binding, 0u32))
+                    .unwrap_or_else(|| (ctx.dummy_binding(), 0));
+                let mut base_flags = pack_nvfp4_flags(out_dtype);
+                if bias_opt.is_some() {
+                    base_flags |= PC_FLAG_HAS_BIAS;
+                }
+                prepared.push(PreparedNvfp4CoopSibling {
+                    weight_buf1: BufferBinding::whole(&weight.weight_buf1),
+                    weight_buf2: BufferBinding::whole(buf2),
+                    bias_bind,
+                    output,
+                    partials_slice: ctx.dummy_binding(),
+                    orig_m,
+                    orig_k,
+                    num_blk64,
+                    nvfp4_flags,
+                    b1_tiles_off,
+                    bmp_off,
+                    tbl_off,
+                    exc_cnt,
+                    inv_s2_bits,
+                    buf2_tiles_off,
+                    num_m_tiles: orig_m.div_ceil(16),
+                    out_row_stride_u32,
+                    bias_word_off,
+                    base_flags,
+                    sk_slices,
+                    sk_tiles_per_slice,
+                    aligned_bytes,
+                    pass1_pc: MatrixPushConstants::default(),
+                });
+            }
+
+            if total_partials_bytes > partials_cap {
+                total_partials_bytes = 0;
+                for item in &mut prepared {
+                    item.sk_slices = 1;
+                    item.sk_tiles_per_slice = item.num_blk64;
+                    item.aligned_bytes = (item.orig_m as usize)
+                        .saturating_mul(n_tokens as usize)
+                        .saturating_mul(16)
+                        .max(partials_align)
+                        .div_ceil(partials_align)
+                        .saturating_mul(partials_align);
+                    total_partials_bytes = total_partials_bytes.saturating_add(item.aligned_bytes);
+                }
+            }
+
+            if total_partials_bytes > partials_cap {
+                for &(weight, bias_opt, output) in chunk {
+                    let out_stride_u32 = if out_dtype == NextGenDtype::Fp32 {
+                        weight.orig_shape[0] as u32
+                    } else {
+                        weight.orig_shape[0].div_ceil(2) as u32
+                    };
+                    record_nvfp4_verify_ex(
+                        ctx,
+                        rec,
+                        scratch,
+                        weight,
+                        input_act,
+                        bias_opt.map(|binding| (binding, 0u32)),
+                        output,
+                        n_tokens,
+                        0,
+                        out_stride_u32,
+                        out_dtype,
+                        VerifyStageFilter::All,
+                        true,
+                    )?;
+                }
+                continue;
+            }
+
+            let first_num_blk64 = prepared[0].num_blk64;
+            let act_records_bytes = (n_tokens as usize)
+                .saturating_mul(first_num_blk64 as usize)
+                .saturating_mul(STAGE_A_BLK_STRIDE_BYTES);
+            let act_btile_base_u32 = (((act_records_bytes + 255) & !255) / 4) as u32;
+
+            scratch.stage_a_done.clear();
+            record_subtractive_seven_octave_stage_a_slice_pass(
+                ctx,
+                rec,
+                input_act,
+                None,
+                BufferBinding::whole(&scratch.sliced_act_buf),
+                BufferBinding::whole(&scratch.subtractive_nonfinite_indirect_buf),
+                n_tokens,
+                first_k,
+                act_btile_base_u32,
+                0,
+                1,
+                ACT_LAYOUT_MODE_STANDARD_A0_A1,
+                false,
+                NextGenDtype::Bf16,
+            )?;
+            rec.compute_barrier();
+
+            let sliced_act_binding = BufferBinding::whole(&scratch.sliced_act_buf);
+            let nonfinite_indirect_binding =
+                BufferBinding::whole(&scratch.subtractive_nonfinite_indirect_buf);
+            let dummy_binding = ctx.dummy_binding();
+            let mut partials_offset = 0usize;
+            for item in &mut prepared {
+                item.partials_slice = BufferBinding::slice(
+                    &scratch.splitk_partials_buf,
+                    partials_offset as u64,
+                    item.aligned_bytes as u64,
+                );
+                partials_offset = partials_offset.saturating_add(item.aligned_bytes);
+                let mut pass1_flags = item.base_flags;
+                if item.sk_slices > 1 {
+                    pass1_flags |= PC_FLAG_IS_SPLIT_K_PASS1;
+                }
+                item.pass1_pc = bytemuck::cast(Nvfp4Delta4PushConstants {
+                    m: item.orig_m,
+                    n: n_tokens,
+                    k: item.orig_k,
+                    num_blk64: item.num_blk64,
+                    flags: pass1_flags
+                        | (ACT_LAYOUT_MODE_STANDARD_A0_A1 << PC_FLAG_ACT_LAYOUT_MODE_SHIFT),
+                    split_k_slices: item.sk_slices,
+                    split_k_tiles_per_slice: item.sk_tiles_per_slice,
+                    num_experts_or_survivors: 1,
+                    buf1_tiles_data_u32: item.b1_tiles_off,
+                    wide_scale_bitmap_u32: item.bmp_off,
+                    wide_scale_table_u32: item.tbl_off,
+                    wide_scale_exception_count: item.exc_cnt,
+                    buf2_tiles_data_u32: item.buf2_tiles_off,
+                    weight_global_scale_inv_f32_bits: item.inv_s2_bits,
+                    act_b1_or_rem_u32: act_btile_base_u32,
+                    act_x_t_u32: 0,
+                    out_row_stride_u32: item.out_row_stride_u32,
+                    bias_word_offset: item.bias_word_off,
+                    activation_pair_index: 0,
+                    moe_expert_desc_u32: 0,
+                    num_m_tiles: item.num_m_tiles,
+                    recip_num_blk64_mul: 0,
+                    recip_num_blk64_shift: 0,
+                    nvfp4_header_flags: item.nvfp4_flags,
+                    funnel_norms_word_off: 0,
+                    aux_word_offset: 0,
+                    token_offset: 0,
+                    group_k_blocks: 1,
+                });
+                let wg_x_groups = item.orig_m.div_ceil(rows_per_wg);
+                rec.dispatch(
+                    &coop_pipe,
+                    &[
+                        item.weight_buf1,
+                        item.weight_buf2,
+                        sliced_act_binding,
+                        nonfinite_indirect_binding,
+                        item.partials_slice,
+                        dummy_binding,
+                    ],
+                    &item.pass1_pc,
+                    wg_x_groups,
+                    item.sk_slices,
+                    num_token_tiles,
+                )?;
+            }
+            rec.compute_to_indirect_barrier();
+
+            let nf_slot_binding = scratch.nonfinite_indirect_slot_binding(0);
+            let nf_indirect_buf = scratch.subtractive_nonfinite_indirect_buf.raw_buffer();
+            let nf_indirect_off = scratch.nonfinite_indirect_slot_offset(0);
+            let chunk_consumers = chunk.len() as u32;
+            for item in &prepared {
+                let mut fixup_pc = item.pass1_pc;
+                fixup_pc.flags |= PC_FLAG_RESET_NONFINITE_INDIRECT
+                    | (chunk_consumers << PC_FLAG_NONFINITE_RESET_CONSUMERS_SHIFT);
+                rec.dispatch_indirect_raw_pc(
+                    &fixup_pipe,
+                    &[
+                        item.weight_buf1,
+                        item.weight_buf2,
+                        input_act,
+                        sliced_act_binding,
+                        item.partials_slice,
+                        nf_slot_binding,
+                    ],
+                    bytemuck::bytes_of(&fixup_pc),
+                    nf_indirect_buf,
+                    nf_indirect_off,
+                )?;
+            }
+            rec.compute_and_indirect_read_to_compute_barrier();
+
+            let mut pending_cold = Vec::with_capacity(prepared.len());
+            for (lane_index, item) in prepared.iter().enumerate() {
+                let kulisch_lane = scratch.lease_kulisch_lane(lane_index);
+                let ep_flags = item.base_flags | kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
+                let ep_pc: MatrixPushConstants = bytemuck::cast(Nvfp4Delta4PushConstants {
+                    m: item.orig_m,
+                    n: n_tokens,
+                    k: item.orig_k,
+                    num_blk64: item.num_blk64,
+                    flags: ep_flags,
+                    split_k_slices: item.sk_slices,
+                    split_k_tiles_per_slice: item.sk_tiles_per_slice,
+                    num_experts_or_survivors: 1,
+                    buf1_tiles_data_u32: item.b1_tiles_off,
+                    wide_scale_bitmap_u32: item.bmp_off,
+                    wide_scale_table_u32: item.tbl_off,
+                    wide_scale_exception_count: item.exc_cnt,
+                    buf2_tiles_data_u32: item.buf2_tiles_off,
+                    weight_global_scale_inv_f32_bits: item.inv_s2_bits,
+                    act_b1_or_rem_u32: 0,
+                    act_x_t_u32: 0,
+                    out_row_stride_u32: item.out_row_stride_u32,
+                    bias_word_offset: item.bias_word_off,
+                    activation_pair_index: 0,
+                    moe_expert_desc_u32: 0,
+                    num_m_tiles: item.num_m_tiles,
+                    recip_num_blk64_mul: 0,
+                    recip_num_blk64_shift: 0,
+                    nvfp4_header_flags: item.nvfp4_flags,
+                    funnel_norms_word_off: 0,
+                    aux_word_offset: 0,
+                    token_offset: 0,
+                    group_k_blocks: 1,
+                });
+                let wg_x = item.orig_m.div_ceil(2).div_ceil(ep_wg);
+                rec.dispatch(
+                    &ep_pipe,
+                    &[
+                        item.partials_slice,
+                        dummy_binding,
+                        kulisch_lane.producer_binding,
+                        item.bias_bind,
+                        item.output,
+                        dummy_binding,
+                    ],
+                    &ep_pc,
+                    wg_x,
+                    n_tokens,
+                    1,
+                )?;
+                pending_cold.push(PendingNvfp4DenseCold {
+                    weight_buf1: item.weight_buf1,
+                    weight_buf2: item.weight_buf2,
+                    input_act,
+                    bias_binding: item.bias_bind,
+                    output_buf: item.output,
+                    push_constants: ep_pc,
+                    kulisch_lane,
+                });
+            }
+            record_nvfp4_dense_cold_indirects(ctx, rec, &pending_cold, true)?;
+        }
+        return Ok(());
+    }
+
+    for &(weight, bias_opt, output) in siblings {
+        let out_stride_u32 = if out_dtype == NextGenDtype::Fp32 {
+            weight.orig_shape[0] as u32
+        } else {
+            weight.orig_shape[0].div_ceil(2) as u32
+        };
+        record_nvfp4_verify_ex(
+            ctx,
+            rec,
+            scratch,
+            weight,
+            input_act,
+            bias_opt.map(|binding| (binding, 0u32)),
+            output,
+            n_tokens,
+            0,
+            out_stride_u32,
+            out_dtype,
+            VerifyStageFilter::All,
+            true,
+        )?;
     }
     Ok(())
 }
@@ -403,72 +1034,26 @@ fn record_nvfp4_verify_ex(
         VerifyStageFilter::All | VerifyStageFilter::Pass2EpilogueOnly
     );
 
-    // Fast single-dispatch Exact N = 1 Direct GEMV (inline raw BF16 on OpSDot: 0 Stage-A dispatch/barrier!).
+    // Fast single-dispatch Exact N = 1 Direct GEMV (inline raw BF16 on OpSDot: 0 Stage-A dispatch/barrier!)
+    // paired with zero-D2H cold Kulisch indirect failover (`LayoutE`).
     if n_tokens == 1 {
         if run_pass1 {
-            let use_sdot_inline = ctx_has_int_dot(ctx);
-            let (act_binding, b1_act_off, xt_act_off) = if use_sdot_inline {
-                (input_act, 0u32, 0u32)
-            } else {
-                let (b1_off, xt_off) =
-                    record_stage_a_bf16(ctx, rec, scratch, input_act, None, 1, orig_k, false, false)?;
-                (BufferBinding::whole(&scratch.sliced_act_buf), b1_off, xt_off)
-            };
-            let shader_name = if use_sdot_inline {
-                "gemv_nvfp4_direct_e2m1_delta4"
-            } else {
-                "gemv_nvfp4_direct_e2m1_delta4_swar"
-            };
-            let wg_x = clamp_subtractive_wg_size(ctx, 128);
-            let pipe = ctx.load_pipeline(shader_name, NextGenLayoutKind::LayoutB, Some(wg_x))?;
-            let pc: MatrixPushConstants = bytemuck::cast(Nvfp4Delta4PushConstants {
-                m: orig_m,
-                n: 1,
-                k: orig_k,
-                num_blk64,
-                flags: base_flags,
-                split_k_slices: 1,
-                split_k_tiles_per_slice: num_blk64,
-                num_experts_or_survivors: 1,
-                buf1_tiles_data_u32: b1_tiles_off,
-                wide_scale_bitmap_u32: bmp_off,
-                wide_scale_table_u32: tbl_off,
-                wide_scale_exception_count: exc_cnt,
-                buf2_tiles_data_u32: buf2_tiles_off,
-                weight_global_scale_inv_f32_bits: inv_s2_bits,
-                act_b1_or_rem_u32: b1_act_off,
-                act_x_t_u32: xt_act_off,
-                out_row_stride_u32,
-                bias_word_offset: bias_word_off,
-                activation_pair_index: 0,
-                moe_expert_desc_u32: 0,
-                num_m_tiles,
-                recip_num_blk64_mul: 0,
-                recip_num_blk64_shift: 0,
-                nvfp4_header_flags: nvfp4_flags,
-                funnel_norms_word_off: 0,
-                aux_word_offset: 0,
+            let kulisch_lane = scratch.lease_kulisch_lane(0);
+            let pending = dispatch_nvfp4_direct_producer(
+                ctx,
+                rec,
+                scratch,
+                weight,
+                input_act,
+                bias,
+                output,
+                1,
                 token_offset,
-                group_k_blocks: 1,
-            });
-            rec.dispatch(
-                &pipe,
-                &[
-                    BufferBinding::whole(&weight.weight_buf1),
-                    BufferBinding::whole(buf2),
-                    act_binding,
-                    bias_bind,
-                    output,
-                    ctx.dummy_binding(),
-                ],
-                &pc,
-                num_m_tiles,
-                1,
-                1,
+                out_row_stride_u32,
+                out_dtype,
+                kulisch_lane,
             )?;
-            if emit_barrier {
-                rec.compute_barrier();
-            }
+            record_nvfp4_dense_cold_indirects(ctx, rec, &[pending], emit_barrier)?;
         }
         return Ok(());
     }
@@ -476,8 +1061,8 @@ fn record_nvfp4_verify_ex(
     // N >= 2 Verify path:
     //   - For N <= 16 (speculative burst Verify & short prefill), NVFP4 is strictly memory-bandwidth
     //     bound (`560 B/tile`). Single-pass `B0+B1+cold` `OpSDot` (`gemm_nvfp4_verify_e2m1_delta4_sdot`,
-    //     `0` LDS, `Pre=37` VGPRs, `Stage A` cached across QKV/GateUp) runs ~4x faster than multi-band
-    //     `CoopMat` (`~7-9 ms` vs `~34 ms`).
+    //     `2,048 B` LDS, `Pre=55` VGPRs, `Stage A` cached across QKV/GateUp) writes BF16 directly
+    //     with `0` partials and `0` epilogue pass.
     //   - For N > 16 (long prefill / compute-bound batches), dispatch `Tier A` `CoopMat`
     //     (`gemm_nvfp4_verify_e2m1_delta4_coop`) with dynamic `SpecId 0..5` multi-shape tiling.
     let can_coop = n_tokens > 16
@@ -488,12 +1073,7 @@ fn record_nvfp4_verify_ex(
             (16, 16, 32) | (16, 16, 16) | (8, 16, 32) | (8, 8, 32) | (8, 16, 16)
         );
     let num_token_tiles = n_tokens.div_ceil(16).max(1);
-    let coop_wg = if ctx.base_spec.subgroup_size >= 32 {
-        clamp_subtractive_wg_size(ctx, 64)
-    } else {
-        subtractive_coop_wg_size(ctx)
-    };
-    let active_sgs = subtractive_coop_active_subgroups(ctx, coop_wg);
+    let (coop_wg, active_sgs, rows_per_wg) = nvfp4_coop_wg_and_subgroups(ctx);
     let (sk_slices, sk_tiles_per_slice) = if can_coop {
         if let Some((slices, tiles_per, _)) = plan_mode_a_swar_coop_split_k(
             orig_m,
@@ -551,7 +1131,6 @@ fn record_nvfp4_verify_ex(
 
     if run_pass1 {
         if can_coop {
-            let rows_per_wg = subtractive_coop_rows_per_wg(ctx, coop_wg);
             let wg_x_groups = orig_m.div_ceil(rows_per_wg);
             let pipe = ctx.load_pipeline(
                 "gemm_nvfp4_verify_e2m1_delta4_coop",
@@ -609,7 +1188,7 @@ fn record_nvfp4_verify_ex(
             // (0 waves launched on finite activations; self-resets indirect slot 0).
             let fixup_wg = clamp_subtractive_wg_size(ctx, 64);
             let fixup_pipe = ctx.load_pipeline(
-                "epilogue_nvfp4_nonfinite_ieee754",
+                "epilogue_nvfp4_nonfinite_ieee754_core13",
                 NextGenLayoutKind::LayoutB,
                 Some(fixup_wg),
             )?;
@@ -631,69 +1210,31 @@ fn record_nvfp4_verify_ex(
                 scratch.nonfinite_indirect_slot_offset(0),
             )?;
         } else {
-            let (b1_act_off, xt_act_off) =
-                record_stage_a_bf16(ctx, rec, scratch, input_act, None, n_tokens, orig_k, false, false)?;
             let use_sdot = ctx_has_int_dot(ctx);
             if use_sdot {
-                // Fused 1-pass 16x-K-parallel 4-token-tile OpSDot Verify (writes BF16 directly to output;
-                // 0 Split-K partials, 0 epilogue pass!).
-                let wg_x = clamp_subtractive_wg_size(ctx, 128);
-                let pipe = ctx.load_pipeline(
-                    "gemm_nvfp4_verify_e2m1_delta4_sdot",
-                    NextGenLayoutKind::LayoutB,
-                    Some(wg_x),
-                )?;
-                let pc: MatrixPushConstants = bytemuck::cast(Nvfp4Delta4PushConstants {
-                    m: orig_m,
-                    n: n_tokens,
-                    k: orig_k,
-                    num_blk64,
-                    flags: base_flags,
-                    split_k_slices: 1,
-                    split_k_tiles_per_slice: num_blk64,
-                    num_experts_or_survivors: 1,
-                    buf1_tiles_data_u32: b1_tiles_off,
-                    wide_scale_bitmap_u32: bmp_off,
-                    wide_scale_table_u32: tbl_off,
-                    wide_scale_exception_count: exc_cnt,
-                    buf2_tiles_data_u32: buf2_tiles_off,
-                    weight_global_scale_inv_f32_bits: inv_s2_bits,
-                    act_b1_or_rem_u32: b1_act_off,
-                    act_x_t_u32: xt_act_off,
-                    out_row_stride_u32,
-                    bias_word_offset: bias_word_off,
-                    activation_pair_index: 0,
-                    moe_expert_desc_u32: 0,
-                    num_m_tiles,
-                    recip_num_blk64_mul: 0,
-                    recip_num_blk64_shift: 0,
-                    nvfp4_header_flags: nvfp4_flags,
-                    funnel_norms_word_off: 0,
-                    aux_word_offset: 0,
+                // Fused 1-pass 16x-K-parallel 4-token-tile OpSDot Verify (`LayoutE` + cold Kulisch;
+                // writes BF16 directly to output with 0 Split-K partials and 0 epilogue pass!).
+                let kulisch_lane = scratch.lease_kulisch_lane(0);
+                let pending = dispatch_nvfp4_direct_producer(
+                    ctx,
+                    rec,
+                    scratch,
+                    weight,
+                    input_act,
+                    bias,
+                    output,
+                    n_tokens,
                     token_offset,
-                    group_k_blocks: 1,
-                });
-                let num_tok4_tiles = n_tokens.div_ceil(4).max(1);
-                rec.dispatch(
-                    &pipe,
-                    &[
-                        BufferBinding::whole(&weight.weight_buf1),
-                        BufferBinding::whole(buf2),
-                        BufferBinding::whole(&scratch.sliced_act_buf),
-                        bias_bind,
-                        output,
-                        ctx.dummy_binding(),
-                    ],
-                    &pc,
-                    num_m_tiles,
-                    1,
-                    num_tok4_tiles,
+                    out_row_stride_u32,
+                    out_dtype,
+                    kulisch_lane,
                 )?;
-                if emit_barrier {
-                    rec.compute_barrier();
-                }
+                record_nvfp4_dense_cold_indirects(ctx, rec, &[pending], emit_barrier)?;
                 return Ok(());
             } else {
+                let (b1_act_off, xt_act_off) = record_stage_a_bf16(
+                    ctx, rec, scratch, input_act, None, n_tokens, orig_k, false, false,
+                )?;
                 let target_wg = if n_tokens <= 4 {
                     64
                 } else if n_tokens <= 8 {
@@ -703,7 +1244,7 @@ fn record_nvfp4_verify_ex(
                 };
                 let wg_x = clamp_subtractive_wg_size(ctx, target_wg);
                 let pipe = ctx.load_pipeline(
-                    "gemm_nvfp4_verify_e2m1_delta4_swar",
+                    "gemm_nvfp4_verify_e2m1_delta4_core13",
                     NextGenLayoutKind::LayoutB,
                     Some(wg_x),
                 )?;
@@ -760,18 +1301,20 @@ fn record_nvfp4_verify_ex(
     if run_pass2 {
         let ep_wg = clamp_subtractive_wg_size(ctx, 64);
         let pipe = ctx.load_pipeline(
-            "epilogue_nvfp4_splitk_scale_rne",
+            "epilogue_nvfp4_splitk_scale_rne_core13",
             NextGenLayoutKind::LayoutB,
             Some(ep_wg),
         )?;
         let num_pairs = orig_m.div_ceil(2);
         let wg_x = num_pairs.div_ceil(ep_wg);
+        let kulisch_lane = scratch.lease_kulisch_lane(0);
+        let ep_flags = base_flags | kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
         let pc: MatrixPushConstants = bytemuck::cast(Nvfp4Delta4PushConstants {
             m: orig_m,
             n: n_tokens,
             k: orig_k,
             num_blk64,
-            flags: base_flags,
+            flags: ep_flags,
             split_k_slices: sk_slices,
             split_k_tiles_per_slice: sk_tiles_per_slice,
             num_experts_or_survivors: 1,
@@ -801,7 +1344,7 @@ fn record_nvfp4_verify_ex(
             &[
                 BufferBinding::whole(&scratch.splitk_partials_buf),
                 ctx.dummy_binding(),
-                ctx.dummy_binding(),
+                kulisch_lane.producer_binding,
                 bias_bind,
                 output,
                 ctx.dummy_binding(),
@@ -811,7 +1354,16 @@ fn record_nvfp4_verify_ex(
             n_tokens,
             1,
         )?;
-        rec.compute_barrier();
+        let pending = PendingNvfp4DenseCold {
+            weight_buf1: BufferBinding::whole(&weight.weight_buf1),
+            weight_buf2: BufferBinding::whole(buf2),
+            input_act,
+            bias_binding: bias_bind,
+            output_buf: output,
+            push_constants: pc,
+            kulisch_lane,
+        };
+        record_nvfp4_dense_cold_indirects(ctx, rec, &[pending], true)?;
     }
 
     Ok(())
@@ -832,7 +1384,7 @@ static NVFP4_PASSTHROUGH_REGISTRY: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 /// Register raw NVFP4 `.safetensors` companion buffers (`weight_scale` + global scale) for
-/// pure-integer `FormatId::Passthrough` execution (`gemv_nvfp4_passthrough.comp`).
+/// pure-integer `FormatId::Passthrough` execution (`gemv_nvfp4_passthrough_core13.comp`).
 pub fn register_nvfp4_passthrough(
     weight_handle: crate::backends::vulkan::loader::VkBuffer,
     meta: Nvfp4PassthroughMeta,
@@ -855,6 +1407,7 @@ pub fn is_nvfp4_passthrough_weight(weight: &LoadedNextGenWeight) -> bool {
 pub fn record_nvfp4_passthrough(
     ctx: &NextGenVulkanContext,
     rec: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut MatrixDispatchScratch,
     weight: &LoadedNextGenWeight,
     input_act: BufferBinding,
     bias_opt: Option<BufferBinding>,
@@ -884,7 +1437,10 @@ pub fn record_nvfp4_passthrough(
         NextGenDtype::Fp32 => m,
         _ => m.div_ceil(2),
     };
-    let mut flags = (out_dtype.as_u32() & 0xF) | ((act_dtype.as_u32() & 0xF) << 4);
+    let kulisch_lane = scratch.lease_kulisch_lane(0);
+    let mut flags = (out_dtype.as_u32() & 0xF)
+        | ((act_dtype.as_u32() & 0xF) << 4)
+        | kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
     if bias_opt.is_some() {
         flags |= PC_FLAG_HAS_BIAS;
     }
@@ -904,7 +1460,7 @@ pub fn record_nvfp4_passthrough(
     });
     let wg_x = clamp_subtractive_wg_size(ctx, 128);
     let pipe = ctx.load_pipeline(
-        "gemv_nvfp4_passthrough",
+        "gemv_nvfp4_passthrough_core13",
         NextGenLayoutKind::LayoutB,
         Some(wg_x),
     )?;
@@ -914,10 +1470,31 @@ pub fn record_nvfp4_passthrough(
         input_act,
         bias_opt.unwrap_or_else(|| ctx.dummy_binding()),
         out_buf,
-        ctx.dummy_binding(),
+        kulisch_lane.producer_binding,
     ];
     rec.dispatch(&pipe, &bindings, &pc, num_m_tiles, 1, num_tokens)?;
-    rec.compute_barrier();
+    rec.compute_to_indirect_barrier();
+    let cold_pipe = ctx.load_pipeline(
+        "epilogue_nvfp4_kulisch_cold_passthrough_core13",
+        NextGenLayoutKind::LayoutB,
+        Some(clamp_subtractive_wg_size(ctx, 64)),
+    )?;
+    let cold_bindings = [
+        BufferBinding::whole(&weight.weight_buf1),
+        BufferBinding::whole(&meta.weight_scale),
+        input_act,
+        bias_opt.unwrap_or_else(|| ctx.dummy_binding()),
+        out_buf,
+        kulisch_lane.worklist_binding,
+    ];
+    rec.dispatch_indirect(
+        &cold_pipe,
+        &cold_bindings,
+        &pc,
+        kulisch_lane.indirect_buffer,
+        kulisch_lane.indirect_offset,
+    )?;
+    rec.compute_and_indirect_read_to_compute_barrier();
     Ok(())
 }
 
@@ -926,6 +1503,7 @@ pub fn record_nvfp4_passthrough(
 pub fn record_nvfp4_moe_3d_passthrough(
     ctx: &NextGenVulkanContext,
     rec: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut MatrixDispatchScratch,
     weight_slab: &LoadedNextGenWeight,
     input_act: BufferBinding,
     aux_routing_buf: BufferBinding,
@@ -957,7 +1535,10 @@ pub fn record_nvfp4_moe_3d_passthrough(
         NextGenDtype::Fp32 => num_rows,
         _ => num_rows.div_ceil(2),
     };
-    let flags = (out_dtype.as_u32() & 0xF) | ((act_dtype.as_u32() & 0xF) << 4);
+    let kulisch_lane = scratch.lease_kulisch_lane(0);
+    let flags = (out_dtype.as_u32() & 0xF)
+        | ((act_dtype.as_u32() & 0xF) << 4)
+        | kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
     let nvfp4_header_flags = if meta.has_global_scale && meta.expert_global_scales.is_some() {
         1u32 << 1
     } else {
@@ -996,24 +1577,49 @@ pub fn record_nvfp4_moe_3d_passthrough(
     });
     let wg_x = clamp_subtractive_wg_size(ctx, 128);
     let pipe = ctx.load_pipeline(
-        "moe_gemm_3d_nvfp4_passthrough",
-        NextGenLayoutKind::LayoutB,
+        "moe_nvfp4_gemm_3d_passthrough_core13",
+        NextGenLayoutKind::LayoutE,
         Some(wg_x),
     )?;
+    let gscale_bind = meta
+        .expert_global_scales
+        .as_deref()
+        .map(BufferBinding::whole)
+        .unwrap_or_else(|| ctx.dummy_binding());
     let bindings = [
         BufferBinding::whole(&weight_slab.weight_buf1),
         BufferBinding::whole(&meta.weight_scale),
         input_act,
-        meta.expert_global_scales
-            .as_deref()
-            .map(BufferBinding::whole)
-            .unwrap_or_else(|| ctx.dummy_binding()),
+        gscale_bind,
         out_buf,
         aux_routing_buf,
+        kulisch_lane.producer_binding,
     ];
     rec.dispatch(&pipe, &bindings, &pc, num_m_tiles, 1, n_assignments)?;
+    rec.compute_to_indirect_barrier();
+    let cold_pipe = ctx.load_pipeline(
+        "epilogue_nvfp4_kulisch_cold_moe_passthrough_core13",
+        NextGenLayoutKind::LayoutE,
+        Some(clamp_subtractive_wg_size(ctx, 64)),
+    )?;
+    let cold_bindings = [
+        BufferBinding::whole(&weight_slab.weight_buf1),
+        BufferBinding::whole(&meta.weight_scale),
+        input_act,
+        gscale_bind,
+        out_buf,
+        aux_routing_buf,
+        kulisch_lane.worklist_binding,
+    ];
+    rec.dispatch_indirect(
+        &cold_pipe,
+        &cold_bindings,
+        &pc,
+        kulisch_lane.indirect_buffer,
+        kulisch_lane.indirect_offset,
+    )?;
     if emit_trailing_barrier {
-        rec.compute_barrier();
+        rec.compute_and_indirect_read_to_compute_barrier();
     }
     Ok(())
 }
@@ -1126,6 +1732,7 @@ mod passthrough_tests {
         record_nvfp4_passthrough(
             &ctx,
             &mut rec,
+            &mut scratch,
             &pass_weight,
             BufferBinding::whole(&x_gpu),
             None,
@@ -1518,7 +2125,7 @@ mod passthrough_tests {
                     .allocator
                     .alloc_device_buffer(n * m * 2 + 256)
                     .expect("gptq out");
-                let scratch =
+                let mut scratch =
                     MatrixDispatchScratch::allocate(&ctx, n as u32, k as u32, m as u32)
                         .expect("scratch");
                 let mut rec = ctx.begin_recording(true).expect("rec");
@@ -1528,7 +2135,7 @@ mod passthrough_tests {
                     &weight,
                     BufferBinding::whole(&x_gpu),
                     BufferBinding::whole(&out_gpu),
-                    &scratch,
+                    &mut scratch,
                     n as u32,
                     NextGenDtype::Bf16,
                     NextGenDtype::Bf16,

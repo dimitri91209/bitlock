@@ -20,6 +20,9 @@ import sys
 sys.dont_write_bytecode = True
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+import tier_and_naming_gate
 REPO_ROOT = os.path.abspath(os.path.join(ROOT, "..", ".."))
 BF16_ROOT = os.path.join(ROOT, "bf16")
 INC_DIR = os.path.join(BF16_ROOT, "include")
@@ -35,80 +38,58 @@ FROZEN_INITIAL_ALLOWLIST = {
     ("dedicated_subtractive_abi_structs", "engine/src/next_gen_codec/binary_format.rs"): "Slice 1A",
     ("dedicated_subtractive_abi_structs", "engine/src/next_gen_runtime/abi.rs"): "Slice 1A",
     ("dedicated_subtractive_abi_structs", "gpu_vulkan/next_gen/bf16/include/subtractive_seven_octave_abi.glsl"): "Slice 1A",
-    ("dual_decoder_uber_shader", "gpu_vulkan/next_gen/bf16/gemm/gemm_subtractive_seven_octave_dual_window_verify_coop.comp"): "Slice 2",
-    ("dual_decoder_uber_shader", "gpu_vulkan/next_gen/bf16/gemm/gemm_subtractive_seven_octave_n16_verify_coop.comp"): "Slice 2",
-    ("dual_decoder_uber_shader", "gpu_vulkan/next_gen/bf16/gemv/gemv_bf16_draft_subtractive_seven_octave.comp"): "Slice 3",
+    ("dual_decoder_uber_shader", "gpu_vulkan/next_gen/bf16/tier_a_coopmat/gemm/gemm_bf16_subtractive_seven_octave_dual_window_verify_coop.comp"): "Slice 2",
+    ("dual_decoder_uber_shader", "gpu_vulkan/next_gen/bf16/tier_a_coopmat/gemm/gemm_bf16_subtractive_seven_octave_n16_verify_coop.comp"): "Slice 2",
+    ("dual_decoder_uber_shader", "gpu_vulkan/next_gen/bf16/tier_b_sdot/gemv/gemv_bf16_draft_subtractive_seven_octave_mode0_aligned_sdot.comp"): "Slice 3",
     ("hijacked_abi_field_or_shorthand", "engine/src/next_gen_codec/subtractive_seven_octave.rs"): "Slice 1A",
     ("hijacked_abi_field_or_shorthand", "engine/src/next_gen_codec/verify_lossless.rs"): "Slice 1A",
     ("hijacked_abi_field_or_shorthand", "engine/src/next_gen_runtime/abi.rs"): "Slice 1A",
     ("hijacked_abi_field_or_shorthand", "engine/src/next_gen_runtime/dispatch_matrix.rs"): "Slice 1A",
     ("hijacked_abi_field_or_shorthand", "engine/src/next_gen_runtime/embed_and_lm_head.rs"): "Slice 1A",
-    ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/embed_funnel/embed_gather_subtractive_seven_octave.comp"): "Slice 1A",
-    ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/gemm/gemm_subtractive_seven_octave_deep_bands_coop.comp"): "Slice 1A",
-    ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/gemm/gemm_subtractive_seven_octave_dual_window_verify_coop.comp"): "Slice 1A",
-    ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/gemm/gemm_subtractive_seven_octave_n16_verify_coop.comp"): "Slice 1A",
-    ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/gemv/gemv_bf16_draft_subtractive_seven_octave.comp"): "Slice 3",
+    ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/tier_c_core13/embed/embed_bf16_gather_subtractive_seven_octave_core13.comp"): "Slice 1A",
+    ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/tier_c_core13/gemm/gemm_bf16_subtractive_seven_octave_deep_bands_core13.comp"): "Slice 1A",
+    ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/tier_a_coopmat/gemm/gemm_bf16_subtractive_seven_octave_dual_window_verify_coop.comp"): "Slice 1A",
+    ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/tier_a_coopmat/gemm/gemm_bf16_subtractive_seven_octave_n16_verify_coop.comp"): "Slice 1A",
+    ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/tier_b_sdot/gemv/gemv_bf16_draft_subtractive_seven_octave_mode0_aligned_sdot.comp"): "Slice 3",
     ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/include/subtractive_seven_octave_tile_decode.glsl"): "Slice 2",
-    ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/stage_a/act_preslice_bf16.comp"): "Slice 1A",
+    ("hijacked_abi_field_or_shorthand", "gpu_vulkan/next_gen/bf16/tier_c_core13/stage_a/stage_a_bf16_funnel_activation_preslice_core13.comp"): "Slice 1A",
     ("moe_3d_coop_subtractive_wired", "engine/src/next_gen_runtime/dispatch_matrix.rs"): "Slice 5A",
-    ("ragged_boundary_continue_skip", "gpu_vulkan/next_gen/bf16/gemv/gemv_bf16_draft_subtractive_seven_octave.comp"): "Slice 3",
+    ("ragged_boundary_continue_skip", "gpu_vulkan/next_gen/bf16/tier_b_sdot/gemv/gemv_bf16_draft_subtractive_seven_octave_mode0_aligned_sdot.comp"): "Slice 3",
     ("universal_vulkan13_spec_sizing", "engine/src/next_gen_runtime/subtractive_seven_octave/mod.rs"): "Slice 5C",
 }
 
 # (relative_path, layout_key, local_x, audit_sg_sizes, use_coop, use_bf16, max_vgprs, max_isa_bytes)
-# Notes on audit_sg_sizes:
-#   - Subgroup-agnostic shaders are audited across S in (8, 16, 32, 64) (RADV pins RequiredSubgroupSize
-#     for hardware-supported S in {32, 64} and compiles SpecId 3 = 8, 16 for portability verification).
-#   - Wave32-specialized fast shaders (guarded by `subgroup_size == 32` at runtime with subgroup-agnostic
-#     fallbacks) and RDNA4 Wave32 CoopMat shaders are audited at S = 32 (and S = 64 where supported).
+# Notes on audit_sg_sizes (mechanically enforced via tier_and_naming_gate.validate_universal_subgroup_audit_sizes):
+#   - All Tier-B/C shaders (`use_coop=False`) MUST be audited across S in (8, 16, 32, 64).
+#   - All Tier-A CoopMat shaders (`use_coop=True`) MUST be audited across S in (16, 32, 64).
+#   - RADV pins RequiredSubgroupSize for hardware-supported S in {32, 64} and compiles SpecId 3 = 8, 16
+#     for universal Vulkan 1.3+ portability verification (Core Rule 16).
 SHADERS = [
-    ("stage_a/act_preslice_bf16.comp",             "A",  64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("embed_funnel/embed_gather.comp",             "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("embed_funnel/embed_gather_subtractive_seven_octave.comp", "B", 64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("embed_funnel/embed_gather_passthrough.comp", "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("embed_funnel/argmax_f32_rows.comp",          "D", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("embed_funnel/funnel_pass1_draft_8p2_o1.comp","B", 128, (32,),           False, False, 48, 24576),
-    ("embed_funnel/funnel_pass1_draft_8p2_coop.comp","B",256,(32,),           True,  False, 64, 24576),
-    ("embed_funnel/funnel_pass2_filter.comp",      "D", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("embed_funnel/funnel_pass3_survivors.comp",   "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_bf16_draft.comp",                  "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_bf16_draft_mode_a_6p4.comp",       "B", 128, (32,),           False, False, 48, 24576),
-    ("gemv/gemv_bf16_draft_bitnest1r.comp",        "B", 128, (32,),           False, False, 48, 24576),
-    ("gemv/gemv_bf16_draft_subtractive_seven_octave.comp", "B", 128, (32,),   False, False, 48, 24576),
-    ("gemv/gemv_bitnest1r_twin_n2_draft.comp",     "B", 128, (32,),           False, False, 48, 24576),
-    ("gemv/gemv_bf16_full.comp",                   "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_bf16_full_mode_a_6p4.comp",        "B", 128, (32,),           False, False, 48, 24576),
-    ("gemv/gemv_bf16_format4_swar.comp",           "B", 128, (32,),           False, False, 48, 24576),
-    ("gemv/gemv_bf16_passthrough.comp",            "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemm/gemm_bf16_bfp16_coop.comp",             "B", 256, (16, 32, 64),    True,  False, 72, 24576),
-    ("gemm/gemm_bf16_mode_a_swar_coop.comp",       "B", 256, (32,),           True,  False, 72, 24576),
-    ("gemm/gemm_bitnest1r_colpacked_a0a1a2_verify_coop.comp", "B", 256, (32,), True, False, 72, 24576),
-    ("gemm/gemm_bitnest1r_colpacked_a0a1_verify_coop.comp",   "B", 256, (32,), True, False, 72, 24576),
-    ("gemm/gemm_bitnest1r_n16_verify_coop.comp",              "B", 256, (32,), True, False, 72, 24576),
-    ("gemm/gemm_subtractive_seven_octave_dual_window_verify_coop.comp", "B", 256, (32,), True, False, 72, 24576),
-    ("gemm/gemm_subtractive_seven_octave_n16_verify_coop.comp",         "B", 256, (32,), True, False, 72, 24576),
-    ("gemm/gemm_subtractive_seven_octave_deep_bands_coop.comp",         "B", 256, (32,), True, False, 72, 24576),
-    ("gemm/gemm_bf16_karatsuba_coop.comp",         "B", 128, (16, 32, 64),    True,  False, 72, 24576),
-    ("gemm/gemm_bf16_passthrough_coop.comp",       "B", 128, (16, 32, 64),    True,  False, 72, 24576),
-    ("epilogue/splitk_reduce_sticky_i64.comp",     "C", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("epilogue/epilogue_subtractive_splitk_rne.comp", "C", 128, (8, 16, 32, 64), False, False, 48, 16384),
-    ("epilogue/epilogue_mode_a_swar_cold_csr_rne.comp", "B", 128, (8, 16, 32, 64), False, False, 48, 16384),
-    ("epilogue/epilogue_bitnest1r_cold_csr_rne.comp",   "B", 128, (8, 16, 32, 64), False, False, 48, 16384),
-    ("epilogue/epilogue_bitnest1r_cold_only.comp",      "A", 256, (8, 16, 32, 64), False, False, 48, 16384),
-    ("embed_funnel/funnel_bitnest1r_pass1_draft_coop.comp", "B", 256, (32,),           True,  False, 72, 24576),
-    ("embed_funnel/funnel_bitnest1r_pass2_filter.comp",     "D", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("embed_funnel/funnel_bitnest1r_pass3_survivors.comp",  "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_pack_routes_bf16.comp",              "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_group_routes_bf16.comp",             "B",  64, (32,),           False, False, 48, 24576),
-    ("moe/moe_gemm_3d_bf16.comp",                  "B", 128, (32,),           False, False, 48, 24576),
-    ("moe/moe_gemm_3d_bf16_coop.comp",             "B", 128, (16, 32, 64),    True,  False, 72, 24576),
-    ("moe/moe_gemm_3d_bf16_passthrough.comp",      "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_combine_sticky_i32.comp",            "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_combine_sticky_i64.comp",            "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("speculative/spec_verify_and_kv_rollback.comp","D", 64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/stage_a/stage_a_bf16_funnel_activation_preslice_core13.comp", "A",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/embed/embed_bf16_chained_popcount_gather_core13.comp",        "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/embed/embed_bf16_gather_subtractive_seven_octave_core13.comp","B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/embed/embed_bf16_gather_passthrough_core13.comp",             "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/lmhead/lmhead_bf16_funnel_pass1_draft_sdot.comp",               "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_a_coopmat/lmhead/lmhead_bf16_funnel_pass1_draft_coop.comp",            "B", 256, (16, 32, 64),    True,  False, 64, 24576),
+    ("tier_c_core13/lmhead/lmhead_bf16_funnel_pass2_greedy_filter_core13.comp",   "D", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/lmhead/lmhead_bf16_funnel_pass1_draft_core13.comp",           "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/gemv/gemv_bf16_draft_subtractive_seven_octave_mode0_aligned_sdot.comp", "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemv/gemv_bf16_passthrough_core13.comp",                      "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_a_coopmat/gemm/gemm_bf16_subtractive_seven_octave_dual_window_verify_coop.comp", "B", 256, (16, 32, 64), True,  False, 72, 24576),
+    ("tier_a_coopmat/gemm/gemm_bf16_subtractive_seven_octave_n16_verify_coop.comp",         "B", 256, (16, 32, 64), True,  False, 72, 24576),
+    ("tier_c_core13/gemm/gemm_bf16_subtractive_seven_octave_deep_bands_core13.comp",        "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_a_coopmat/gemm/gemm_bf16_passthrough_coop.comp",                       "B", 128, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_c_core13/epilogue/epilogue_bf16_splitk_reduce_sticky_i64_core13.comp", "C", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_bf16_subtractive_splitk_rne_core13.comp",   "C", 128, (8, 16, 32, 64), False, False, 48, 16384),
+    ("tier_c_core13/moe/moe_bf16_pack_routes_core13.comp",                        "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/moe/moe_bf16_group_routes_core13.comp",                       "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/moe/moe_bf16_gemm_3d_passthrough_core13.comp",                "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/moe/moe_bf16_combine_sticky_i32_core13.comp",                 "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/moe/moe_bf16_combine_sticky_i64_core13.comp",                 "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/speculative/speculative_bf16_verify_and_kv_rollback_core13.comp", "D", 64, (8, 16, 32, 64), False, False, 48, 24576),
 ]
 
-LAYOUT_BINDINGS = {"A": 4, "B": 6, "C": 3, "D": 5}
+LAYOUT_BINDINGS = {"A": 4, "B": 6, "C": 3, "D": 5, "E": 7}
 
 VK_STRUCTURE_TYPE_APPLICATION_INFO = 0
 VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1
@@ -469,7 +450,7 @@ def scan_core_rules_and_format10_gates(all_shaders: list, strict_no_allowlist: b
         r"deposit_four_1bit_lanes_pure_alu"
         r")\b|!\s*has_non_primary_mode\w*\s*&&\s*!\s*has_ragged_zero_pad\b"
     )
-    shader_dir_re = re.compile(r"^gpu_vulkan/next_gen/bf16/(gemm|gemv|moe)/.*\.comp$")
+    shader_dir_re = re.compile(r"^gpu_vulkan/next_gen/bf16/tier_(?:a_coopmat|b_sdot|c_core13)/(gemm|gemv|moe)/.*\.comp$")
     for path in all_nextgen_glsl:
         rel = os.path.relpath(path, REPO_ROOT).replace(os.sep, "/")
         base = os.path.basename(path)
@@ -577,7 +558,7 @@ def scan_core_rules_and_format10_gates(all_shaders: list, strict_no_allowlist: b
             _scan_full_file_hijack(path, check_deep_splitk=("deep_bands" in os.path.basename(path)))
 
     _scan_section_hijack(
-        os.path.join(BF16_ROOT, "stage_a", "act_preslice_bf16.comp"),
+        os.path.join(BF16_ROOT, "tier_c_core13", "stage_a", "stage_a_bf16_funnel_activation_preslice_core13.comp"),
         re.compile(r"\bis_subtractive_seven_octave\b"),
         check_stage_a_reserved_pad=True,
     )
@@ -725,7 +706,7 @@ def scan_core_rules_and_format10_gates(all_shaders: list, strict_no_allowlist: b
         moe_wired_re.search(c) and ("can_use_batched_moe_coop" in c or "moe_group_routes" in c) for c in rt_sub_codes
     )
     has_moe_coop_shader = any(
-        re.match(r"^moe/.*subtractive.*coop.*\.comp$", entry[0]) for entry in all_shaders
+        re.match(r"^tier_a_coopmat/moe/.*subtractive.*coop.*\.comp$", entry[0]) for entry in all_shaders
     )
     if not (has_moe_dispatch and has_batched_coop_gate and has_moe_coop_shader):
         missing_parts = []
@@ -751,7 +732,7 @@ def scan_core_rules_and_format10_gates(all_shaders: list, strict_no_allowlist: b
 
     sub_coop_shaders = [
         entry for entry in all_shaders
-        if entry[4] and re.match(r"^(gemm|moe)/.*subtractive.*coop.*\.comp$", entry[0])
+        if entry[4] and re.match(r"^tier_a_coopmat/(gemm|moe)/.*subtractive.*coop.*\.comp$", entry[0])
     ]
     non_dynamic_coop = []
     for entry in sub_coop_shaders:
@@ -765,20 +746,20 @@ def scan_core_rules_and_format10_gates(all_shaders: list, strict_no_allowlist: b
     has_2d_tier_bc_sg_agnostic = any(
         (not entry[4])
         and tuple(entry[3]) == (8, 16, 32, 64)
-        and re.match(r"^(gemv|gemm)/.*subtractive.*\.comp$", entry[0])
+        and re.match(r"^tier_(?:b_sdot|c_core13)/(gemv|gemm)/.*subtractive.*\.comp$", entry[0])
         and "draft" not in entry[0]
         for entry in all_shaders
     )
     has_draft_tier_bc_sg_agnostic = any(
         (not entry[4])
         and tuple(entry[3]) == (8, 16, 32, 64)
-        and re.match(r"^gemv/.*draft.*subtractive.*\.comp$", entry[0])
+        and re.match(r"^tier_(?:b_sdot|c_core13)/gemv/.*draft.*subtractive.*\.comp$", entry[0])
         for entry in all_shaders
     )
     has_moe_tier_bc_sg_agnostic = any(
         (not entry[4])
         and tuple(entry[3]) == (8, 16, 32, 64)
-        and re.match(r"^moe/.*subtractive.*\.comp$", entry[0])
+        and re.match(r"^tier_(?:b_sdot|c_core13)/moe/.*subtractive.*\.comp$", entry[0])
         for entry in all_shaders
     )
 
@@ -978,6 +959,8 @@ def run_radv_child(spv_path: str, n_bindings: int, local_x: int, sg_size: int, u
 
 def audit_one(entry_tuple):
     rel, layout_key, local_x, audit_sg_sizes, use_coop, use_bf16, max_vgprs, max_isa = entry_tuple
+    tier_and_naming_gate.validate_layout_a_path_and_name("bf16", rel, use_coop)
+    tier_and_naming_gate.validate_universal_subgroup_audit_sizes("bf16", rel, audit_sg_sizes, use_coop)
     src = os.path.join(BF16_ROOT, rel)
     stem = os.path.splitext(os.path.basename(rel))[0]
     spv = os.path.join(BIN_DIR, stem + ".spv")
@@ -986,6 +969,7 @@ def audit_one(entry_tuple):
                     f"-I{INC_DIR}", src, "-o", spv], check=True)
     subprocess.run(["spirv-val", "--target-env", "vulkan1.3", spv], check=True)
     asm = subprocess.check_output(["spirv-dis", spv], text=True)
+    tier_and_naming_gate.validate_spirv_tier_capabilities("bf16", rel, asm, use_coop)
 
     floats = len(re.findall(r"\bOpTypeFloat\b", asm))
     divs = len(re.findall(r"\b(OpUDiv|OpSDiv|OpFDiv|OpUMod|OpSMod|OpSRem|OpFMod|OpFRem)\b", asm))
@@ -1083,6 +1067,9 @@ def main():
         return
 
     report = [audit_one(e) for e in all_shaders]
+    tier_and_naming_gate.check_no_stale_spv_in_bin(
+        BIN_DIR, [os.path.splitext(os.path.basename(e[0]))[0] for e in all_shaders]
+    )
     out_json = os.path.join(ROOT, "NEXT_GEN_SPIRV_AUDIT.json")
     with open(out_json, "w") as f:
         json.dump(report, f, indent=2)

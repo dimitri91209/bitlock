@@ -16,15 +16,15 @@
 //! Pipeline (single command buffer, `0` intermediate waits):
 //!   host flatten `[n_patch, 1536]` (`stride == kernel == (2, 16, 16)`)
 //!     -> `patch_embed` BF16 GEMM (`[1152, 1536] + bias`)
-//!     -> `vision_pos_embed_bilinear_add` (`0 OpTypeFloat`, Q30 dyadic, `StickyAccI64`)
+//!     -> `vision_bf16_pos_embed_bilinear_add_core13` (`0 OpTypeFloat`, Q30 dyadic, `StickyAccI64`)
 //!     -> `27x` blocks: `layernorm(1e-6)` -> `qkv` GEMM -> `vision_rope_2d_split_qkv`
 //!          -> `attn_batched_gqa_or_bi` (per segment, `flags=2` interleaved)
 //!          -> `proj` GEMM -> `add2` -> `layernorm(1e-6)` -> `fc1` GEMM
 //!          -> `elem_gelu(tanh=true)` -> `fc2` GEMM -> `add2`
 //!     -> `merger.norm` (`layernorm(1e-6)`, pre-shuffle `[1152]`)
-//!     -> `vision_spatial_merge_2x2` (`0 OpTypeFloat`, pure copy -> `[n_merged, 4608]`)
+//!     -> `vision_bf16_spatial_merge_2x2_core13` (`0 OpTypeFloat`, pure copy -> `[n_merged, 4608]`)
 //!     -> `merger.linear_fc1` GEMM -> `elem_gelu(tanh=merger_gelu_tanh)` -> `merger.linear_fc2` GEMM
-//!     -> `visual_embeds_buf [n_merged, 2560]` (consumed by `embed_hc_gather` scatter hook).
+//!     -> `visual_embeds_buf [n_merged, 2560]` (consumed by `embed_bf16_hyperconn_gather_core13` scatter hook).
 //!
 //! Used by: `crate::next_gen_runtime::transformer_runner` (S7/S8 wiring).
 //! Calls: `crate::next_gen_runtime::{abi, backbone_ops, buffer_arena, dispatch_matrix,
@@ -131,7 +131,7 @@ pub fn bilinear_weights_q30(h_frac: u64, w_frac: u64) -> [u32; 4] {
 }
 
 /// Precompute the `[h_grid * w_grid * 8]` `u32` lookup table for
-/// `vision_pos_embed_bilinear_add.comp`: each spatial patch stores
+/// `vision_bf16_pos_embed_bilinear_add_core13.comp`: each spatial patch stores
 /// `{idx00, idx01, idx10, idx11, q00, q01, q10, q11}` (`0` floats, `< 50 us`).
 pub fn build_bilinear_q30_table(src_h: u32, src_w: u32, dst_h: u32, dst_w: u32) -> Vec<u32> {
     let mut table = Vec::with_capacity((dst_h as usize) * (dst_w as usize) * 8);
@@ -598,7 +598,7 @@ impl Qwen4VisionFrontend {
 
         // 2. Pure-integer Q30 bilinear pos_embed add (`0 OpTypeFloat`, StickyAccI64)
         let pos_pipe = ctx.load_pipeline(
-            "vision_pos_embed_bilinear_add",
+            "vision_bf16_pos_embed_bilinear_add_core13",
             NextGenLayoutKind::LayoutC,
             Some(VISION_SHADER_LOCAL_X),
         )?;
@@ -793,7 +793,7 @@ impl Qwen4VisionFrontend {
             bb_dt,
         )?;
         let merge_pipe = ctx.load_pipeline(
-            "vision_spatial_merge_2x2",
+            "vision_bf16_spatial_merge_2x2_core13",
             NextGenLayoutKind::LayoutC,
             Some(VISION_SHADER_LOCAL_X),
         )?;

@@ -17,11 +17,13 @@ use super::{
 use crate::backends::vulkan::allocator::VulkanDeviceBuffer;
 use crate::next_gen_codec::nvfp4_e2m1_delta4_scales::NVFP4_FLAG_HAS_WEIGHT_GLOBAL_SCALE;
 use crate::next_gen_runtime::abi::{
-    FormatId, MatrixPushConstants, NextGenDtype, NextGenLayoutKind,
+    FormatId, MatrixPushConstants, NextGenDtype, NextGenLayoutKind, PC_FLAG_KULISCH_SLOT_1,
 };
 use crate::next_gen_runtime::backbone_ops::{backbone_dtype_code, record_swiglu_mul_typed};
 use crate::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
-use crate::next_gen_runtime::dispatch_matrix::{ctx_has_int_dot, MatrixDispatchScratch};
+use crate::next_gen_runtime::dispatch_matrix::{
+    ctx_has_int_dot, record_batched_kulisch_indirects, KulischLaneLease, MatrixDispatchScratch,
+};
 use crate::next_gen_runtime::nvfp4_e2m1_delta4_scales::{
     lookup_nvfp4_moe_subheader, Nvfp4Delta4PushConstants,
 };
@@ -332,107 +334,162 @@ impl Qwen4HybridMoeState {
                     0,
                     aux_down_bytes.len() as u64,
                 );
+                mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, false);
                 rec.transfer_to_compute_barrier();
                 let bb = backbone_dtype_code(NextGenDtype::Bf16);
                 let use_inline_exact = ctx_has_int_dot(ctx)
                     && std::env::var_os("BITLOCK_QWEN4_HOT_COOP").is_none_or(|v| v != "1");
                 if use_inline_exact {
-                    // Fast 4-dispatch inline-BF16 exact path (`moe_gemv_3d_nvfp4_exact_n1`):
-                    // eliminates duplicate Stage-A, route-group, Split-K partials, and epilogue
-                    // passes (`15` dispatches / `10` barriers -> `4` dispatches / `2` barriers!).
+                    // Fast inline-BF16 exact path (`moe_nvfp4_gemv_3d_exact_n1_sdot`, Layout E)
+                    // paired with zero-D2H cold Kulisch failover on disjoint lanes (`gate`/`up`
+                    // concurrent on lanes `0`/`1`, `down` on lane `0`).
                     let wg_x = clamp_subtractive_wg_size(ctx, 128);
                     let pipe = ctx.load_pipeline(
-                        "moe_gemv_3d_nvfp4_exact_n1",
-                        NextGenLayoutKind::LayoutB,
+                        "moe_nvfp4_gemv_3d_exact_n1_sdot",
+                        NextGenLayoutKind::LayoutE,
                         Some(wg_x),
                     )?;
+                    let cold_pipe = ctx.load_pipeline(
+                        "epilogue_nvfp4_kulisch_cold_moe_e2m1_delta4_core13",
+                        NextGenLayoutKind::LayoutE,
+                        Some(clamp_subtractive_wg_size(ctx, 64)),
+                    )?;
+                    struct PendingHotNvfp4Cold {
+                        weight_buf1: BufferBinding,
+                        weight_buf2: BufferBinding,
+                        input_act: BufferBinding,
+                        aux_routes: BufferBinding,
+                        output_buf: BufferBinding,
+                        push_constants: MatrixPushConstants,
+                        kulisch_lane: KulischLaneLease,
+                    }
                     let dispatch_exact = |rec: &mut NextGenCommandRecorder<'_>,
                                           slab: &LoadedNextGenWeight,
-                                          act_b: BufferBinding,
-                                          aux_b: BufferBinding,
-                                          out_b: BufferBinding|
-                     -> Result<(), String> {
-                        let h1 = slab
+                                          act_binding: BufferBinding,
+                                          aux_binding: BufferBinding,
+                                          out_binding: BufferBinding,
+                                          kulisch_lane: KulischLaneLease|
+                     -> Result<PendingHotNvfp4Cold, String> {
+                        let header_buf1 = slab
                             .buf1_header
                             .ok_or_else(|| format!("{}: missing b1 header", slab.logical_name))?;
-                        let h2 = slab
+                        let header_buf2 = slab
                             .buf2_header
                             .ok_or_else(|| format!("{}: missing b2 header", slab.logical_name))?;
-                        let buf2 = slab
+                        let weight_buf2 = slab
                             .weight_buf2
                             .as_ref()
                             .ok_or_else(|| format!("{}: missing b2", slab.logical_name))?;
                         let subhdr = lookup_nvfp4_moe_subheader(slab)?;
-                        let w1: [u32; 16] = bytemuck::cast(h1);
-                        let w2: [u32; 6] = bytemuck::cast(h2);
-                        let orig_m = w1[2];
-                        let orig_k = w1[3];
-                        let num_blk64 = w1[4];
+                        let words_buf1: [u32; 16] = bytemuck::cast(header_buf1);
+                        let words_buf2: [u32; 6] = bytemuck::cast(header_buf2);
+                        let orig_m = words_buf1[2];
+                        let orig_k = words_buf1[3];
+                        let num_blk64 = words_buf1[4];
                         let num_m_tiles = orig_m.div_ceil(16);
                         let flags = (NextGenDtype::Bf16.as_u32() & 0xF)
                             | ((NextGenDtype::Bf16.as_u32() & 0xF) << 4)
-                            | ((FormatId::Nvfp4E2M1Delta4Scales.as_u32() & 0xF) << 8);
-                        let pc: MatrixPushConstants = bytemuck::cast(Nvfp4Delta4PushConstants {
-                            m: orig_m,
-                            n: n_hot as u32,
-                            k: orig_k,
-                            num_blk64,
-                            flags,
-                            split_k_slices: 1,
-                            split_k_tiles_per_slice: num_blk64,
-                            num_experts_or_survivors: subhdr.num_experts,
-                            buf1_tiles_data_u32: w1[6],
-                            wide_scale_bitmap_u32: w1[7],
-                            wide_scale_table_u32: w1[8],
-                            wide_scale_exception_count: w1[9],
-                            buf2_tiles_data_u32: w2[4],
-                            weight_global_scale_inv_f32_bits: w1[11],
-                            act_b1_or_rem_u32: 0,
-                            act_x_t_u32: 0,
-                            out_row_stride_u32: orig_m.div_ceil(2),
-                            bias_word_offset: 0,
-                            activation_pair_index: 0,
-                            moe_expert_desc_u32: subhdr.expert_effective_global_scale_word_off,
-                            num_m_tiles,
-                            recip_num_blk64_mul: 0,
-                            recip_num_blk64_shift: 0,
-                            nvfp4_header_flags: w1[5],
-                            funnel_norms_word_off: 0,
-                            aux_word_offset: 0,
-                            token_offset: 0,
-                            group_k_blocks: 1,
-                        });
+                            | ((FormatId::Nvfp4E2M1Delta4Scales.as_u32() & 0xF) << 8)
+                            | kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
+                        let push_constants: MatrixPushConstants =
+                            bytemuck::cast(Nvfp4Delta4PushConstants {
+                                m: orig_m,
+                                n: n_hot as u32,
+                                k: orig_k,
+                                num_blk64,
+                                flags,
+                                split_k_slices: 1,
+                                split_k_tiles_per_slice: num_blk64,
+                                num_experts_or_survivors: subhdr.num_experts,
+                                buf1_tiles_data_u32: words_buf1[6],
+                                wide_scale_bitmap_u32: words_buf1[7],
+                                wide_scale_table_u32: words_buf1[8],
+                                wide_scale_exception_count: words_buf1[9],
+                                buf2_tiles_data_u32: words_buf2[4],
+                                weight_global_scale_inv_f32_bits: words_buf1[11],
+                                act_b1_or_rem_u32: 0,
+                                act_x_t_u32: 0,
+                                out_row_stride_u32: orig_m.div_ceil(2),
+                                bias_word_offset: 0,
+                                activation_pair_index: 0,
+                                moe_expert_desc_u32: subhdr.expert_effective_global_scale_word_off,
+                                num_m_tiles,
+                                recip_num_blk64_mul: 0,
+                                recip_num_blk64_shift: 0,
+                                nvfp4_header_flags: words_buf1[5],
+                                funnel_norms_word_off: 0,
+                                aux_word_offset: 0,
+                                token_offset: 0,
+                                group_k_blocks: 1,
+                            });
+                        let weight_buf1_binding = BufferBinding::whole(&slab.weight_buf1);
+                        let weight_buf2_binding = BufferBinding::whole(weight_buf2);
                         rec.dispatch(
                             &pipe,
                             &[
-                                BufferBinding::whole(&slab.weight_buf1),
-                                BufferBinding::whole(buf2),
-                                act_b,
+                                weight_buf1_binding,
+                                weight_buf2_binding,
+                                act_binding,
                                 ctx.dummy_binding(),
-                                out_b,
-                                aux_b,
+                                out_binding,
+                                aux_binding,
+                                kulisch_lane.producer_binding,
                             ],
-                            &pc,
+                            &push_constants,
                             num_m_tiles,
                             1,
                             n_hot as u32,
-                        )
+                        )?;
+                        Ok(PendingHotNvfp4Cold {
+                            weight_buf1: weight_buf1_binding,
+                            weight_buf2: weight_buf2_binding,
+                            input_act: act_binding,
+                            aux_routes: aux_binding,
+                            output_buf: out_binding,
+                            push_constants,
+                            kulisch_lane,
+                        })
                     };
-                    dispatch_exact(
+                    let gate_lane = mat_scratch.lease_kulisch_lane(0);
+                    let up_lane = mat_scratch.lease_kulisch_lane(1);
+                    let pending_gate = dispatch_exact(
                         &mut rec,
                         &pool.gate,
                         BufferBinding::whole(act_buf_gpu),
                         BufferBinding::whole(&self.hot_aux_gu_buf),
                         BufferBinding::whole(&self.hot_gate_out_buf),
+                        gate_lane,
                     )?;
-                    dispatch_exact(
+                    let pending_up = dispatch_exact(
                         &mut rec,
                         &pool.up,
                         BufferBinding::whole(act_buf_gpu),
                         BufferBinding::whole(&self.hot_aux_gu_buf),
                         BufferBinding::whole(&self.hot_up_out_buf),
+                        up_lane,
                     )?;
-                    rec.compute_barrier();
+                    record_batched_kulisch_indirects(
+                        &mut rec,
+                        &[pending_gate, pending_up],
+                        true,
+                        |rec, item| {
+                            rec.dispatch_indirect(
+                                &cold_pipe,
+                                &[
+                                    item.weight_buf1,
+                                    item.weight_buf2,
+                                    item.input_act,
+                                    ctx.dummy_binding(),
+                                    item.output_buf,
+                                    item.aux_routes,
+                                    item.kulisch_lane.worklist_binding,
+                                ],
+                                &item.push_constants,
+                                item.kulisch_lane.indirect_buffer,
+                                item.kulisch_lane.indirect_offset,
+                            )
+                        },
+                    )?;
                     record_swiglu_mul_typed(
                         ctx,
                         &mut rec,
@@ -444,12 +501,36 @@ impl Qwen4HybridMoeState {
                         bb,
                     )?;
                     rec.compute_barrier();
-                    dispatch_exact(
+                    let down_lane = mat_scratch.lease_kulisch_lane(0);
+                    let pending_down = dispatch_exact(
                         &mut rec,
                         &pool.down,
                         BufferBinding::whole(&self.hot_act_buf),
                         BufferBinding::whole(&self.hot_aux_down_buf),
                         BufferBinding::whole(&self.hot_down_out_buf),
+                        down_lane,
+                    )?;
+                    record_batched_kulisch_indirects(
+                        &mut rec,
+                        &[pending_down],
+                        true,
+                        |rec, item| {
+                            rec.dispatch_indirect(
+                                &cold_pipe,
+                                &[
+                                    item.weight_buf1,
+                                    item.weight_buf2,
+                                    item.input_act,
+                                    ctx.dummy_binding(),
+                                    item.output_buf,
+                                    item.aux_routes,
+                                    item.kulisch_lane.worklist_binding,
+                                ],
+                                &item.push_constants,
+                                item.kulisch_lane.indirect_buffer,
+                                item.kulisch_lane.indirect_offset,
+                            )
+                        },
                     )?;
                 } else {
                     mat_scratch.clear_stage_a_cache();
@@ -512,6 +593,7 @@ impl Qwen4HybridMoeState {
         if rec_opt.is_none() {
             if let Some(extra_fn) = extra_work_opt.take() {
                 let mut rec = ctx.begin_recording(true)?;
+                mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, true);
                 extra_fn(&mut rec, mat_scratch)?;
                 rec_opt = Some(rec);
             }

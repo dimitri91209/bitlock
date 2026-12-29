@@ -413,7 +413,7 @@ impl PleDiskReader {
 
     /// Begin fetching raw `F8_E4M3` rows for a batch of tokens (`[n_tokens]`) with oldest-first
     /// predecessors `prev_pairs` (`[n_tokens]`). Call right after token IDs are known to overlap
-    /// SSD reads with `embed_gather` and layer `0`.
+    /// SSD reads with `embed_bf16_chained_popcount_gather_core13` and layer `0`.
     pub fn issue(&self, tokens: &[i64], prev_pairs: &[[i64; 2]]) -> Result<PleReadTicket, String> {
         if tokens.len() != prev_pairs.len() {
             return Err("PleDiskReader::issue: tokens/prev_pairs len mismatch".into());

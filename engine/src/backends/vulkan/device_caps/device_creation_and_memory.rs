@@ -371,12 +371,27 @@ pub fn query_mem_info(
     Ok((free as usize, total as usize))
 }
 
-/// Lightweight physical-device VRAM query (`(free_bytes, total_bytes)`) using only
-/// `VkInstanceTable::create` + `probe_physical_device_caps` + `query_mem_info` (no `VkDevice`,
-/// no allocator, no shader cache).
+/// Return the default auto-estimated Compute Unit count for a Vulkan `VkPhysicalDeviceType`
+/// (`16` for integrated GPUs, `64` otherwise).
 ///
-/// Used by: `crate::cli::commands_serve::probe_gpu_vram_bytes`.
-pub fn probe_default_vram_bytes() -> Result<(u64, u64), String> {
+/// Used by: `probe_default_gpu_compute_unit_info` and
+/// `crate::next_gen_runtime::vulkan_context::NextGenVulkanContext::auto_default_compute_units`.
+/// Calls: None (constant selection).
+#[inline]
+pub const fn auto_default_compute_units_for_device_type(device_type: u32) -> u32 {
+    if device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU {
+        crate::common::hardware_specs::DEFAULT_INTEGRATED_COMPUTE_UNITS
+    } else {
+        crate::common::hardware_specs::DEFAULT_DISCRETE_COMPUTE_UNITS
+    }
+}
+
+/// Lightweight physical-device probe selecting the default Vulkan `1.3+` compute GPU
+/// (honoring `BITLOCK_VULKAN_DEVICE`) without creating a `VkDevice`, allocator, or shader cache.
+///
+/// Used by: `probe_default_vram_bytes` and `probe_default_gpu_compute_unit_info`.
+/// Calls: `VkInstanceTable::create`, `vkEnumeratePhysicalDevices`, `probe_physical_device_caps`.
+fn probe_default_physical_device_caps() -> Result<(Arc<VkInstanceTable>, VkPhysicalDevice, VulkanDeviceCaps), String> {
     let inst = VkInstanceTable::create()?;
     let mut count = 0u32;
     vk_check(
@@ -437,7 +452,42 @@ pub fn probe_default_vram_bytes() -> Result<(u64, u64), String> {
             })
             .unwrap()
     };
+    Ok((inst, phys, caps))
+}
+
+/// Lightweight physical-device VRAM query (`(free_bytes, total_bytes)`) using only
+/// `VkInstanceTable::create` + `probe_physical_device_caps` + `query_mem_info` (no `VkDevice`,
+/// no allocator, no shader cache).
+///
+/// Used by: `crate::cli::commands_serve::probe_gpu_vram_bytes`.
+/// Calls: `probe_default_physical_device_caps`, `query_mem_info`.
+pub fn probe_default_vram_bytes() -> Result<(u64, u64), String> {
+    let (inst, phys, caps) = probe_default_physical_device_caps()?;
     let (free, total) = query_mem_info(&inst, phys, &caps)?;
     Ok((free as u64, total as u64))
+}
+
+/// Lightweight physical-device query returning `(gpu_name, auto_compute_units)` for the default
+/// Vulkan `1.3+` compute device without creating a `VkDevice`, falling back to
+/// `("Vulkan GPU", DEFAULT_DISCRETE_COMPUTE_UNITS)` if no Vulkan device is present.
+///
+/// Used by: `crate::cli::serve`, `crate::serve`, and `crate::next_gen_runtime::vulkan_context`.
+/// Calls: `probe_default_physical_device_caps`, `auto_default_compute_units_for_device_type`.
+pub fn probe_default_gpu_compute_unit_info() -> (String, u32) {
+    match probe_default_physical_device_caps() {
+        Ok((_, _, caps)) => {
+            let auto_cus = auto_default_compute_units_for_device_type(caps.device_type);
+            let name = if caps.device_name.trim().is_empty() {
+                "Vulkan GPU".to_string()
+            } else {
+                caps.device_name
+            };
+            (name, auto_cus)
+        }
+        Err(_) => (
+            "Vulkan GPU".to_string(),
+            crate::common::hardware_specs::DEFAULT_DISCRETE_COMPUTE_UNITS,
+        ),
+    }
 }
 

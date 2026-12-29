@@ -5,9 +5,9 @@
 //! (`engine/src/next_gen_runtime/backbone_ops/rotary_and_attention.rs`).
 //!
 //! Used by: `crate::next_gen_runtime::backbone_ops` (re-exported flat).
-//! Calls: `crate::next_gen_runtime::vulkan_context`, `super::{BACKBONE_DTYPE_BF16}`.
+//! Calls: `crate::next_gen_runtime::vulkan_context`, `super::{BACKBONE_DTYPE_BF16, BACKBONE_DTYPE_F16}`.
 
-use super::BACKBONE_DTYPE_BF16;
+use super::{BACKBONE_DTYPE_BF16, BACKBONE_DTYPE_F16};
 use crate::next_gen_runtime::vulkan_context::{
     BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
 };
@@ -478,16 +478,42 @@ pub fn record_gqa_causal_attention_no_barrier(
         && head_dim > 0
         && head_dim <= 256
         && (head_dim & 1) == 0;
+    let use_fp16_gqa = backbone_dtype == BACKBONE_DTYPE_F16
+        && head_dim > 0
+        && head_dim <= 256
+        && (head_dim & 1) == 0;
+    let max_wg = ctx
+        .caps
+        .max_compute_work_group_invocations
+        .min(ctx.caps.max_compute_work_group_size[0]);
     if n == 1 {
         let shader_name = if use_bf16_gqa {
             "attn_decode_n1_gqa_bf16"
+        } else if use_fp16_gqa {
+            "attn_decode_n1_gqa_fp16"
         } else {
             "attn_decode_n1_gqa"
         };
-        let pipe = ctx.load_backbone_pipeline(
+        let wg_ov = if use_bf16_gqa
+            && head_dim == 128
+            && max_wg >= 1024
+            && ctx.base_spec.subgroup_size >= 32
+        {
+            Some(1024)
+        } else if (use_bf16_gqa || use_fp16_gqa)
+            && (head_dim == 64 || head_dim == 128)
+            && max_wg >= 512
+            && ctx.base_spec.subgroup_size >= 16
+        {
+            Some(512)
+        } else {
+            None
+        };
+        let pipe = ctx.load_backbone_pipeline_wg(
             shader_name,
             5,
             core::mem::size_of::<AttnDecodeN1Push>() as u32,
+            wg_ov,
         )?;
         let pc = AttnDecodeN1Push {
             n_q_heads,
@@ -510,13 +536,26 @@ pub fn record_gqa_causal_attention_no_barrier(
     } else {
         let shader_name = if use_bf16_gqa {
             "attn_batched_gqa_bf16"
+        } else if use_fp16_gqa {
+            "attn_batched_gqa_fp16"
         } else {
             "attn_batched_gqa_or_bi"
         };
-        let pipe = ctx.load_backbone_pipeline(
+        let wg_ov = if (use_bf16_gqa || use_fp16_gqa)
+            && (head_dim == 64 || head_dim == 128)
+            && n <= 16
+            && max_wg >= 512
+            && ctx.base_spec.subgroup_size >= 16
+        {
+            Some(512)
+        } else {
+            None
+        };
+        let pipe = ctx.load_backbone_pipeline_wg(
             shader_name,
             5,
             core::mem::size_of::<AttnBatchedPush>() as u32,
+            wg_ov,
         )?;
         let pc = AttnBatchedPush {
             n_q: n,
@@ -603,8 +642,14 @@ pub fn record_rope_gptneox_qkv_cache_no_barrier(
     backbone_dtype: u32,
 ) -> Result<(), String> {
     let wg_ov = rope_workgroup_override(ctx, head_dim);
+    let shader_name = if backbone_dtype == BACKBONE_DTYPE_F16 && head_dim > 0 && (head_dim & 1) == 0
+    {
+        "rope_gptneox_interleaved_qkv_cache_fp16"
+    } else {
+        "rope_gptneox_interleaved_qkv_cache"
+    };
     let pipe = ctx.load_backbone_pipeline_wg(
-        "rope_gptneox_interleaved_qkv_cache",
+        shader_name,
         5,
         core::mem::size_of::<RopeGptNeoXPush>() as u32,
         wg_ov,

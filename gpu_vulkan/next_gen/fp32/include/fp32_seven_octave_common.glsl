@@ -51,6 +51,27 @@ uint fp32_draft_word_to_packed_4x8(uint draft_word) {
          | ((uint(q3) & 0xFFu) << 24u);
 }
 
+// Slice 4 raw IEEE-754 FP32 activation bit-words into 4 packed signed int8 lanes relative to `act_max_exp`.
+// Used by: `gemv_fp32_draft_seven_octave_sdot.comp`, `gemv_fp32_draft_seven_octave_core13.comp`.
+uint fp32_slice_4_to_packed_sint8(uvec4 raw_act_words, int act_max_exp) {
+    uint packed = 0u;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint bits = (i == 0u) ? raw_act_words.x
+                  : ((i == 1u) ? raw_act_words.y : ((i == 2u) ? raw_act_words.z : raw_act_words.w));
+        uint raw_exp = (bits >> 23u) & 0xFFu;
+        int quant = 0;
+        if (raw_exp != 0u && raw_exp < 255u) {
+            int delta = act_max_exp - int(raw_exp);
+            if (delta >= 0 && delta <= 6) {
+                uint sig7 = (0x80u | ((bits >> 16u) & 0x7Fu)) >> uint(delta + 1);
+                quant = ((bits & 0x80000000u) != 0u) ? -int(sig7) : int(sig7);
+            }
+        }
+        packed |= (uint(quant) & 0xFFu) << (i << 3u);
+    }
+    return packed;
+}
+
 // Branchless 6-instruction signed-balanced Radix-256 decomposition of any signed 31-bit integer
 // `w_s32` in [-2^30, 2^30 - 1] into 4 signed int8 limbs `w0, w1, w2, w3 in [-128..+127]`:
 //   w_s32 == w3 * 2^24 + w2 * 2^16 + w1 * 2^8 + w0  (exact identity!)

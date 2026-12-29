@@ -33,9 +33,8 @@ pub(crate) use tensor_groups::is_native_3d_moe_tensor;
 
 use crate::next_gen_codec::anchor_and_pack::Bf16EncodeOptions;
 use crate::next_gen_codec::binary_format::{
-    bitnest_1r_env_enabled, le_bytes_to_u16_vec, subtractive_seven_octave_env_enabled,
-    u16_slice_to_le_bytes, u32_slice_to_le_bytes, FormatId, SourceLayout, TensorDescriptor,
-    TensorDescriptorMap,
+    le_bytes_to_u16_vec, subtractive_seven_octave_env_enabled, u32_slice_to_le_bytes, FormatId,
+    SourceLayout, TensorDescriptor, TensorDescriptorMap,
 };
 use crate::next_gen_codec::column_shift::select_two_way_shared_shift_bf16;
 use crate::next_gen_codec::conv_lowering::classify_conv_lowering;
@@ -75,7 +74,7 @@ pub fn quantize_loaded_safetensors_to_parts(
     let use_subtractive_seven_octave =
         cfg.speculative_mode == SpeculativeMode::SubtractiveSevenOctave
             || subtractive_seven_octave_env_enabled();
-    let use_p50_p92_copermute = use_subtractive_seven_octave || bitnest_1r_env_enabled();
+    let use_p50_p92_copermute = use_subtractive_seven_octave;
 
     // -----------------------------------------------------------------------
     // 1. Identify canonical tied-head pairs (embed_tokens <-> lm_head / proj_out).
@@ -189,8 +188,6 @@ pub fn quantize_loaded_safetensors_to_parts(
         FormatId::Bf16SubtractiveSevenOctave
     } else {
         match cfg.speculative_mode {
-            SpeculativeMode::ModeASplitDraft => FormatId::Bf16ChainedPopcount12OctSplitDraft,
-            SpeculativeMode::ModeBDirect => FormatId::Bf16Swar4Lane12OctDirect,
             SpeculativeMode::SubtractiveSevenOctave => FormatId::Bf16SubtractiveSevenOctave,
             SpeculativeMode::SubtractiveFourOctave => FormatId::Fp16SubtractiveFourOctave,
             SpeculativeMode::SevenOctaveSplitDraftFp32 => FormatId::Fp32SevenOctaveSplitDraft,
@@ -236,11 +233,7 @@ pub fn quantize_loaded_safetensors_to_parts(
             if let Some((m, k, conv_layout)) = classify_conv_lowering(&name, &meta.shape) {
                 let w_u16 = le_bytes_to_u16_vec(raw_bytes)?;
                 let opts = Bf16EncodeOptions {
-                    format_id: if use_subtractive_seven_octave {
-                        FormatId::Bf16SubtractiveSevenOctave
-                    } else {
-                        FormatId::Bf16Swar4Lane12OctDirect
-                    },
+                    format_id: FormatId::Bf16SubtractiveSevenOctave,
                     has_o1_row_offsets: false,
                     plane_a_is_8bit: false,
                     emit_funnel_norms: false,
@@ -276,11 +269,7 @@ pub fn quantize_loaded_safetensors_to_parts(
                 let (e_cnt, m, k) = (meta.shape[0], meta.shape[1], meta.shape[2]);
                 let w_u16 = le_bytes_to_u16_vec(raw_bytes)?;
                 let opts = Bf16EncodeOptions {
-                    format_id: if use_subtractive_seven_octave {
-                        FormatId::Bf16SubtractiveSevenOctave
-                    } else {
-                        FormatId::Bf16Swar4Lane12OctDirect
-                    },
+                    format_id: FormatId::Bf16SubtractiveSevenOctave,
                     has_o1_row_offsets: false,
                     plane_a_is_8bit: false,
                     emit_funnel_norms: false,
@@ -319,24 +308,8 @@ pub fn quantize_loaded_safetensors_to_parts(
                 let is_embed = is_embed_tokens_key(&name);
                 let is_head = is_lm_head_key(&name);
 
-                // Default untied lm_head to fast 8p2 ExactFunnel (1.7-5.7 ms at N=1..16)
-                // even when trunk layers use BitNest-1R. Opt back into Spec 04 FlashProve
-                // lm_head with BITLOCK_NEXT_GEN_BITNEST_1R_LM_HEAD=1.
-                let use_bitnest_1r_head = is_head
-                    && m >= 8192
-                    && crate::next_gen_codec::binary_format::bitnest_1r_env_enabled()
-                    && std::env::var_os("BITLOCK_NEXT_GEN_BITNEST_1R_LM_HEAD")
-                        .is_some_and(|env_value| env_value == "1");
-                let mut opts = if use_bitnest_1r_head {
-                    Bf16EncodeOptions {
-                        format_id: FormatId::Bf16ChainedPopcount12OctSplitDraft,
-                        has_o1_row_offsets: false,
-                        plane_a_is_8bit: false,
-                        emit_funnel_norms: false,
-                        has_column_shift: false,
-                    }
-                } else if is_head && m >= 8192 {
-                    // Untied lm_head remains on fast 8p2 ExactFunnel even under SubtractiveSevenOctave.
+                let mut opts = if is_head && m >= 8192 {
+                    // Untied lm_head remains on fast 8+2 ExactFunnel even under SubtractiveSevenOctave.
                     Bf16EncodeOptions {
                         format_id: FormatId::Bf16ChainedPopcount12OctDirect,
                         has_o1_row_offsets: true,
@@ -346,16 +319,6 @@ pub fn quantize_loaded_safetensors_to_parts(
                     }
                 } else if use_subtractive_seven_octave {
                     dense_opts
-                } else if is_head {
-                    // Tiny L3-resident vocabularies (m < 8192): Format 2 6+4 with HAS_O1_ROW_OFFSETS=1
-                    // (§1.4 L39) runs in 1 fast direct pass on `moe_gemm_3d_bf16` / `gemm_bf16_bfp16_coop`.
-                    Bf16EncodeOptions {
-                        format_id: FormatId::Bf16ChainedPopcount12OctDirect,
-                        has_o1_row_offsets: true,
-                        plane_a_is_8bit: false,
-                        emit_funnel_norms: false,
-                        has_column_shift: false,
-                    }
                 } else if is_embed {
                     Bf16EncodeOptions {
                         format_id: FormatId::Bf16ChainedPopcount12OctDirect,
@@ -368,30 +331,16 @@ pub fn quantize_loaded_safetensors_to_parts(
                     dense_opts
                 };
 
-                let shift = if cfg.enable_column_shift && !use_bitnest_1r_head {
+                let shift = if cfg.enable_column_shift {
                     select_two_way_shared_shift_bf16(&[(&w_u16, m)], k, opts, &cfg.roofline)?
                 } else {
                     None
                 };
                 opts.has_column_shift = shift.is_some();
 
-                let (lm_head_fiber_perm_opt, encode_weights_bf16): (Option<Vec<u32>>, Vec<u16>) =
-                    if use_bitnest_1r_head {
-                        let (fiber_perm_u32, sorted_weights_bf16) =
-                            crate::next_gen_codec::bitnest_1r::compute_lm_head_fiber_permutation(
-                                &w_u16,
-                                m,
-                                k,
-                                shift.as_deref().unwrap_or(&[]),
-                            )?;
-                        (Some(fiber_perm_u32), sorted_weights_bf16)
-                    } else {
-                        (None, w_u16)
-                    };
-
                 if try_emit_encoded_bf16(
                     &name,
-                    &encode_weights_bf16,
+                    &w_u16,
                     1,
                     m,
                     k,
@@ -408,33 +357,6 @@ pub fn quantize_loaded_safetensors_to_parts(
                     &mut output_tensors,
                     &mut descriptors,
                 )? {
-                    if let Some(fiber_perm_u32) = lm_head_fiber_perm_opt {
-                        let (norm_ceil_u16, max_anchor_u8) =
-                            crate::next_gen_codec::bitnest_1r::compute_bitnest1r_flashprove_row_norms(
-                                &encode_weights_bf16,
-                                m,
-                                k,
-                                shift.as_deref().unwrap_or(&[]),
-                            )?;
-                        output_tensors.push(OutputTensor {
-                            name: format!("{name}.lm_head_fiber_perm_u32"),
-                            dtype: "U32".to_string(),
-                            shape: vec![m],
-                            data: u32_slice_to_le_bytes(&fiber_perm_u32),
-                        });
-                        output_tensors.push(OutputTensor {
-                            name: format!("{name}.row_residual_norm_ceil_u16"),
-                            dtype: "U16".to_string(),
-                            shape: vec![m],
-                            data: u16_slice_to_le_bytes(&norm_ceil_u16),
-                        });
-                        output_tensors.push(OutputTensor {
-                            name: format!("{name}.row_max_anchor_exp_u8"),
-                            dtype: "U8".to_string(),
-                            shape: vec![m],
-                            data: max_anchor_u8,
-                        });
-                    }
                     encoded_count += 1;
                     continue;
                 }
@@ -658,12 +580,12 @@ pub fn quantize_loaded_safetensors_to_parts(
                     shape: vec![encoded.buf1_u32.len()],
                     data: b1_bytes,
                 });
-                if let Some(ref b2) = encoded.buf2_u32 {
+                if let Some(ref buf2_words) = encoded.buf2_u32 {
                     output_tensors.push(OutputTensor {
                         name: format!("{name}.weight_buf2_u32"),
                         dtype: "U32".to_string(),
-                        shape: vec![b2.len()],
-                        data: u32_slice_to_le_bytes(b2),
+                        shape: vec![buf2_words.len()],
+                        data: u32_slice_to_le_bytes(buf2_words),
                     });
                 }
                 descriptors.insert(

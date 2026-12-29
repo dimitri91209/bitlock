@@ -67,6 +67,7 @@ uint decode_quad_exact_s8_preloaded(
     return out_packed;
 }
 
+#ifndef NEXTGEN_EXACT_KULISCH_DYNAMIC_GLSL
 // Exact IEEE-754 merge of one deep or non-finite activation element (`raw16` BF16/FP16) times
 // `weight_s8 * scale_m11 * 2^scale_exp2` into `acc` (`0` OpTypeFloat, handles `±Inf`, `NaN`, `0*Inf->NaN`).
 void gptq_merge_deep_or_nonfinite_i64(
@@ -104,5 +105,6 @@ void gptq_merge_deep_or_nonfinite_i64(
         acc = sticky_merge_i64(acc, sticky_i64_from_s64(s64_from_i32(deep_term), act_exp2 + scale_exp2));
     }
 }
+#endif
 
 #endif // NEXTGEN_GPTQ_INT4_TILE_DECODE_GLSL

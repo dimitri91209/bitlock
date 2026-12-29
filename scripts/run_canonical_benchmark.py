@@ -1054,8 +1054,13 @@ def benchmark_one_model(
             if hf_graph_val is not None
             else None
         )
+        beats_hf_ok = (beats_hf_graph is not False) and (beats_hf_eager is not False)
         if not beats_vk_native:
             notes.append(f"did_not_beat_vk_native ({bl_tok_s} <= {vk_tok_s})")
+        if beats_hf_graph is False:
+            notes.append(f"did_not_beat_hf_graph ({bl_tok_s} <= {hf_graph_val})")
+        if beats_hf_eager is False:
+            notes.append(f"did_not_beat_hf_eager ({bl_tok_s} <= {hf_eager_val})")
 
         verified = (
             lossless_ok
@@ -1065,6 +1070,7 @@ def benchmark_one_model(
             and compared_tokens >= verify_tokens
             and len(rocm_libs) == 0
             and beats_vk_native
+            and beats_hf_ok
         )
 
         return {

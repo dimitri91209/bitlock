@@ -4,7 +4,7 @@
 //! (`engine/src/next_gen_runtime/subtractive_seven_octave/`).
 //!
 //! Isolates capability validation, dedicated Stage-A activation pre-slicing
-//! (`act_preslice_subtractive_seven_octave`), `Tier A` Cooperative-Matrix Verify and `Tier B/C`
+//! (`stage_a_bf16_activation_preslice_subtractive_seven_octave_core13`), `Tier A` Cooperative-Matrix Verify and `Tier B/C`
 //! (`OpSDot` / `Core-1.3` SWAR) universal Vulkan `1.3+` Verify dispatch (`verify_dispatch`),
 //! `3D` MoE dispatch (`moe_dispatch`), and Mode-A Draft GEMV dispatch (`draft_dispatch`) across
 //! `SG in {8, 16, 32, 64}` and `lx in {64, 128, 256}` for `FormatId::Bf16SubtractiveSevenOctave`
@@ -28,7 +28,9 @@ pub(crate) use moe_dispatch::{
 };
 pub(crate) use verify_dispatch::{
     plan_subtractive_seven_octave_split_k, plan_subtractive_seven_octave_tier_bc_split_k,
-    record_subtractive_seven_octave_epilogue, record_subtractive_seven_octave_nonfinite_fixup,
+    record_subtractive_seven_octave_epilogue,
+    record_subtractive_seven_octave_epilogue_with_cold,
+    record_subtractive_seven_octave_nonfinite_fixup,
     record_subtractive_seven_octave_verify_jobs, SubtractiveVerifyJob,
 };
 
@@ -158,8 +160,7 @@ pub(crate) fn is_subtractive_seven_octave_verify_eligible(
 /// Validate that `ctx` and `weight` satisfy all required hardware capabilities and header
 /// invariants for `FormatId::Bf16SubtractiveSevenOctave` (`is_mode_a_draft = false` Verify vs.
 /// `is_mode_a_draft = true` Draft), returning a descriptive `Err(...)` instead of allowing any
-/// silent fallthrough to incompatible legacy shaders (`gemv_bf16_full`, `gemv_bf16_draft`,
-/// `gemm_bf16_bfp16_coop`, or `gemm_bf16_karatsuba_coop`).
+/// silent fallthrough to incompatible legacy shaders.
 pub(crate) fn validate_subtractive_seven_octave_capabilities(
     ctx: &NextGenVulkanContext,
     weight: &LoadedNextGenWeight,
@@ -239,8 +240,8 @@ pub(crate) fn validate_subtractive_seven_octave_capabilities(
 
 /// Select `Stage A` / `Pass 1` activation layout mode for `Tier A` `CoopMat`
 /// `SubtractiveSevenOctave` (`FormatId = 10`):
-/// - `N <= 8`: Dual-Window `A0|A1` (`cols 0..7 | 8..15`, `gemm_subtractive_seven_octave_dual_window_verify_coop`).
-/// - `N >= 9`: Single-Window `A0` + `A1` (`cols 0..15`, `gemm_subtractive_seven_octave_n16_verify_coop`,
+/// - `N <= 8`: Dual-Window `A0|A1` (`cols 0..7 | 8..15`, `gemm_bf16_subtractive_seven_octave_dual_window_verify_coop`).
+/// - `N >= 9`: Single-Window `A0` + `A1` (`cols 0..15`, `gemm_bf16_subtractive_seven_octave_n16_verify_coop`,
 ///   `1x` weight read & decode via `128 * A0 + A1` inside `SINT32`!).
 #[inline]
 pub(crate) const fn select_subtractive_act_layout_mode(token_count: u32) -> u32 {
@@ -286,7 +287,7 @@ pub(crate) const fn subtractive_btile_slots_for_mode(
 }
 
 /// Record single-pass dedicated Stage-A `BF16` activation pre-slicing for
-/// `FormatId::Bf16SubtractiveSevenOctave` (`act_preslice_subtractive_seven_octave`, `Layout A`,
+/// `FormatId::Bf16SubtractiveSevenOctave` (`stage_a_bf16_activation_preslice_subtractive_seven_octave_core13`, `Layout A`,
 /// `lx = 256` for `2D` tile-coalesced pre-slicing / `lx = 64` for `MOE_PER_TOKEN` and `3D` MoE),
 /// writing tile-coalesced pre-sliced `A0|A1` `B`-tiles (`pair = 0..=32`) into `sliced_act_buf`,
 /// per-group activation metadata (`act_meta_buf`), and self-resetting `vkCmdDispatchIndirect`
@@ -350,8 +351,8 @@ pub(crate) fn record_subtractive_seven_octave_stage_a(
     Ok(offsets)
 }
 
-/// Dispatch single-pass dedicated Stage-A (`act_preslice_subtractive_seven_octave` for `BF16` or
-/// `act_preslice_fp16_subtractive_four_octave` for `FP16`, `Layout A`, `lx = 256` for `2D`
+/// Dispatch single-pass dedicated Stage-A (`stage_a_bf16_activation_preslice_subtractive_seven_octave_core13` for `BF16` or
+/// `stage_a_fp16_activation_preslice_subtractive_four_octave_core13` for `FP16`, `Layout A`, `lx = 256` for `2D`
 /// tile-coalesced pre-slicing / `lx = 64` for `MOE_PER_TOKEN` and `3D` MoE) into an explicit
 /// `sliced_act_buf` sub-slice + self-resetting non-finite indirect command slot.
 #[allow(clippy::too_many_arguments)]
@@ -379,12 +380,12 @@ pub(crate) fn record_subtractive_seven_octave_stage_a_slice_pass(
     let stage_a_wg = clamp_subtractive_wg_size(ctx, target_stage_a_wg);
     let (shader_name, format_id) = if act_dtype == NextGenDtype::Fp16 {
         (
-            "act_preslice_fp16_subtractive_four_octave",
+            "stage_a_fp16_activation_preslice_subtractive_four_octave_core13",
             FormatId::Fp16SubtractiveFourOctave,
         )
     } else {
         (
-            "act_preslice_subtractive_seven_octave",
+            "stage_a_bf16_activation_preslice_subtractive_seven_octave_core13",
             FormatId::Bf16SubtractiveSevenOctave,
         )
     };
@@ -968,7 +969,7 @@ mod tests {
             let mut scratch =
                 MatrixDispatchScratch::allocate(&ctx, 16, k as u32, m as u32).expect("scratch");
 
-            // 1. embed_gather
+            // 1. embed_bf16_chained_popcount_gather_core13
             let tok_ids: [u32; 4] = [0, 7, 31, (m - 1) as u32];
             let tok_buf = ctx
                 .alloc_and_upload_device(bytemuck::cast_slice(&tok_ids))
@@ -987,7 +988,7 @@ mod tests {
                 BufferBinding::whole(&emb_out),
                 tok_ids.len() as u32,
             )
-            .expect("embed_gather");
+            .expect("embed_bf16_chained_popcount_gather_core13");
             let g = rec.finish().expect("finish");
             ctx.submit_and_wait(&g).expect("submit");
             let emb_got = unpack_u16_le(
@@ -1348,9 +1349,13 @@ mod tests {
             ..Default::default()
         };
 
+        let kulisch_gpu = ctx
+            .allocator
+            .alloc_device_buffer(1024)
+            .expect("kulisch_gpu");
         let pipe = ctx
-            .load_pipeline("epilogue_fp16_splitk_rne", NextGenLayoutKind::LayoutC, Some(128))
-            .expect("load epilogue_fp16_splitk_rne");
+            .load_pipeline("epilogue_fp16_splitk_rne_core13", NextGenLayoutKind::LayoutA, Some(128))
+            .expect("load epilogue_fp16_splitk_rne_core13");
 
         for has_bias in [false, true] {
             let pc = make_pc(has_bias);
@@ -1361,6 +1366,7 @@ mod tests {
                     BufferBinding::whole(&partials_buf),
                     BufferBinding::whole(&bias_buf),
                     BufferBinding::whole(&out_buf),
+                    BufferBinding::whole(&kulisch_gpu),
                 ],
                 &pc,
                 out_stride_u32.div_ceil(128).max(1),
@@ -1397,7 +1403,319 @@ mod tests {
                     }
                     assert_eq!(
                         got, exp,
-                        "epilogue_fp16_splitk_rne mismatch has_bias={has_bias} tok={tok} row={row}: got=0x{got:04X} exp=0x{exp:04X}"
+                        "epilogue_fp16_splitk_rne_core13 mismatch has_bias={has_bias} tok={tok} row={row}: got=0x{got:04X} exp=0x{exp:04X}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Adversarial GPU unit test verifying tracked `meta16` error-exponent propagation on
+    /// `Bf16SubtractiveSevenOctave` (`Tier A` `CoopMat` Verify at both `N = 8` dual-window and
+    /// `N = 16` single-window):
+    /// 1. Safe-dirty `meta16` row (`1.0 + 2^-64` across `blk 0` and `blk 1` in the same Split-K
+    ///    slice) drops `2^-64` (`57` bits below BF16 ULP), MUST produce `0` cold Kulisch worklist
+    ///    entries (`slot0_count == 0`), and MUST return bit-exact `0x3F80`.
+    /// 2. Midpoint-dirty `meta16` row (`1.0 + 2^-8 + 2^-64` across `blk 0` and `blk 1`) sits on
+    ///    the exact BF16 half-ULP midpoint (`dist == 0 <= 2^-64`), MUST trigger cold Kulisch
+    ///    failover (`slot0_count == n * rows`), and MUST break the tie upward to bit-exact `0x3F81`.
+    #[test]
+    fn test_gpu_bf16_subtractive_tracked_meta16_safe_dirty_and_midpoint_failover() {
+        let ctx = NextGenVulkanContext::new().expect("NextGenVulkanContext");
+        if !ctx_has_coop_mat(&ctx) {
+            return;
+        }
+        let rows: usize = 16;
+        let cols: usize = 128; // num_blk64 = 2, group_k_blocks = 2 -> primary_slices = 1 (same slice!)
+        let enc_opts = Bf16EncodeOptions {
+            format_id: CodecFormatId::Bf16SubtractiveSevenOctave,
+            has_o1_row_offsets: false,
+            plane_a_is_8bit: false,
+            emit_funnel_norms: false,
+            has_column_shift: false,
+        };
+
+        let mut w_safe_dirty = vec![0u16; rows * cols];
+        let mut w_midpoint_dirty = vec![0u16; rows * cols];
+        for row in 0..rows {
+            // Safe-dirty: blk0 contributes 1.0, blk1 contributes 2^-64 -> 1.0 + 2^-64 -> 0x3F80.
+            w_safe_dirty[row * cols + 0] = 0x3F80;
+            w_safe_dirty[row * cols + 64] = 0x3F80;
+            // Midpoint-dirty: blk0 contributes 1.0 + 2^-8, blk1 contributes 2^-64 -> 0x3F81.
+            w_midpoint_dirty[row * cols + 0] = 0x3F80;
+            w_midpoint_dirty[row * cols + 1] = 0x3F80;
+            w_midpoint_dirty[row * cols + 64] = 0x3F80;
+        }
+
+        let upload_weight = |name: &str, weights: &[u16]| {
+            let encoded =
+                encode_bf16_subtractive_seven_octave_tensor(weights, 1, rows, cols, &[], enc_opts)
+                    .expect("encode Bf16SubtractiveSevenOctave");
+            let buf1_bytes: &[u8] = bytemuck::cast_slice(&encoded.buf1_u32);
+            let buf2_bytes: &[u8] = bytemuck::cast_slice(encoded.buf2_u32.as_ref().unwrap());
+            let buf1_header = Buffer1Header::parse_bytes(buf1_bytes).expect("parse buf1");
+            assert!(
+                buf1_header.group_k_blocks() >= 2,
+                "expected group_k_blocks >= 2 so blk0 and blk1 merge inside Pass 1A meta16"
+            );
+            LoadedNextGenWeight {
+                logical_name: name.to_string(),
+                format_id: FormatId::Bf16SubtractiveSevenOctave,
+                orig_dtype: "BF16".to_string(),
+                orig_shape: vec![rows, cols],
+                buf1_header: Some(buf1_header),
+                buf2_header: Some(Buffer2Header::parse_bytes(buf2_bytes).expect("parse buf2")),
+                weight_buf1: Arc::new(ctx.alloc_and_upload_device(buf1_bytes).expect("upload b1")),
+                weight_buf2: Some(Arc::new(
+                    ctx.alloc_and_upload_device(buf2_bytes).expect("upload b2"),
+                )),
+                column_shift_buf: None,
+                paired_perm_group: None,
+            }
+        };
+
+        let w_safe_gpu = upload_weight("tracked_meta16.safe_dirty", &w_safe_dirty);
+        let w_mid_gpu = upload_weight("tracked_meta16.midpoint_dirty", &w_midpoint_dirty);
+        assert!(is_subtractive_seven_octave_coop_eligible(&ctx, &w_safe_gpu));
+
+        // Test both N = 8 (dual_window_verify_coop) and N = 16 (n16_verify_coop).
+        for &token_count in &[8usize, 16usize] {
+            let mut x_bf16 = vec![0u16; token_count * cols];
+            for tok in 0..token_count {
+                x_bf16[tok * cols + 0] = 0x3F80; // 1.0
+                x_bf16[tok * cols + 1] = 0x3B80; // 2^-8 (exact BF16 half-ULP of 1.0)
+                x_bf16[tok * cols + 64] = 0x1F80; // 2^-64 (57 bits below BF16 ULP)
+            }
+            let x_dev = ctx
+                .alloc_and_upload_device(bytemuck::cast_slice(&x_bf16))
+                .expect("upload x");
+            let out_dev = ctx
+                .allocator
+                .alloc_device_buffer(token_count * rows.div_ceil(2) * 4)
+                .expect("alloc out");
+
+            // Case 1: Safe-dirty meta16 -> MUST produce 0 cold worklist entries and exact 0x3F80.
+            let mut scratch_safe =
+                MatrixDispatchScratch::allocate(&ctx, token_count as u32, cols as u32, rows as u32)
+                    .expect("alloc scratch safe");
+            let mut rec = ctx.begin_recording(true).expect("begin safe");
+            record_linear_bf16(
+                &ctx,
+                &mut rec,
+                &mut scratch_safe,
+                &w_safe_gpu,
+                BufferBinding::whole(&x_dev),
+                None,
+                BufferBinding::whole(&out_dev),
+                token_count as u32,
+                false,
+                NextGenDtype::Bf16,
+            )
+            .expect("record safe");
+            ctx.submit_and_wait(&rec.finish().expect("finish safe"))
+                .expect("submit safe");
+            let raw_safe = ctx
+                .download_from_device(&out_dev, 0, token_count * rows * 2)
+                .expect("download safe");
+            let out_safe: &[u16] = bytemuck::cast_slice(&raw_safe);
+            for (idx, &got) in out_safe.iter().enumerate() {
+                assert_eq!(
+                    got, 0x3F80,
+                    "safe-dirty meta16 N={token_count} idx={idx}: got=0x{got:04X} exp=0x3F80"
+                );
+            }
+            let slot0_safe_bytes = ctx
+                .download_from_device(&scratch_safe.kulisch_cold_buf, 0, 4)
+                .expect("download slot0 safe");
+            let slot0_safe_count = u32::from_le_bytes([
+                slot0_safe_bytes[0],
+                slot0_safe_bytes[1],
+                slot0_safe_bytes[2],
+                slot0_safe_bytes[3],
+            ]);
+            assert_eq!(
+                slot0_safe_count, 0,
+                "safe-dirty meta16 N={token_count}: expected 0 cold Kulisch entries, got {slot0_safe_count}"
+            );
+
+            // Case 2: Midpoint-dirty meta16 -> MUST trigger cold Kulisch and exact 0x3F81.
+            let mut scratch_mid =
+                MatrixDispatchScratch::allocate(&ctx, token_count as u32, cols as u32, rows as u32)
+                    .expect("alloc scratch mid");
+            let mut rec = ctx.begin_recording(true).expect("begin mid");
+            record_linear_bf16(
+                &ctx,
+                &mut rec,
+                &mut scratch_mid,
+                &w_mid_gpu,
+                BufferBinding::whole(&x_dev),
+                None,
+                BufferBinding::whole(&out_dev),
+                token_count as u32,
+                false,
+                NextGenDtype::Bf16,
+            )
+            .expect("record mid");
+            ctx.submit_and_wait(&rec.finish().expect("finish mid"))
+                .expect("submit mid");
+            let raw_mid = ctx
+                .download_from_device(&out_dev, 0, token_count * rows * 2)
+                .expect("download mid");
+            let out_mid: &[u16] = bytemuck::cast_slice(&raw_mid);
+            for (idx, &got) in out_mid.iter().enumerate() {
+                assert_eq!(
+                    got, 0x3F81,
+                    "midpoint-dirty meta16 N={token_count} idx={idx}: got=0x{got:04X} exp=0x3F81"
+                );
+            }
+            let slot0_mid_bytes = ctx
+                .download_from_device(&scratch_mid.kulisch_cold_buf, 0, 4)
+                .expect("download slot0 mid");
+            let slot0_mid_count = u32::from_le_bytes([
+                slot0_mid_bytes[0],
+                slot0_mid_bytes[1],
+                slot0_mid_bytes[2],
+                slot0_mid_bytes[3],
+            ]);
+            assert_eq!(
+                slot0_mid_count,
+                (token_count * rows) as u32,
+                "midpoint-dirty meta16 N={token_count}: expected {} cold Kulisch entries, got {slot0_mid_count}",
+                token_count * rows
+            );
+        }
+    }
+
+    #[test]
+    fn test_gpu_bf16_subtractive_coalesced_cold_and_nonfinite_token_disjoint() {
+        use crate::next_gen_runtime::dispatch_matrix::{
+            record_linear_bf16, record_linear_bf16_siblings,
+        };
+
+        let ctx = NextGenVulkanContext::new().expect("NextGenVulkanContext");
+        let (rows, cols, token_count) = (32usize, 128usize, 8usize);
+        // Cols 0, 1, 64 = +1.0 for every row; col 2 = +1.0 on odd rows, 0.0 on even rows.
+        // Every weight is finite -> coalesced `cold_kulisch + nonfinite_fixup` path runs!
+        let mut weights_bf16 = vec![0u16; rows * cols];
+        for r in 0..rows {
+            weights_bf16[r * cols + 0] = 0x3F80;
+            weights_bf16[r * cols + 1] = 0x3F80;
+            weights_bf16[r * cols + 2] = if (r & 1) == 1 { 0x3F80 } else { 0x0000 };
+            weights_bf16[r * cols + 64] = 0x3F80;
+        }
+        let enc_opts = Bf16EncodeOptions {
+            format_id: CodecFormatId::Bf16SubtractiveSevenOctave,
+            has_o1_row_offsets: false,
+            plane_a_is_8bit: false,
+            emit_funnel_norms: false,
+            has_column_shift: false,
+        };
+        let encoded = encode_bf16_subtractive_seven_octave_tensor(
+            &weights_bf16,
+            1,
+            rows,
+            cols,
+            &[],
+            enc_opts,
+        )
+        .expect("encode coalesced test weight");
+        let buf1_bytes: &[u8] = bytemuck::cast_slice(&encoded.buf1_u32);
+        let buf2_bytes: &[u8] = bytemuck::cast_slice(encoded.buf2_u32.as_ref().unwrap());
+        let w_gpu = LoadedNextGenWeight {
+            logical_name: "coalesced_cold_nonfinite.weight".to_string(),
+            format_id: FormatId::Bf16SubtractiveSevenOctave,
+            orig_dtype: "BF16".to_string(),
+            orig_shape: vec![rows, cols],
+            buf1_header: Some(Buffer1Header::parse_bytes(buf1_bytes).expect("parse buf1")),
+            buf2_header: Some(Buffer2Header::parse_bytes(buf2_bytes).expect("parse buf2")),
+            weight_buf1: Arc::new(ctx.alloc_and_upload_device(buf1_bytes).expect("upload b1")),
+            weight_buf2: Some(Arc::new(
+                ctx.alloc_and_upload_device(buf2_bytes).expect("upload b2"),
+            )),
+            column_shift_buf: None,
+            paired_perm_group: None,
+        };
+
+        // Token 0: finite midpoint-dirty (`1.0 + 2^-8 + 2^-64` -> cold_kulisch -> exact 0x3F81).
+        // Token 1: SAME midpoint-dirty cols PLUS `col 2 = +Inf` -> BOTH cold_kulisch AND
+        //          nonfinite_fixup receive work on token 1; `ACT_FLAG_HAS_COLD` early-return
+        //          ensures zero WAW race -> even rows = qNaN (0x7FC0), odd rows = +Inf (0x7F80).
+        // Token 2: `col 2 = qNaN` -> all rows = qNaN (0x7FC0).
+        // Tokens 3..7: finite safe-dirty (`1.0 + 2^-64` -> exact 0x3F80).
+        let mut x_bf16 = vec![0u16; token_count * cols];
+        for tok in 0..token_count {
+            x_bf16[tok * cols + 0] = 0x3F80;
+            x_bf16[tok * cols + 64] = 0x1F80;
+            if tok <= 1 {
+                x_bf16[tok * cols + 1] = 0x3B80;
+            }
+        }
+        x_bf16[1 * cols + 2] = 0x7F80; // +Inf
+        x_bf16[2 * cols + 2] = 0x7FC0; // qNaN
+
+        let x_dev = ctx
+            .alloc_and_upload_device(bytemuck::cast_slice(&x_bf16))
+            .expect("upload x");
+        let out_bytes = token_count * rows.div_ceil(2) * 4;
+        let out_single = ctx.allocator.alloc_device_buffer(out_bytes).expect("out0");
+        let out_sib0 = ctx.allocator.alloc_device_buffer(out_bytes).expect("sib0");
+        let out_sib1 = ctx.allocator.alloc_device_buffer(out_bytes).expect("sib1");
+
+        let mut scratch =
+            MatrixDispatchScratch::allocate(&ctx, token_count as u32, cols as u32, rows as u32)
+                .expect("scratch");
+        let mut rec = ctx.begin_recording(true).expect("begin");
+        record_linear_bf16(
+            &ctx,
+            &mut rec,
+            &mut scratch,
+            &w_gpu,
+            BufferBinding::whole(&x_dev),
+            None,
+            BufferBinding::whole(&out_single),
+            token_count as u32,
+            false,
+            NextGenDtype::Bf16,
+        )
+        .expect("record standalone");
+        record_linear_bf16_siblings(
+            &ctx,
+            &mut rec,
+            &mut scratch,
+            &[
+                (&w_gpu, None, BufferBinding::whole(&out_sib0)),
+                (&w_gpu, None, BufferBinding::whole(&out_sib1)),
+            ],
+            BufferBinding::whole(&x_dev),
+            token_count as u32,
+            false,
+            NextGenDtype::Bf16,
+        )
+        .expect("record siblings");
+        ctx.submit_and_wait(&rec.finish().expect("finish"))
+            .expect("submit");
+
+        for (label, buf) in [
+            ("standalone", &out_single),
+            ("sibling0", &out_sib0),
+            ("sibling1", &out_sib1),
+        ] {
+            let raw = ctx
+                .download_from_device(buf, 0, token_count * rows * 2)
+                .expect("download");
+            let got_slice: &[u16] = bytemuck::cast_slice(&raw);
+            for tok in 0..token_count {
+                for r in 0..rows {
+                    let got = got_slice[tok * rows + r];
+                    let expected = match tok {
+                        0 => 0x3F81,
+                        1 => if (r & 1) == 1 { 0x7F80 } else { 0x7FC0 },
+                        2 => 0x7FC0,
+                        _ => 0x3F80,
+                    };
+                    assert_eq!(
+                        got, expected,
+                        "coalesced {label} tok={tok} row={r}: got=0x{got:04X} expected=0x{expected:04X}"
                     );
                 }
             }

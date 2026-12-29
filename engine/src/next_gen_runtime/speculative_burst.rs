@@ -9,7 +9,7 @@
 //!   empty-indirect-dispatch CP/ME overhead).
 //! - Maintains `160 B` `SpecControlState` in `DEVICE_LOCAL` VRAM + a 2-slot (`320 B` = `2 * 160 B`)
 //!   `HOST_VISIBLE | HOST_COHERENT` ping-pong shadow copy updated at burst end by
-//!   `spec_verify_and_kv_rollback.comp` / `spec_verify_reject_and_kv_rollback*.comp` + `vkCmdCopyBuffer`.
+//!   `speculative_bf16_verify_and_kv_rollback_core13.comp` / `spec_verify_reject_and_kv_rollback*.comp` + `vkCmdCopyBuffer`.
 //! - Pipelines `cmd_direct_n1: [RecordedCommandGraph; 2]` via a race-free `2`-deep timeline ring
 //!   (`run_direct_n1_async_ring`) where step `i` writes `host_shadow[i & 1]` while CPU reads
 //!   completed step `i - 1` from `host_shadow[(i - 1) & 1]` (`0` DMA races, `0` torn reads).
@@ -363,10 +363,10 @@ impl SpecControlBuffers {
     }
 }
 
-/// Record `spec_verify_and_kv_rollback.comp` (`Layout D`) + `160 B` shadow copy at burst end
+/// Record `speculative_bf16_verify_and_kv_rollback_core13.comp` (`Layout D`) + `160 B` shadow copy at burst end
 /// using default thresholds (`pc.num_blk64 = 0`).
 ///
-/// Synced with `gpu_vulkan/next_gen/bf16/speculative/spec_verify_and_kv_rollback.comp`:
+/// Synced with `gpu_vulkan/next_gen/bf16/speculative/speculative_bf16_verify_and_kv_rollback_core13.comp`:
 /// - `binding 3`: `verify_argmax_buf` (RO)
 /// - `binding 4`: `spec_control_and_ring_buf` (RW: `[0..39]` = `160 B` `SpecControlState`, `[40..]` = ring)
 /// - `pc.m = eos_token_id`, `pc.n = max_output_tokens`, `pc.k = burst_draft_k`, `pc.aux_word_offset = 0`.
@@ -389,7 +389,7 @@ pub fn record_spec_verify_and_kv_rollback(
     )
 }
 
-/// Record `spec_verify_and_kv_rollback.comp` (`Layout D`) with optional packed cost-ratio
+/// Record `speculative_bf16_verify_and_kv_rollback_core13.comp` (`Layout D`) with optional packed cost-ratio
 /// thresholds in `push_constants.num_blk64` (`None` -> `0u` default `(196, 230, 242, 16)`),
 /// copying `SpecControlState` into `host_shadow` slot `0`.
 pub fn record_spec_verify_and_kv_rollback_with_cfg(
@@ -427,7 +427,7 @@ pub fn record_spec_verify_and_kv_rollback_with_cfg_slot(
     shadow_slot: usize,
 ) -> Result<(), String> {
     let pipeline = ctx.load_pipeline(
-        "spec_verify_and_kv_rollback",
+        "speculative_bf16_verify_and_kv_rollback_core13",
         NextGenLayoutKind::LayoutD,
         Some(64),
     )?;

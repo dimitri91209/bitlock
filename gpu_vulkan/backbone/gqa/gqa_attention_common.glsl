@@ -287,17 +287,17 @@ void attn_wg_sum_sticky_i64(
     inout StickyAccI64 acc,
     inout uint nonfin,
     inout uint zero_neg,
-    uint local_idx
+    uint local_idx,
+    uint active_sgs
 ) {
     uint sg_size = gl_SubgroupSize;
     uint sg_id = gl_SubgroupID;
-    uint sg_cnt = gl_NumSubgroups;
     [[dont_unroll]]
     for (uint pass = 0u; pass < 2u; ++pass) {
         uint step_val = (pass == 0u) ? 1u : 0u;
-        uint limit = (pass == 0u) ? sg_size : sg_cnt;
+        uint limit = (pass == 0u) ? sg_size : active_sgs;
         if (pass == 1u) {
-            if (subgroupElect()) {
+            if (subgroupElect() && sg_id < active_sgs) {
                 s_sg_sticky[sg_id] = attn_pack_sticky_uvec4(acc, nonfin, zero_neg);
             }
             barrier();
@@ -336,15 +336,22 @@ void attn_wg_sum_sticky_i64(
     attn_unpack_sticky_uvec4(s_sg_sticky[0], acc, nonfin, zero_neg);
 }
 
-// Lean-proved (`wave18_bf16_attn_ltile_two_limb_exact`) exact online-softmax tile normalizer sum.
+// Lean-proved exact online-softmax tile normalizer sum (`tile_cnt <= 128`):
+// uses 4 non-negative int64 limbs (117 octaves, exp(-81.1) = 6e-36, < 2^60 per limb) over only
+// the `active_sgs` subgroups covering `[0..tile_cnt-1]` (0 extra LDS when `2 * active_sgs <= slots`).
 // Also executes a workgroup barrier that publishes `s_scores_bits[0..tile_cnt-1]` to all threads.
 float attn_compute_softmax_tile_sum_f32(uint my_p_bits, uint local_idx, uint tile_cnt) {
     StickyAccI64 tile_sum_acc = sticky_acc_i64_zero();
     uint tile_sum_nonfin = 0u;
     uint tile_sum_zero_neg = 1u;
+    uint active_sgs = min(gl_NumSubgroups, (tile_cnt + gl_SubgroupSize - 1u) >> uint(findLSB(gl_SubgroupSize)));
+    active_sgs = max(active_sgs, 1u);
 #if BITLOCK_VK_USE_INT64 == 1
-    int64_t limb_hi = int64_t(0);
-    int64_t limb_lo = int64_t(0);
+    // Compile-time specialization constant: whenever local_size_x >= 256, active_sgs <= 128/SG <= lx/(2*SG) <= slots/2.
+    const bool can_4limb = (BITLOCK_VK_SPEC_LOCAL_SIZE_X >= 256u);
+    const uint num_limbs = can_4limb ? 4u : 2u;
+    int64_t my_limb_val = int64_t(0);
+    uint my_limb_idx = 4u;
     uint need_slow = 0u;
     if (local_idx < tile_cnt) {
         uint prob_mag = my_p_bits & 0x7FFFFFFFu;
@@ -360,64 +367,87 @@ float attn_compute_softmax_tile_sum_f32(uint my_p_bits, uint local_idx, uint til
                 uint prob_mant24 = (prob_exp_raw == 0u) ? (prob_mag & 0x7FFFFFu) : (0x800000u | (prob_mag & 0x7FFFFFu));
                 int exp_shift = 127 - prob_exp_eff;
                 if (exp_shift <= 29) {
-                    limb_hi = int64_t(prob_mant24) << uint(29 - exp_shift);
+                    my_limb_idx = 0u;
+                    my_limb_val = int64_t(prob_mant24) << uint(29 - exp_shift);
                 } else if (exp_shift <= 58) {
-                    limb_lo = int64_t(prob_mant24) << uint(58 - exp_shift);
+                    my_limb_idx = 1u;
+                    my_limb_val = int64_t(prob_mant24) << uint(58 - exp_shift);
+                } else if (can_4limb && exp_shift <= 87) {
+                    my_limb_idx = 2u;
+                    my_limb_val = int64_t(prob_mant24) << uint(87 - exp_shift);
+                } else if (can_4limb && exp_shift <= 116) {
+                    my_limb_idx = 3u;
+                    my_limb_val = int64_t(prob_mant24) << uint(116 - exp_shift);
                 } else {
                     need_slow = 1u;
                 }
             }
         }
     }
-    int64_t sg_limb_hi = subgroupAdd(limb_hi);
-    int64_t sg_limb_lo = (subgroupOr(uint(limb_lo != int64_t(0))) != 0u) ? subgroupAdd(limb_lo) : int64_t(0);
-    uint sg_slow = subgroupOr(need_slow);
-    if (subgroupElect()) {
-        uvec2 hi_words = bitlock_i64_to_uvec2(sg_limb_hi);
-        uvec2 lo_words = bitlock_i64_to_uvec2(sg_limb_lo);
-        s_sg_sticky[gl_SubgroupID] = uvec4(hi_words.x, hi_words.y, lo_words.x, lo_words.y);
-        s_sg_red_i32[gl_SubgroupID] = int(sg_slow);
+    if (gl_SubgroupID < active_sgs) {
+        uint sg_slow = subgroupOr(need_slow);
+        if (subgroupElect()) {
+            s_sg_red_i32[gl_SubgroupID] = int(sg_slow);
+        }
+        [[dont_unroll]]
+        for (uint k = 0u; k < num_limbs; ++k) {
+            int64_t lv = (my_limb_idx == k) ? my_limb_val : int64_t(0);
+            int64_t sg_v = (subgroupOr(uint(my_limb_idx == k)) != 0u) ? subgroupAdd(lv) : int64_t(0);
+            if (subgroupElect()) {
+                uvec2 w = bitlock_i64_to_uvec2(sg_v);
+                uint dst = gl_SubgroupID + ((k >= 2u) ? active_sgs : 0u);
+                if ((k & 1u) == 0u) {
+                    s_sg_sticky[dst].xy = w;
+                } else {
+                    s_sg_sticky[dst].zw = w;
+                }
+            }
+        }
     }
     // Publishes both s_sg_sticky and s_scores_bits[0..tile_cnt-1] to the whole workgroup (1 barrier total).
     barrier();
-    int64_t high_limb_acc = int64_t(0);
-    int64_t low_limb_acc = int64_t(0);
     uint slow_acc = 0u;
-    [[dont_unroll]]
-    for (uint slot_idx = gl_SubgroupInvocationID; slot_idx < gl_NumSubgroups; slot_idx += gl_SubgroupSize) {
-        uvec4 packed_sticky = s_sg_sticky[slot_idx];
-        high_limb_acc += bitlock_i64_from_uvec2(packed_sticky.xy);
-        low_limb_acc += bitlock_i64_from_uvec2(packed_sticky.zw);
-        slow_acc |= uint(s_sg_red_i32[slot_idx]);
+    if (subgroupElect()) {
+        [[dont_unroll]]
+        for (uint slot_idx = 0u; slot_idx < active_sgs; ++slot_idx) {
+            slow_acc |= uint(s_sg_red_i32[slot_idx]);
+        }
     }
-    int64_t wg_sum_hi = subgroupAdd(high_limb_acc);
-    int64_t wg_sum_lo = (subgroupOr(uint(low_limb_acc != int64_t(0))) != 0u) ? subgroupAdd(low_limb_acc) : int64_t(0);
-    uint wg_slow = subgroupOr(slow_acc);
+    uint wg_slow = subgroupBroadcastFirst(slow_acc);
     if (wg_slow == 0u) {
         if (subgroupElect()) {
-            // Both limbs are strictly non-negative (< 2^60) at fixed exponents (-52, -81), delta=29:
-            // specialized non-negative sticky merge is 100% bit-identical to sticky_acc_i64_merge
-            // without duplicating signed abs/swap/sub/canonicalize ISA.
-            if (wg_sum_hi != int64_t(0) && wg_sum_lo != int64_t(0)) {
-                uint64_t hi_u = uint64_t(wg_sum_hi);
-                uint64_t lo_u = uint64_t(wg_sum_lo);
-                uint msb_hi = 63u - bitlock_clz64(hi_u);
-                uint headroom = (msb_hi < 60u) ? (60u - msb_hi) : 0u;
-                bool fits = (29u <= headroom);
-                uint sh_hi = fits ? 29u : (headroom + 1u);
-                int e_out = fits ? -81 : (-52 - int(headroom) - 1);
-                uint64_t lo_al = fits ? lo_u : sticky_shr_u64(lo_u, 29u - headroom - 1u);
-                uint64_t abs_sum = (hi_u << sh_hi) + lo_al;
-                uint shr_ovf = (abs_sum >= (uint64_t(1) << 62u)) ? 1u : 0u;
-                uint64_t norm_mag = (shr_ovf != 0u) ? sticky_shr_u64(abs_sum, shr_ovf) : abs_sum;
-                tile_sum_acc = StickyAccI64(int64_t(norm_mag), e_out + int(shr_ovf));
-                tile_sum_zero_neg = 0u;
-            } else if (wg_sum_hi != int64_t(0)) {
-                tile_sum_acc = StickyAccI64(wg_sum_hi, -52);
-                tile_sum_zero_neg = 0u;
-            } else if (wg_sum_lo != int64_t(0)) {
-                tile_sum_acc = StickyAccI64(wg_sum_lo, -81);
-                tile_sum_zero_neg = 0u;
+            // Merge non-negative limbs [0..num_limbs-1] (< 2^60 each) in descending exponent order (-52, -81, -110, -139).
+            // Single-limb-at-a-time LDS accumulation eliminates 12 live VGPRs & keeps ISA compact.
+            [[dont_unroll]]
+            for (uint lidx = 0u; lidx < num_limbs; ++lidx) {
+                int64_t lv = int64_t(0);
+                uint base = (lidx >= 2u) ? active_sgs : 0u;
+                [[dont_unroll]]
+                for (uint slot_idx = 0u; slot_idx < active_sgs; ++slot_idx) {
+                    uvec4 packed_w = s_sg_sticky[slot_idx + base];
+                    lv += bitlock_i64_from_uvec2(((lidx & 1u) == 0u) ? packed_w.xy : packed_w.zw);
+                }
+                int le = -52 - int(lidx * 29u);
+                if (lv != int64_t(0)) {
+                    if (tile_sum_acc.acc == int64_t(0)) {
+                        tile_sum_acc = StickyAccI64(lv, le);
+                    } else {
+                        uint64_t hi_u = uint64_t(tile_sum_acc.acc);
+                        uint64_t lo_u = uint64_t(lv);
+                        uint delta = uint(tile_sum_acc.exp2 - le);
+                        uint msb_hi = 63u - bitlock_clz64(hi_u);
+                        uint headroom = (msb_hi < 60u) ? (60u - msb_hi) : 0u;
+                        bool fits = (delta <= headroom);
+                        uint sh_hi = fits ? delta : (headroom + 1u);
+                        int e_out = fits ? le : (tile_sum_acc.exp2 - int(headroom) - 1);
+                        uint64_t lo_al = fits ? lo_u : sticky_shr_u64(lo_u, delta - headroom - 1u);
+                        uint64_t abs_sum = (hi_u << sh_hi) + lo_al;
+                        uint shr_ovf = (abs_sum >= (uint64_t(1) << 62u)) ? 1u : 0u;
+                        uint64_t norm_mag = (shr_ovf != 0u) ? sticky_shr_u64(abs_sum, shr_ovf) : abs_sum;
+                        tile_sum_acc = StickyAccI64(int64_t(norm_mag), e_out + int(shr_ovf));
+                    }
+                    tile_sum_zero_neg = 0u;
+                }
             }
         }
     } else
@@ -428,8 +458,8 @@ float attn_compute_softmax_tile_sum_f32(uint my_p_bits, uint local_idx, uint til
             : sticky_acc_i64_zero();
         tile_sum_nonfin = (local_idx < tile_cnt && (my_p_bits & 0x7FFFFFFFu) >= 0x7F800000u) ? my_p_bits : 0u;
         tile_sum_zero_neg = (local_idx < tile_cnt) ? (my_p_bits >> 31u) : 1u;
-        // Parallel subgroup-agnostic StickyAccI64 workgroup reduction (avoids 128-iter serial scan on sharp softmax tails).
-        attn_wg_sum_sticky_i64(tile_sum_acc, tile_sum_nonfin, tile_sum_zero_neg, local_idx);
+        // Parallel subgroup-agnostic StickyAccI64 workgroup reduction over only the active_sgs subgroups.
+        attn_wg_sum_sticky_i64(tile_sum_acc, tile_sum_nonfin, tile_sum_zero_neg, local_idx, active_sgs);
     }
     uint tile_sum_bits = 0u;
     if (subgroupElect()) {

@@ -31,7 +31,6 @@ pub const BUF1_FLAG_HAS_ROW_CSR: u32 = 1 << 2;
 pub const BUF1_FLAG_HAS_FUNNEL_NORMS: u32 = 1 << 3;
 pub const BUF1_FLAG_IS_MOE_3D: u32 = 1 << 4;
 pub const BUF1_FLAG_HAS_COLUMN_SHIFT: u32 = 1 << 5;
-pub const BUF1_FLAG_USE_SWAR_4LANE: u32 = 1 << 6;
 pub const BUF1_FLAG_PLANE_A_IS_8BIT: u32 = 1 << 7;
 /// Coalesced `1`-byte `SINT8` `Plane-A` (`q_s8 in [-127..+127]`) + variable-width `Plane-B`
 /// (`rem_bits = 7 - findMSB(|q_s8|)`) for `lm_head` / tied `embed_tokens <-> lm_head` (`#1097`).
@@ -40,19 +39,6 @@ pub const BUF1_FLAG_PLANE_A_IS_S8: u32 = 1 << 8;
 /// Occupies bits `9..11` (zero collision with `BUF1_FLAG_PLANE_A_IS_S8` at bit `8`).
 pub const BUF1_FLAG_GROUP_K_LOG2_SHIFT: u32 = 9;
 pub const BUF1_FLAG_GROUP_K_LOG2_MASK: u32 = 0x7 << BUF1_FLAG_GROUP_K_LOG2_SHIFT;
-/// `Buffer 2` carries a chunked `Tail-CSR` section (at `Buffer2Header` words `4..5`) holding
-/// all shifted-tail (`delta in {8, 9, 10}`) weights so Verify runs a pure 1-pass `CoopMat`
-/// (`delta in {0..7}`) while `Buffer 1` (`draft_n1`) remains 100% unchanged.
-pub const BUF1_FLAG_BUF2_HAS_TAIL_CSR: u32 = 1 << 12;
-/// `BitNest-1R` zero-shift direct-to-3-pass-Karatsuba split-draft encoding (`Spec 04` §§1–2):
-/// `Buffer 1` holds `5b + esc6` nearest-multiple-of-`256` `draft_q6`; `Buffer 2` holds flat
-/// `high_limb_lsb`, flat `low_limb_neg`, `1`-stream `findMSB` `w0[5:0]`, and `16b` `Tail-CSR`.
-pub const BUF1_FLAG_BITNEST_1R: u32 = 1 << 15;
-/// Enables zero-circularity `w0_b6`-tightened power-of-two boundary bit-width reduction
-/// (`|w1| = 2^(k+1)` with matching sign) inside `BitNest-1R` `Buffer 2` `w0[5:0]` streams.
-pub const BUF1_FLAG_W0_B6_TIGHT: u32 = 1 << 16;
-/// Optional `Z x 2Z` index-`2` sublattice Draft tier (`4.90 bpw` Draft, `11.92 GB` full-36L).
-pub const BUF1_FLAG_Z_CROSS_2Z: u32 = 1 << 17;
 /// Universal strict `3`-pass Same-Sign Subtractive `R = 128` (`7`-octave + `ctz`) `BF16` format
 /// (`FormatId::Bf16SubtractiveSevenOctave = 10`, zero `Tail16`, zero finite scalar `Row-CSR`).
 pub const BUF1_FLAG_SUBTRACTIVE_SEVEN_OCTAVE: u32 = 1 << 18;
@@ -76,15 +62,6 @@ pub const BUF1_FLAG_RAGGED_ZERO_PAD: u32 = 1 << 22;
 #[inline]
 pub fn subtractive_seven_octave_env_enabled() -> bool {
     std::env::var("BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE")
-        .map(|raw_value| raw_value.trim() == "1")
-        .unwrap_or(false)
-}
-
-/// Opt-in environment gate for `BitNest-1R` Mode-A encoding (`BITLOCK_NEXT_GEN_BITNEST_1R=1`).
-/// Preserves the verified `e84e768` default whenever unset or not equal to `"1"`.
-#[inline]
-pub fn bitnest_1r_env_enabled() -> bool {
-    std::env::var("BITLOCK_NEXT_GEN_BITNEST_1R")
         .map(|raw_value| raw_value.trim() == "1")
         .unwrap_or(false)
 }
@@ -170,19 +147,13 @@ pub const TILE_COLS: usize = 64;
 pub const HALF_ROW_COLS: usize = 32;
 pub const CSR_CHUNK_COLS: usize = 65_536;
 
-/// Canonical plain-English Format IDs (`0..11`).
+/// Canonical plain-English Format IDs (`0, 2, 7, 9, 10, 11, 12, 13, 14` — discriminants never renumbered).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum FormatId {
     Passthrough = 0,
-    Bf16ChainedPopcount12OctSplitDraft = 1,
     Bf16ChainedPopcount12OctDirect = 2,
-    Bf16ChainedPopcount20OctDirect = 3,
-    Bf16Swar4Lane12OctDirect = 4,
-    Fp16ChainedPopcount10OctDirect = 5,
-    Fp32ChainedPopcount11OctDirect = 6,
     Int8Centered7BitSwarTile = 7,
-    Fp8E4M3Modal2BitTile = 8,
     Nvfp4E2M1Delta4Scales = 9,
     Bf16SubtractiveSevenOctave = 10,
     Fp16SubtractiveFourOctave = 11,
@@ -195,14 +166,8 @@ impl FormatId {
     pub fn from_u32(value: u32) -> Option<Self> {
         match value {
             0 => Some(Self::Passthrough),
-            1 => Some(Self::Bf16ChainedPopcount12OctSplitDraft),
             2 => Some(Self::Bf16ChainedPopcount12OctDirect),
-            3 => Some(Self::Bf16ChainedPopcount20OctDirect),
-            4 => Some(Self::Bf16Swar4Lane12OctDirect),
-            5 => Some(Self::Fp16ChainedPopcount10OctDirect),
-            6 => Some(Self::Fp32ChainedPopcount11OctDirect),
             7 => Some(Self::Int8Centered7BitSwarTile),
-            8 => Some(Self::Fp8E4M3Modal2BitTile),
             9 => Some(Self::Nvfp4E2M1Delta4Scales),
             10 => Some(Self::Bf16SubtractiveSevenOctave),
             11 => Some(Self::Fp16SubtractiveFourOctave),
@@ -218,17 +183,12 @@ impl FormatId {
     }
 
     /// Maximum inline exponent delta `delta = row_anchor_exp - (e - column_shift_i8[k])`.
-    /// Note: `12`-state `ext3` covers `0..=10` + `+0.0`; `20`-state `ext4` covers `0..=18` + `+0.0`;
+    /// Note: `12`-state `ext3` covers `0..=10` + `+0.0`;
     /// `Bf16SubtractiveSevenOctave` covers `0..=6` full octaves + `7..=13` via `2`-adic trailing zeros;
     /// `Fp16SubtractiveFourOctave` covers `0..=3` full octaves + `4..=13` via `2`-adic trailing zeros.
     pub fn max_inline_delta(self) -> i32 {
         match self {
-            Self::Bf16ChainedPopcount12OctSplitDraft
-            | Self::Bf16ChainedPopcount12OctDirect
-            | Self::Bf16Swar4Lane12OctDirect => 10,
-            Self::Bf16ChainedPopcount20OctDirect => 18,
-            Self::Fp16ChainedPopcount10OctDirect => 9,
-            Self::Fp32ChainedPopcount11OctDirect => 10,
+            Self::Bf16ChainedPopcount12OctDirect => 10,
             Self::Bf16SubtractiveSevenOctave | Self::Fp16SubtractiveFourOctave => 13,
             Self::Fp32SevenOctaveSplitDraft => 6,
             _ => 0,
@@ -900,7 +860,7 @@ mod tests {
             let encoded_flag = encode_group_k_blocks_flag(group_blocks);
             assert_eq!(encoded_flag & BUF1_FLAG_PLANE_A_IS_S8, 0);
             assert_eq!(
-                decode_group_k_blocks_flag(BUF1_FLAG_USE_SWAR_4LANE | encoded_flag),
+                decode_group_k_blocks_flag(BUF1_FLAG_HAS_COLUMN_SHIFT | encoded_flag),
                 group_blocks
             );
         }
@@ -931,13 +891,11 @@ mod tests {
     }
 
     #[test]
-    fn test_buffer2_header_24b_and_tail_csr_flag_disjoint() {
+    fn test_buffer2_header_24b_roundtrip() {
         assert_eq!(Buffer2Header::WORD_COUNT, 6);
-        assert_eq!(BUF1_FLAG_BUF2_HAS_TAIL_CSR & BUF1_FLAG_PLANE_A_IS_S8, 0);
-        assert_eq!(BUF1_FLAG_BUF2_HAS_TAIL_CSR & BUF1_FLAG_GROUP_K_LOG2_MASK, 0);
         let sample_header = Buffer2Header {
             magic_u32: BUFFER2_MAGIC_U32,
-            format_id: FormatId::Bf16ChainedPopcount12OctSplitDraft.as_u32(),
+            format_id: FormatId::Bf16SubtractiveSevenOctave.as_u32(),
             tile_off_word_off: 6,
             tiles_data_word_off: 32,
             tail_csr_rowptr_word_off: 1024,

@@ -266,21 +266,193 @@ fn collect_quick_roots() -> Vec<Value> {
     roots
 }
 
-fn dir_contains_safetensors(dir: &Path) -> bool {
+fn dir_safetensors_info(dir: &Path) -> (bool, usize, Option<String>, Vec<String>, bool) {
     let Ok(rd) = fs::read_dir(dir) else {
-        return false;
+        return (false, 0, None, Vec::new(), false);
     };
+    let mut count = 0usize;
     for entry in rd.flatten() {
-        if entry
-            .path()
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+        {
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return (false, 0, None, Vec::new(), false);
+    }
+    match crate::serve::model_metadata::ModelMetadata::inspect_checkpoint(dir) {
+        Ok(meta) => (
+            true,
+            count,
+            Some(meta.source_dtype),
+            meta.source_dtypes,
+            meta.quant.is_quantized,
+        ),
+        Err(_) => (true, count, None, Vec::new(), false),
+    }
+}
+
+fn direct_safetensors_files(
+    dir: &Path,
+    dir_dtype: Option<&str>,
+    dir_dtypes: &[String],
+    dir_is_quant: bool,
+) -> Vec<Value> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        if !p
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
         {
-            return true;
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        files.push((name, strip_windows_verbatim_prefix(&p), size));
+    }
+    files.sort_by(|(a, _, _), (b, _, _)| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    files
+        .into_iter()
+        .map(|(name, path, size_bytes)| {
+            json!({
+                "name": name,
+                "path": path.to_string_lossy(),
+                "size_bytes": size_bytes,
+                "dtype": dir_dtype,
+                "dtypes": dir_dtypes,
+                "is_quantized": dir_is_quant,
+            })
+        })
+        .collect()
+}
+
+/// Recursively scan subfolders under `requested` for directories containing `.safetensors` files,
+/// returning compact metadata with one-time detected `dtype` and `is_quantized` flags.
+///
+/// Bounded safely (max depth 6, max visited dirs 2000, max detected models 200, skipping symlinks)
+/// so scanning large drives stays fast and responsive.
+pub fn scan_safetensors_recursive(requested: &str, show_hidden: bool) -> Result<Value, String> {
+    const MAX_DEPTH: usize = 6;
+    const MAX_VISITED: usize = 2000;
+    const MAX_RESULTS: usize = 200;
+
+    let is_windows = cfg!(target_os = "windows");
+    let norm = normalize_browse_input(requested, is_windows);
+    let root_cand = PathBuf::from(&norm);
+    if !root_cand.is_dir() {
+        return Err(format!("directory does not exist: '{}'", root_cand.display()));
+    }
+    let root = canonical_clean(&root_cand);
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+    let mut visited = 0usize;
+    let mut truncated = false;
+    let mut results: Vec<Value> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    while let Some((dir, depth)) = stack.pop() {
+        if visited >= MAX_VISITED || results.len() >= MAX_RESULTS {
+            truncated = true;
+            break;
+        }
+        visited += 1;
+
+        let (has_st, st_count, dtype, dtypes, is_quant) = dir_safetensors_info(&dir);
+        if has_st {
+            let path_str = dir.to_string_lossy().into_owned();
+            let seen_key = if is_windows {
+                path_str.to_ascii_lowercase()
+            } else {
+                path_str.clone()
+            };
+            if seen_paths.insert(seen_key) {
+                let rel = dir
+                    .strip_prefix(&root)
+                    .ok()
+                    .and_then(|p| {
+                        let s = p.to_string_lossy().into_owned();
+                        if s.is_empty() { None } else { Some(s) }
+                    })
+                    .unwrap_or_else(|| {
+                        dir.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path_str.clone())
+                    });
+                let name = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path_str.clone());
+                results.push(json!({
+                    "name": name,
+                    "path": path_str,
+                    "relative_path": rel,
+                    "safetensors_count": st_count,
+                    "dtype": dtype,
+                    "dtypes": dtypes,
+                    "is_quantized": is_quant,
+                }));
+            }
+            // Don't recurse past a model checkpoint folder into shard/cache subdirs.
+            continue;
+        }
+
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !show_hidden && fname.starts_with('.') {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() && !ft.is_symlink() {
+                children.push(strip_windows_verbatim_prefix(&entry.path()));
+            }
+        }
+        children.sort_by(|a, b| {
+            b.to_string_lossy()
+                .to_ascii_lowercase()
+                .cmp(&a.to_string_lossy().to_ascii_lowercase())
+        });
+        for child in children {
+            stack.push((child, depth + 1));
         }
     }
-    false
+
+    results.sort_by(|a, b| {
+        let ra = a.get("relative_path").and_then(Value::as_str).unwrap_or("");
+        let rb = b.get("relative_path").and_then(Value::as_str).unwrap_or("");
+        ra.to_ascii_lowercase().cmp(&rb.to_ascii_lowercase())
+    });
+
+    Ok(json!({
+        "root_path": root.to_string_lossy(),
+        "visited_dirs": visited,
+        "truncated": truncated,
+        "results": results,
+    }))
 }
 
 /// Find the nearest existing directory starting from `candidate` (checking `candidate`, its parent
@@ -431,17 +603,24 @@ pub fn browse_directories(
             .then_with(|| a.cmp(b))
     });
 
+    let (_cur_has_st, _cur_st_count, cur_dtype, cur_dtypes, cur_is_quant) = dir_safetensors_info(&clean_dir);
+    let safetensors_files = direct_safetensors_files(&clean_dir, cur_dtype.as_deref(), &cur_dtypes, cur_is_quant);
+
     let truncated = subdirs.len() > MAX_BROWSE_ENTRIES;
     let entries: Vec<Value> = subdirs
         .into_iter()
         .take(MAX_BROWSE_ENTRIES)
         .map(|(name, path)| {
             let clean_child = strip_windows_verbatim_prefix(&path);
-            let has_st = dir_contains_safetensors(&clean_child);
+            let (has_st, st_count, dtype, dtypes, is_quant) = dir_safetensors_info(&clean_child);
             json!({
                 "name": name,
                 "path": clean_child.to_string_lossy(),
                 "has_safetensors": has_st,
+                "safetensors_count": st_count,
+                "dtype": dtype,
+                "dtypes": dtypes,
+                "is_quantized": is_quant,
             })
         })
         .collect();
@@ -458,6 +637,10 @@ pub fn browse_directories(
         "notice": notice,
         "roots": roots,
         "entries": entries,
+        "safetensors_files": safetensors_files,
+        "current_dtype": cur_dtype,
+        "current_dtypes": cur_dtypes,
+        "current_is_quantized": cur_is_quant,
     }))
 }
 

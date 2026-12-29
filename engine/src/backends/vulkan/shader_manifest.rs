@@ -246,8 +246,8 @@ mod tests {
             "conv3d_im2col_b16_full",
             "qwen4_gdn_fused_decode_full",
             "qsa_attn_g12_nvfp4_full",
-            "gemv_bf16_draft",
-            "gemv_nvfp4_direct_e2m1_delta4",
+            "lmhead_bf16_funnel_pass1_draft_core13",
+            "gemv_nvfp4_direct_e2m1_delta4_sdot",
         ] {
             assert!(
                 manifest.has_shader(live_stem),

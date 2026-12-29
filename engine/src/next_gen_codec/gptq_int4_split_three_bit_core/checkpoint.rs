@@ -686,7 +686,7 @@ fn quantize_gptq_int4_safetensors_file_with_stamp(
                     emit_funnel_norms: false,
                     has_column_shift: false,
                 }]
-            } else if is_head && num_experts == 1 && m >= 8192 {
+            } else if is_head && !is_conv && num_experts == 1 && m >= 8192 {
                 // Keep ExactFunnel on large BF16 lm_head when it strictly shrinks; fall back to
                 // FormatId::Bf16SubtractiveSevenOctave (Mode 0..3 + deep_bands + inline -0.0) otherwise.
                 vec![
@@ -705,27 +705,9 @@ fn quantize_gptq_int4_safetensors_file_with_stamp(
                         has_column_shift: false,
                     },
                 ]
-            } else if num_experts == 1 {
-                // Try Format 2 first (smaller on TinyLlama embed_tokens: 91.97 MB vs 94.13 MB Format 10),
-                // falling back to Format 10 (Mode 0..3 + deep_bands + inline -0.0) so 0 2D BF16 stay Passthrough.
-                vec![
-                    Bf16EncodeOptions {
-                        format_id: FormatId::Bf16ChainedPopcount12OctDirect,
-                        has_o1_row_offsets: true,
-                        plane_a_is_8bit: false,
-                        emit_funnel_norms: false,
-                        has_column_shift: false,
-                    },
-                    Bf16EncodeOptions {
-                        format_id: FormatId::Bf16SubtractiveSevenOctave,
-                        has_o1_row_offsets: false,
-                        plane_a_is_8bit: false,
-                        emit_funnel_norms: false,
-                        has_column_shift: false,
-                    },
-                ]
             } else {
-                // 3D BF16 slabs use SubtractiveSevenOctave (Format 10) directly (0 Row-CSR/Tail-CSR).
+                // All non-head 2D, embed_tokens (may be tied with lm_head), lowered-conv, and 3D BF16
+                // tensors use SubtractiveSevenOctave (Format 10), matching NVFP4 and FP8 codecs.
                 vec![Bf16EncodeOptions {
                     format_id: FormatId::Bf16SubtractiveSevenOctave,
                     has_o1_row_offsets: false,

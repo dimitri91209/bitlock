@@ -10,9 +10,10 @@ use crate::next_gen_runtime::attention::{
     record_gpt_neox_attention_standard, AttentionKind,
 };
 use crate::next_gen_runtime::backbone_ops::{
-    backbone_dtype_code, record_elem_gelu, record_elem_residual_add, record_gqa_causal_attention,
+    backbone_dtype_code, record_add3_layernorm_pair_fp16, record_add3_layernorm_single_fp16,
+    record_elem_gelu, record_elem_residual_add, record_gqa_causal_attention,
     record_gqa_causal_attention_no_barrier, record_layernorm, record_layernorm_pair,
-    record_rope_gptneox_qkv_cache_no_barrier,
+    record_rope_gptneox_qkv_cache_no_barrier, BACKBONE_DTYPE_F16,
 };
 use crate::next_gen_runtime::dispatch_matrix::record_linear_with_dtype;
 use crate::next_gen_runtime::kv_cache::{layer_kv_bindings, layer_kv_byte_stride, KvCacheKind};
@@ -74,6 +75,19 @@ impl NextGenTransformerRunner {
         let act_dtype = self.config.act_dtype;
         let bb_dtype = backbone_dtype_code(act_dtype);
         let kv_layer_bytes = layer_kv_byte_stride(n_kv, max_seq, hd, act_dtype);
+        // For `n == 1` Draft decode (1 WG/row), unfused `elem_residual_add_fp16` (7.2 KB, 24 VGPRs)
+        // + `backbone_layernorm_fp16` (21.1 KB) is empirically faster (+5.2 tok/s on Pythia-410M)
+        // than the heavier fused `backbone_add3_layernorm_fp16` (23.6 KB); keep fusion active for
+        // batched `n > 1` Verify/Prefill where it saves a full `hidden_a` round-trip and barrier.
+        let can_fuse_fp16_add3_ln = bb_dtype == BACKBONE_DTYPE_F16
+            && n > 1
+            && self.config.use_parallel_residual
+            && h_dim > 0
+            && h_dim <= 4096
+            && (h_dim & 1) == 0
+            && (self.mlp_gate_buf.byte_len as u64) >= (n as u64) * (h_dim as u64) * 2
+            && (self.mlp_up_buf.byte_len as u64) >= (n as u64) * (h_dim as u64) * 2;
+        let mut has_pending_add3 = false;
 
             for (layer_idx, layer) in self.resolved.layers.iter().enumerate() {
                 let (kv_k_layer, kv_v_layer) = layer_kv_bindings(&self.kv_cache_k, &self.kv_cache_v, layer_idx, kv_layer_bytes);
@@ -82,8 +96,33 @@ impl NextGenTransformerRunner {
                     && (self.mlp_gate_buf.byte_len as u64) >= (n as u64) * (h_dim as u64) * 2;
 
                 // 1. Input LayerNorm (+ concurrent Post-Attention LayerNorm -> `mlp_gate_buf`
-                //    when `use_parallel_residual` is true, removing 1 compute barrier/layer).
-                if use_parallel_ln_pair {
+                //    when `use_parallel_residual` is true; fused with prior layer's `add3`
+                //    in `backbone_add3_layernorm_fp16` on pure-`FP16` parallel-residual layers).
+                if has_pending_add3 {
+                    record_add3_layernorm_pair_fp16(
+                        &self.ctx,
+                        rec,
+                        BufferBinding::whole(&self.hidden_a_buf),
+                        BufferBinding::whole(&self.q_buf),
+                        BufferBinding::whole(&self.mlp_up_buf),
+                        BufferBinding::whole(&layer.input_layernorm.weight_buf1),
+                        layer
+                            .input_layernorm_bias
+                            .as_deref()
+                            .map(|b| BufferBinding::whole(&b.weight_buf1)),
+                        BufferBinding::whole(&self.hidden_b_buf),
+                        BufferBinding::whole(&layer.post_attention_layernorm.weight_buf1),
+                        layer
+                            .post_attention_layernorm_bias
+                            .as_deref()
+                            .map(|b| BufferBinding::whole(&b.weight_buf1)),
+                        BufferBinding::whole(&self.mlp_gate_buf),
+                        n,
+                        h_dim,
+                        eps,
+                    )?;
+                    has_pending_add3 = false;
+                } else if use_parallel_ln_pair {
                     record_layernorm_pair(
                         &self.ctx,
                         rec,
@@ -267,28 +306,33 @@ impl NextGenTransformerRunner {
                             act_dtype,
                             act_dtype,
                         )?;
-                        // Final parallel residual `add3(hidden_a, q_buf, mlp_up_buf -> hidden_a)`.
-                        record_elem_residual_add(
-                            &self.ctx,
-                            rec,
-                            BufferBinding::whole(&self.hidden_a_buf),
-                            BufferBinding::whole(&self.q_buf),
-                            Some(BufferBinding::whole(&self.mlp_up_buf)),
-                            BufferBinding::whole(&self.hidden_a_buf),
-                            n * h_dim,
-                            bb_dtype,
-                        )?;
+                        // Final parallel residual `add3(hidden_a, q_buf, mlp_up_buf -> hidden_a)`,
+                        // deferred into the next layer's fused `backbone_add3_layernorm_fp16` when active.
+                        if can_fuse_fp16_add3_ln {
+                            has_pending_add3 = true;
+                        } else {
+                            record_elem_residual_add(
+                                &self.ctx,
+                                rec,
+                                BufferBinding::whole(&self.hidden_a_buf),
+                                BufferBinding::whole(&self.q_buf),
+                                Some(BufferBinding::whole(&self.mlp_up_buf)),
+                                BufferBinding::whole(&self.hidden_a_buf),
+                                n * h_dim,
+                                bb_dtype,
+                            )?;
+                        }
                         continue;
                     }
                 }
 
-                // Fast overlapped parallel-residual Verify (`N > 1`) path:
+                // Fast overlapped parallel-residual Verify (`N >= 1`) path:
                 // overlaps `(qkv_proj, up_proj)`, `(rope, gelu)`, and `(o_proj, down_proj)`
                 // across all 64 CUs (`o_proj` & `down_proj` are only 16 WGs each alone!),
                 // cutting Verify barriers from 16 to 9/layer (`0` extra VRAM).
                 if use_parallel_ln_pair
                     && !is_mode_a_draft
-                    && n > 1
+                    && n >= 1
                     && (self.mlp_up_buf.byte_len as u64) >= (n as u64) * (h_dim as u64) * 2
                 {
                     if let (
@@ -420,16 +464,20 @@ impl NextGenTransformerRunner {
                                     act_dtype,
                                 )?;
                             }
-                            record_elem_residual_add(
-                                &self.ctx,
-                                rec,
-                                BufferBinding::whole(&self.hidden_a_buf),
-                                BufferBinding::whole(&self.q_buf),
-                                Some(BufferBinding::whole(&self.mlp_up_buf)),
-                                BufferBinding::whole(&self.hidden_a_buf),
-                                n * h_dim,
-                                bb_dtype,
-                            )?;
+                            if can_fuse_fp16_add3_ln {
+                                has_pending_add3 = true;
+                            } else {
+                                record_elem_residual_add(
+                                    &self.ctx,
+                                    rec,
+                                    BufferBinding::whole(&self.hidden_a_buf),
+                                    BufferBinding::whole(&self.q_buf),
+                                    Some(BufferBinding::whole(&self.mlp_up_buf)),
+                                    BufferBinding::whole(&self.hidden_a_buf),
+                                    n * h_dim,
+                                    bb_dtype,
+                                )?;
+                            }
                             continue;
                         }
                     }
@@ -527,6 +575,14 @@ impl NextGenTransformerRunner {
                         bb_dtype,
                     )?;
                     self.mat_scratch.clear_stage_a_cache();
+                    // When deferring `add3` into the next layer's `backbone_add3_layernorm_fp16`,
+                    // write `down_proj` into `mlp_up_buf` instead of `hidden_b_buf` so `out1`
+                    // (`hidden_b_buf`) never aliases `mlp_out`.
+                    let down_out_buf = if can_fuse_fp16_add3_ln {
+                        BufferBinding::whole(&self.mlp_up_buf)
+                    } else {
+                        BufferBinding::whole(&self.hidden_b_buf)
+                    };
                     record_linear_with_dtype(
                         &self.ctx,
                         rec,
@@ -536,13 +592,15 @@ impl NextGenTransformerRunner {
                         down_bias
                             .as_deref()
                             .map(|b| BufferBinding::whole(&b.weight_buf1)),
-                        BufferBinding::whole(&self.hidden_b_buf),
+                        down_out_buf,
                         n,
                         is_mode_a_draft,
                         act_dtype,
                         act_dtype,
                     )?;
-                    if self.config.use_parallel_residual {
+                    if can_fuse_fp16_add3_ln {
+                        has_pending_add3 = true;
+                    } else if self.config.use_parallel_residual {
                         record_elem_residual_add(
                             &self.ctx,
                             rec,
@@ -570,22 +628,42 @@ impl NextGenTransformerRunner {
                 }
             }
 
-            // Final LayerNorm -> hidden_b_buf for `lm_head`.
-            record_layernorm(
-                &self.ctx,
-                rec,
-                BufferBinding::whole(&self.hidden_a_buf),
-                BufferBinding::whole(&self.resolved.final_norm.weight_buf1),
-                self.resolved
-                    .final_norm_bias
-                    .as_deref()
-                    .map(|b| BufferBinding::whole(&b.weight_buf1)),
-                BufferBinding::whole(&self.hidden_b_buf),
-                n,
-                h_dim,
-                eps,
-                bb_dtype,
-            )?;
+            // Final LayerNorm -> hidden_b_buf for `lm_head` (fused with last layer's `add3`
+            // via `backbone_add3_layernorm_fp16` `single_ln_only` when pending).
+            if has_pending_add3 {
+                record_add3_layernorm_single_fp16(
+                    &self.ctx,
+                    rec,
+                    BufferBinding::whole(&self.hidden_a_buf),
+                    BufferBinding::whole(&self.q_buf),
+                    BufferBinding::whole(&self.mlp_up_buf),
+                    BufferBinding::whole(&self.resolved.final_norm.weight_buf1),
+                    self.resolved
+                        .final_norm_bias
+                        .as_deref()
+                        .map(|b| BufferBinding::whole(&b.weight_buf1)),
+                    BufferBinding::whole(&self.hidden_b_buf),
+                    n,
+                    h_dim,
+                    eps,
+                )?;
+            } else {
+                record_layernorm(
+                    &self.ctx,
+                    rec,
+                    BufferBinding::whole(&self.hidden_a_buf),
+                    BufferBinding::whole(&self.resolved.final_norm.weight_buf1),
+                    self.resolved
+                        .final_norm_bias
+                        .as_deref()
+                        .map(|b| BufferBinding::whole(&b.weight_buf1)),
+                    BufferBinding::whole(&self.hidden_b_buf),
+                    n,
+                    h_dim,
+                    eps,
+                    bb_dtype,
+                )?;
+            }
 
         Ok(())
     }

@@ -12,18 +12,19 @@ use crate::next_gen_runtime::abi::{NextGenDtype, SpecControlState};
 use crate::next_gen_runtime::backbone_ops::{
     backbone_dtype_code, effective_rotary_dim, record_add2_rmsnorm_typed, record_elem_gelu,
     record_elem_residual_add, record_gqa_causal_attention, record_layernorm, record_layernorm_pair,
-    record_moe_topk_router_f32_ext, record_rmsnorm_pair_typed, record_rope_gptneox_qkv_cache,
+    record_moe_topk_router_f32_ext_with_optional_pack, record_rmsnorm_pair_typed,
+    record_rope_gptneox_qkv_cache,
     record_rope_split_qkv_cache_typed_with_layout, record_rope_split_qkv_qknorm_cache_bf16,
     record_swiglu_mul_typed,
 };
 use crate::next_gen_runtime::dispatch_matrix::{
     record_linear_with_dtype, record_linear_with_dtype_siblings, record_moe_3d_bf16_mode,
     record_moe_3d_bf16_pair_mode, record_moe_combine_sticky_i64_typed,
+    record_moe_combine_sticky_i64_with_cold,
     record_moe_pack_routes_typed, MatrixDispatchScratch, VerifyStageFilter,
 };
 use crate::next_gen_runtime::embed_and_lm_head::{
-    record_embed_gather_bf16, record_lm_head_bitnest1r_flashprove_with_perm_bf16,
-    record_lm_head_exact_funnel_bf16,
+    record_embed_gather_bf16, record_lm_head_exact_funnel_bf16,
 };
 use crate::next_gen_runtime::model_families::config_and_weights::{
     model_rms_flags, moe_router_ext_params, resolve_router_bias_binding, LayerFfnWeights,
@@ -107,6 +108,7 @@ impl NextGenTransformerRunner {
             fill_bf16(&self.mlp_up_buf, 41)?;
             let mut time_cat = |label: &str, f: &mut dyn FnMut(&mut NextGenCommandRecorder<'_>, &mut MatrixDispatchScratch) -> Result<(), String>| -> Result<f64, String> {
                 let mut rec = ctx.begin_recording_with_ring(false, Some(Arc::clone(&ring)))?;
+                self.mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, true);
                 f(&mut rec, &mut self.mat_scratch)?;
                 let g = rec.finish()?;
                 ctx.submit_and_wait(&g)?;
@@ -228,28 +230,34 @@ impl NextGenTransformerRunner {
                             NextGenDtype::Fp32,
                         )?;
                         let bias_bind = resolve_router_bias_binding(router_bias.as_ref())?;
-                        record_moe_topk_router_f32_ext(
+                        let packed_inline = record_moe_topk_router_f32_ext_with_optional_pack(
                             &ctx,
                             rec,
                             BufferBinding::whole(&self.moe_router_logits_buf),
                             BufferBinding::whole(&self.moe_topk_ids_buf),
                             BufferBinding::whole(&self.moe_topk_vals_f32_buf),
                             bias_bind,
+                            Some((
+                                BufferBinding::whole(&self.moe_packed_routes_buf),
+                                self.config.act_dtype,
+                            )),
                             n,
                             num_exp,
                             top_k,
                             moe_router_ext_params(&self.config),
                         )?;
-                        record_moe_pack_routes_typed(
-                            &ctx,
-                            rec,
-                            BufferBinding::whole(&self.moe_topk_ids_buf),
-                            BufferBinding::whole(&self.moe_topk_vals_f32_buf),
-                            BufferBinding::whole(&self.moe_packed_routes_buf),
-                            n,
-                            top_k,
-                            self.config.act_dtype,
-                        )?;
+                        if !packed_inline {
+                            record_moe_pack_routes_typed(
+                                &ctx,
+                                rec,
+                                BufferBinding::whole(&self.moe_topk_ids_buf),
+                                BufferBinding::whole(&self.moe_topk_vals_f32_buf),
+                                BufferBinding::whole(&self.moe_packed_routes_buf),
+                                n,
+                                top_k,
+                                self.config.act_dtype,
+                            )?;
+                        }
                     }
                     Ok(())
                 })?;
@@ -389,7 +397,7 @@ impl NextGenTransformerRunner {
                 Ok(())
             })?;
             if has_moe {
-                sum_ms += time_cat("moe_combine_all", &mut |rec, _| {
+                sum_ms += time_cat("moe_combine_all", &mut |rec, scr| {
                     let rw_off_bytes = (4 * n_assign * 4) as u64;
                     let rw_len_bytes = (n_assign.div_ceil(2) * 4).max(16) as u64;
                     let rw_binding = BufferBinding::slice(
@@ -403,18 +411,34 @@ impl NextGenTransformerRunner {
                             LayerFfnWeights::Moe3dSeparate { .. }
                                 | LayerFfnWeights::Moe3dFused { .. }
                         ) {
-                            record_moe_combine_sticky_i64_typed(
-                                &ctx,
-                                rec,
-                                BufferBinding::whole(&self.moe_expert_out_buf),
-                                None,
-                                rw_binding,
-                                BufferBinding::whole(&self.q_buf),
-                                n,
-                                h_dim,
-                                top_k,
-                                self.config.act_dtype,
-                            )?;
+                            if is_draft {
+                                record_moe_combine_sticky_i64_typed(
+                                    &ctx,
+                                    rec,
+                                    BufferBinding::whole(&self.moe_expert_out_buf),
+                                    None,
+                                    rw_binding,
+                                    BufferBinding::whole(&self.q_buf),
+                                    n,
+                                    h_dim,
+                                    top_k,
+                                    self.config.act_dtype,
+                                )?;
+                            } else {
+                                record_moe_combine_sticky_i64_with_cold(
+                                    &ctx,
+                                    rec,
+                                    scr,
+                                    BufferBinding::whole(&self.moe_expert_out_buf),
+                                    None,
+                                    rw_binding,
+                                    BufferBinding::whole(&self.q_buf),
+                                    n,
+                                    h_dim,
+                                    top_k,
+                                    self.config.act_dtype,
+                                )?;
+                            }
                         }
                     }
                     Ok(())
@@ -709,14 +733,6 @@ impl NextGenTransformerRunner {
             }
             // Run `lm_head` immediately after `down_proj_all` while GPU clocks are boosted
             // (avoids measuring `lm_head` right after the 1-CU `bb_add2rms`/`bb_swiglu` lull).
-            let lm_head_has_flashprove = self
-                .resolved
-                .lm_head
-                .buf1_header
-                .as_ref()
-                .is_some_and(|h| h.is_bitnest_1r())
-                && self.arena.lm_head_residual_norm_ceil_buf.is_some()
-                && self.arena.lm_head_max_anchor_exp_buf.is_some();
             let lm_head_has_legacy_funnel = self.resolved.lm_head.buf1_header.as_ref().is_some_and(|h| {
                 (h.flags & crate::next_gen_runtime::abi::BUF1_FLAG_HAS_FUNNEL_NORMS) != 0
             });
@@ -729,22 +745,6 @@ impl NextGenTransformerRunner {
                         NextGenDtype::Fp32
                     };
                     record_linear_with_dtype(&ctx, rec, scratch, &self.resolved.lm_head, BufferBinding::whole(&self.hidden_b_buf), None, BufferBinding::whole(&self.funnel_scratch.draft_logits_buf), n, true, self.config.act_dtype, draft_out_dtype)?;
-                } else if lm_head_has_flashprove {
-                    record_lm_head_bitnest1r_flashprove_with_perm_bf16(
-                        &ctx,
-                        rec,
-                        scratch,
-                        &self.funnel_scratch,
-                        &self.resolved.lm_head,
-                        BufferBinding::whole(self.arena.lm_head_residual_norm_ceil_buf.as_ref().unwrap()),
-                        BufferBinding::whole(self.arena.lm_head_max_anchor_exp_buf.as_ref().unwrap()),
-                        self.arena
-                            .lm_head_fiber_perm_buf
-                            .as_deref()
-                            .map(BufferBinding::whole),
-                        BufferBinding::whole(&self.hidden_b_buf),
-                        n,
-                    )?;
                 } else if lm_head_has_legacy_funnel {
                     record_lm_head_exact_funnel_bf16(&ctx, rec, scratch, &self.funnel_scratch, &self.resolved.lm_head, BufferBinding::whole(&self.hidden_b_buf), spec_b, n)?;
                 } else {

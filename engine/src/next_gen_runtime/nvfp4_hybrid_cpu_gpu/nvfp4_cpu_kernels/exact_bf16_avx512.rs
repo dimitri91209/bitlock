@@ -17,7 +17,7 @@ use super::super::nvfp4_cpu_quant::Bf16SlicedActivation;
 
 /// 8-row single-weight-load pure-integer `AVX-512 VNNI + VBMI` dot product over
 /// [`Bf16SlicedActivation`]. Produces results bit-for-bit identical to
-/// [`nvfp4_row_dot_bf16_exact_scalar`] and `moe_gemv_3d_nvfp4_exact_n1.comp`.
+/// [`nvfp4_row_dot_bf16_exact_scalar`] and `moe_nvfp4_gemv_3d_exact_n1_sdot.comp`.
 ///
 /// # Safety
 /// Caller must ensure `avx512f`, `avx512bw`, `avx512vbmi`, and `avx512vnni` are supported.

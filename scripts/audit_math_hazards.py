@@ -56,6 +56,7 @@ SPIRV_DIS_BIN = "/usr/bin/spirv-dis"
 PURE_INTEGER_PREFIXES = (
     "conv3d_",
     "conv_nhwc_",
+    "elem_residual_add_fp16",
     "spec_verify_reject_and_kv_rollback",
     "splitk_reduce_sticky_",
 )
@@ -67,12 +68,16 @@ PACKED_FLOAT_FAST_PREFIXES: Tuple[str, ...] = ()
 BACKBONE_STAT_SHADERS = frozenset(
     {
         "attn_batched_gqa_bf16",
+        "attn_batched_gqa_fp16",
         "attn_batched_gqa_or_bi",
         "attn_decode_n1_gqa",
         "attn_decode_n1_gqa_bf16",
+        "attn_decode_n1_gqa_fp16",
         "backbone_add2_rmsnorm",
         "backbone_add2_rmsnorm_bf16",
+        "backbone_add3_layernorm_fp16",
         "backbone_layernorm",
+        "backbone_layernorm_fp16",
         "backbone_rmsnorm",
         "backbone_rmsnorm_bf16",
         "elem_gelu",
@@ -113,6 +118,7 @@ BACKBONE_ALGEBRAIC_SHADERS = frozenset(
         "rope_split_qkv_cache",
         "rope_split_qkv_qknorm_bf16",
         "rope_gptneox_interleaved_qkv_cache",
+        "rope_gptneox_interleaved_qkv_cache_fp16",
         "vision_rope_2d_split_qkv",
     }
 )

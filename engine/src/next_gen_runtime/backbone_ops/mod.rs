@@ -21,6 +21,9 @@ pub mod elementwise_and_router;
 pub mod normalization;
 pub mod rotary_and_attention;
 
+#[cfg(test)]
+mod fp16_backbone_tests;
+
 pub use elementwise_and_router::*;
 pub use normalization::*;
 pub use rotary_and_attention::*;

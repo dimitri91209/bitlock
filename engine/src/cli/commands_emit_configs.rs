@@ -212,6 +212,14 @@ pub fn run_emit_configs(rest: &[String]) -> Result<(), String> {
         cfg_disabled
     };
     let disable_env_str = effective_disabled.join(",");
+    let compute_units_env_str = match common.compute_units {
+        Some(Some(n)) => n.to_string(),
+        Some(None) => "auto".to_string(),
+        None => env::var("BITLOCK_COMPUTE_UNITS")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default(),
+    };
 
     let xdg_opencode_dir = out_root.join("xdg").join("opencode");
     fs::create_dir_all(&xdg_opencode_dir).map_err(|e| e.to_string())?;
@@ -230,6 +238,9 @@ export BITLOCK_VRAM_MAX=\"${{BITLOCK_VRAM_MAX:-{vram_max}}}\"
 if [[ -n \"{disable_csv}\" && -z \"${{BITLOCK_DISABLE_DTYPES:-}}\" ]]; then
   export BITLOCK_DISABLE_DTYPES=\"{disable_csv}\"
 fi
+if [[ -n \"{compute_units}\" && -z \"${{BITLOCK_COMPUTE_UNITS:-}}\" ]]; then
+  export BITLOCK_COMPUTE_UNITS=\"{compute_units}\"
+fi
 BITLOCK_BIN=\"${{BITLOCK_BIN:-$(command -v bitlock || echo bitlock)}}\"
 exec \"$BITLOCK_BIN\" --serve \\
   --model \"{model_path}\" \\
@@ -241,6 +252,7 @@ exec \"$BITLOCK_BIN\" --serve \\
         mem_max = common.mem_max,
         vram_max = common.vram_max,
         disable_csv = disable_env_str,
+        compute_units = compute_units_env_str,
         model_path = model_str,
         host = host,
         port = port,
@@ -255,6 +267,7 @@ if (-not $env:BITLOCK_MAX_MEMORY) {{ $env:BITLOCK_MAX_MEMORY = \"{mem_max}\" }}
 if (-not $env:BITLOCK_MEM_MAX) {{ $env:BITLOCK_MEM_MAX = $env:BITLOCK_MAX_MEMORY }}
 if (-not $env:BITLOCK_VRAM_MAX) {{ $env:BITLOCK_VRAM_MAX = \"{vram_max}\" }}
 if (\"{disable_csv}\" -and -not $env:BITLOCK_DISABLE_DTYPES) {{ $env:BITLOCK_DISABLE_DTYPES = \"{disable_csv}\" }}
+if (\"{compute_units}\" -and -not $env:BITLOCK_COMPUTE_UNITS) {{ $env:BITLOCK_COMPUTE_UNITS = \"{compute_units}\" }}
 $hostArg = if ($env:BITLOCK_HOST) {{ $env:BITLOCK_HOST }} else {{ \"{host}\" }}
 $portArg = if ($env:BITLOCK_PORT) {{ $env:BITLOCK_PORT }} else {{ \"{port}\" }}
 $backendArg = if ($env:BITLOCK_BACKEND) {{ $env:BITLOCK_BACKEND }} else {{ \"{backend}\" }}
@@ -264,6 +277,7 @@ $bin = if ($env:BITLOCK_BIN) {{ $env:BITLOCK_BIN }} else {{ 'bitlock' }}
         mem_max = common.mem_max,
         vram_max = common.vram_max,
         disable_csv = disable_env_str,
+        compute_units = compute_units_env_str,
         model_path = model_str,
         host = host,
         port = port,
@@ -396,6 +410,7 @@ fi
         "max_memory": common.mem_max,
         "mem_max": common.mem_max,
         "vram_max": common.vram_max,
+        "compute_units": if compute_units_env_str.is_empty() { Value::Null } else { json!(compute_units_env_str) },
         "files": {
             "serve_script": serve_script.to_string_lossy(),
             "serve_ps1_script": serve_ps1_script.to_string_lossy(),

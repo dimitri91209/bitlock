@@ -29,7 +29,7 @@ pub(super) struct DeepBandGroup {
 }
 
 impl DeepBandGroup {
-    /// Serialize this group into `u32` words matching `gemm_subtractive_seven_octave_deep_bands_coop`.
+    /// Serialize this group into `u32` words matching `gemm_bf16_subtractive_seven_octave_deep_bands_core13`.
     pub(super) fn serialize_into_words(&self, out_words: &mut Vec<u32>) {
         if self.entries.is_empty() {
             return;
@@ -279,14 +279,16 @@ pub(super) fn build_deep_band_groups(
                     }
                 }
             }
-            if !entries.is_empty() {
-                groups.push(DeepBandGroup {
-                    group_idx,
-                    deep_band_index: 0,
-                    explicit_row_anchors: Some(chunk_anchors),
-                    entries,
-                });
-            }
+            assert!(
+                !entries.is_empty(),
+                "Explicit modal-anchor deep_bands peeling made 0 progress (shifted_effective_exp < -6)"
+            );
+            groups.push(DeepBandGroup {
+                group_idx,
+                deep_band_index: 0,
+                explicit_row_anchors: Some(chunk_anchors),
+                entries,
+            });
         }
     }
 

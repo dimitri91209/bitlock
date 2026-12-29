@@ -19,13 +19,14 @@
 
 NEXTGEN_DECLARE_LOCAL_SIZE_1D();
 
-// Layout B (MatrixComputeLayout, 6 SSBOs)
+// Layout E (7 SSBOs; binding 6 = kulisch_buf)
 layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer    { uint  data[]; } primary_weight_buf;
 layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer  { uint  data[]; } secondary_weight_buf;
 layout(std430, binding = 2) readonly  buffer SlicedActivationBuffer { uint  data[]; } activation_buf;
 layout(std430, binding = 3) readonly  buffer RawActBuffer           { uint  data[]; } raw_act_buf;
 layout(std430, binding = 4) writeonly buffer OutputBuffer           { uint  data[]; } out_buf;
 layout(std430, binding = 5) readonly  buffer AuxRoutesBuffer        { uint  data[]; } aux_routes_buf;
+layout(std430, binding = 6)           buffer KulischColdBuffer      { uint  data[]; } kulisch_buf;
 
 #include "fp8_seven_octave_moe_helpers.glsl"
 
@@ -59,7 +60,13 @@ void main() {
     uint route_base = pc.aux_word_offset + (assign_idx << 1u);
     uint act_tok    = aux_routes_buf.data[route_base + 0u];
     uint expert_id  = aux_routes_buf.data[route_base + 1u];
-    if (expert_id >= pc.num_experts_or_survivors) return;
+    if (expert_id >= pc.num_experts_or_survivors) {
+        if (row_tile_idx == 0u && assign_idx == 0u && gl_LocalInvocationID.x == 0u) {
+            uint partner_slot = ((pc.flags & PC_FLAG_KULISCH_SLOT_1) != 0u) ? 0u : 1u;
+            kulisch_buf.data[partner_slot * 64u] = 0u;
+        }
+        return;
+    }
 
     uint tid           = gl_LocalInvocationID.x;
     uint row_local     = tid;
@@ -354,6 +361,16 @@ void main() {
         } else {
             enc = sticky_i64_to_bf16_rne(scaled_acc);
         }
+        uint slot_idx    = ((pc.flags & PC_FLAG_KULISCH_SLOT_1) != 0u) ? 1u : 0u;
+        uint k_log2_ceil = (pc.K <= 1u) ? 0u : uint(findMSB(pc.K - 1u) + 1);
+        if (sticky64_interval_needs_cold(scaled_acc, k_log2_ceil, out_f32 ? 2u : 0u)) {
+            uint worklist_idx      = atomicAdd(kulisch_buf.data[slot_idx * 64u], 1u);
+            uint worklist_word_off = 128u + (worklist_idx << 2u);
+            kulisch_buf.data[worklist_word_off + 0u] = row_global;
+            kulisch_buf.data[worklist_word_off + 1u] = assign_idx;
+            kulisch_buf.data[worklist_word_off + 2u] = 1023u;
+            kulisch_buf.data[worklist_word_off + 3u] = (scaled_acc.flags >> STICKY64_ERR_EXP_SHIFT) & STICKY64_EXP_MASK;
+        }
     }
     if (!out_f32) {
         if (tid < 16u) {
@@ -368,6 +385,10 @@ void main() {
                 out_buf.data[assign_idx * pc.out_row_stride_u32 + (row_even >> 1u)] = lo16 | (hi16 << 16u);
             }
         }
+    }
+    if (row_tile_idx == 0u && assign_idx == 0u && tid == 0u) {
+        uint partner_slot = ((pc.flags & PC_FLAG_KULISCH_SLOT_1) != 0u) ? 0u : 1u;
+        kulisch_buf.data[partner_slot * 64u] = 0u;
     }
 }
 

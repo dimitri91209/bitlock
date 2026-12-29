@@ -28,20 +28,14 @@ pub const BUFFER2_MAGIC_U32: u32 = 0x424C_4B32;
 /// Sentinel word offset indicating an optional sub-buffer section is absent.
 pub const WORD_OFFSET_ABSENT: u32 = 0xFFFF_FFFF;
 
-/// Plain-English format IDs (`0..=10`) stored in `Buffer1Header.format_id` and
-/// `MatrixPushConstants.flags[11:8]`.
+/// Plain-English format IDs (`0, 2, 7, 9, 10, 11, 12, 13, 14` — discriminants never renumbered)
+/// stored in `Buffer1Header.format_id` and `MatrixPushConstants.flags[11:8]`.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FormatId {
     Passthrough = 0,
-    Bf16ChainedPopcount12OctSplitDraft = 1,
     Bf16ChainedPopcount12OctDirect = 2,
-    Bf16ChainedPopcount20OctDirect = 3,
-    Bf16Swar4Lane12OctDirect = 4,
-    Fp16ChainedPopcount10OctDirect = 5,
-    Fp32ChainedPopcount11OctDirect = 6,
     Int8Centered7BitSwarTile = 7,
-    Fp8E4M3Modal2BitTile = 8,
     Nvfp4E2M1Delta4Scales = 9,
     Bf16SubtractiveSevenOctave = 10,
     Fp16SubtractiveFourOctave = 11,
@@ -55,14 +49,8 @@ impl FormatId {
     pub const fn from_u32(v: u32) -> Option<Self> {
         match v {
             0 => Some(Self::Passthrough),
-            1 => Some(Self::Bf16ChainedPopcount12OctSplitDraft),
             2 => Some(Self::Bf16ChainedPopcount12OctDirect),
-            3 => Some(Self::Bf16ChainedPopcount20OctDirect),
-            4 => Some(Self::Bf16Swar4Lane12OctDirect),
-            5 => Some(Self::Fp16ChainedPopcount10OctDirect),
-            6 => Some(Self::Fp32ChainedPopcount11OctDirect),
             7 => Some(Self::Int8Centered7BitSwarTile),
-            8 => Some(Self::Fp8E4M3Modal2BitTile),
             9 => Some(Self::Nvfp4E2M1Delta4Scales),
             10 => Some(Self::Bf16SubtractiveSevenOctave),
             11 => Some(Self::Fp16SubtractiveFourOctave),
@@ -83,8 +71,7 @@ impl FormatId {
     pub const fn uses_buffer2(self) -> bool {
         matches!(
             self,
-            Self::Bf16ChainedPopcount12OctSplitDraft
-                | Self::Int8Centered7BitSwarTile
+            Self::Int8Centered7BitSwarTile
                 | Self::Nvfp4E2M1Delta4Scales
                 | Self::Bf16SubtractiveSevenOctave
                 | Self::Fp16SubtractiveFourOctave
@@ -99,30 +86,20 @@ impl FormatId {
     pub const fn is_bf16(self) -> bool {
         matches!(
             self,
-            Self::Bf16ChainedPopcount12OctSplitDraft
-                | Self::Bf16ChainedPopcount12OctDirect
-                | Self::Bf16ChainedPopcount20OctDirect
-                | Self::Bf16Swar4Lane12OctDirect
-                | Self::Bf16SubtractiveSevenOctave
+            Self::Bf16ChainedPopcount12OctDirect | Self::Bf16SubtractiveSevenOctave
         )
     }
 
     /// True if this format represents lossless `FP16` weights.
     #[inline]
     pub const fn is_fp16(self) -> bool {
-        matches!(
-            self,
-            Self::Fp16ChainedPopcount10OctDirect | Self::Fp16SubtractiveFourOctave
-        )
+        matches!(self, Self::Fp16SubtractiveFourOctave)
     }
 
     /// True if this format represents lossless `FP32` weights.
     #[inline]
     pub const fn is_fp32(self) -> bool {
-        matches!(
-            self,
-            Self::Fp32ChainedPopcount11OctDirect | Self::Fp32SevenOctaveSplitDraft
-        )
+        matches!(self, Self::Fp32SevenOctaveSplitDraft)
     }
 }
 
@@ -151,23 +128,12 @@ pub const BUF1_FLAG_HAS_ROW_CSR: u32 = 1 << 2;
 pub const BUF1_FLAG_HAS_FUNNEL_NORMS: u32 = 1 << 3;
 pub const BUF1_FLAG_IS_MOE_3D: u32 = 1 << 4;
 pub const BUF1_FLAG_HAS_COLUMN_SHIFT: u32 = 1 << 5;
-pub const BUF1_FLAG_USE_SWAR_4LANE: u32 = 1 << 6;
 pub const BUF1_FLAG_PLANE_A_IS_8BIT: u32 = 1 << 7;
 pub const BUF1_FLAG_PLANE_A_IS_S8: u32 = 1 << 8;
 /// Bit shift for `log2(group_k_blocks)` (`0..=6` -> `G in {1, 2, 4, 8, 16, 32, 64}`) in `Buffer1Header.flags` bits `9..=11`.
 pub const BUF1_FLAG_GROUP_K_LOG2_SHIFT: u32 = 9;
 /// Bit mask for `log2(group_k_blocks)` in `Buffer1Header.flags` (disjoint from bits `0..=8`).
 pub const BUF1_FLAG_GROUP_K_LOG2_MASK: u32 = 0x7 << BUF1_FLAG_GROUP_K_LOG2_SHIFT;
-/// Bit `12`: `weight_buf2_u32` carries chunked `Tail-CSR` (`Buffer2Header` words `4..=5`) for
-/// `delta in {8, 9, 10}` weights (or `BitNest-1R` `16b` `Tail-CSR` for `delta in {6..=9}`).
-pub const BUF1_FLAG_BUF2_HAS_TAIL_CSR: u32 = 1 << 12;
-/// Bit `15`: `BitNest-1R` zero-shift direct-to-3-pass-Karatsuba format (`draft_q6` `5b+esc6` in
-/// `Buffer 1`, flat `high_limb_lsb` + flat `low_limb_neg` + `1`-stream `findMSB` `W0` in `Buffer 2`).
-pub const BUF1_FLAG_BITNEST_1R: u32 = 1 << 15;
-/// Bit `16`: `w0_b6`-tightened `1`-stream `findMSB(abs_high - 1 + same_sign)` `W0` packing (`-0.091 bpw`).
-pub const BUF1_FLAG_W0_B6_TIGHT: u32 = 1 << 16;
-/// Bit `17`: Optional `Z x 2Z` index-`2` sublattice Draft tier (`4.90 bpw` Draft).
-pub const BUF1_FLAG_Z_CROSS_2Z: u32 = 1 << 17;
 /// Bit `18`: Strict `3`-pass Same-Sign Subtractive `R = 128` seven-octave format
 /// (`FormatId::Bf16SubtractiveSevenOctave = 10`, zero `Tail16`, zero finite scalar `Row-CSR`).
 pub const BUF1_FLAG_SUBTRACTIVE_SEVEN_OCTAVE: u32 = 1 << 18;
@@ -254,18 +220,6 @@ impl Buffer1Header {
     #[inline]
     pub const fn group_k_blocks(&self) -> u32 {
         decode_buf1_group_k_blocks(self.flags)
-    }
-
-    /// Return `true` when `weight_buf1_u32` / `weight_buf2_u32` use the `BitNest-1R` layout.
-    #[inline]
-    pub const fn is_bitnest_1r(&self) -> bool {
-        (self.flags & BUF1_FLAG_BITNEST_1R) != 0
-    }
-
-    /// Return `true` when `BitNest-1R` `w0_b6`-tightened `findMSB` `W0` packing is enabled.
-    #[inline]
-    pub const fn is_w0_b6_tight(&self) -> bool {
-        (self.flags & BUF1_FLAG_W0_B6_TIGHT) != 0
     }
 
     /// Return `true` when this tensor uses the strict `3`-pass `SubtractiveSevenOctave` (`BF16`) layout.
@@ -582,25 +536,21 @@ pub const PC_FLAG_IS_SPLIT_K_PASS1: u32 = 1 << 17;
 pub const PC_FLAG_IS_MOE_3D: u32 = 1 << 18;
 pub const PC_FLAG_IS_FUNNEL_PASS3: u32 = 1 << 19;
 pub const PC_FLAG_HAS_O1_ROW_OFFSETS: u32 = 1 << 20;
-pub const PC_FLAG_USE_SWAR_4LANE: u32 = 1 << 21;
 pub const PC_FLAG_PLANE_A_IS_8BIT: u32 = 1 << 23;
 pub const PC_FLAG_EMIT_ACT_SUBBLOCK_NORMS: u32 = 1 << 24;
 pub const PC_FLAG_STAGE_A_KARATSUBA: u32 = 1 << 25;
 pub const PC_FLAG_PLANE_A_IS_S8: u32 = 1 << 26;
-pub const PC_FLAG_HAS_BUF2_TAIL_CSR: u32 = 1 << 27;
 /// Bit `27` (when `format_id == 10`): ragged boundary tiles omit zero-padding bits.
 pub const PC_FLAG_SUBTRACTIVE_RAGGED_ZERO_PAD: u32 = 1 << 27;
-/// Bit `28`: `BitNest-1R` zero-shift direct-to-Karatsuba weight layout (`BUF1_FLAG_BITNEST_1R`).
-pub const PC_FLAG_BITNEST_1R: u32 = 1 << 28;
 /// Bit `28` (when `format_id == 10`): self-reset `subtractive_nonfinite_indirect_buf` slot `[0, 1, 1, 0]`
-/// on the final completing persistent workgroup of `epilogue_subtractive_nonfinite_ieee754`.
+/// on the final completing persistent workgroup of `epilogue_bf16_subtractive_nonfinite_ieee754_core13`.
 pub const PC_FLAG_RESET_NONFINITE_INDIRECT: u32 = 1 << 28;
 /// Bits `23..=20` (when `format_id == 10` and `PC_FLAG_RESET_NONFINITE_INDIRECT` is set):
 /// number of concurrent consumers (`1..=15`; `0` aliases `1`) sharing the indirect slot.
 pub const PC_FLAG_NONFINITE_RESET_CONSUMERS_SHIFT: u32 = 20;
 pub const PC_FLAG_NONFINITE_RESET_CONSUMERS_MASK: u32 =
     0xF << PC_FLAG_NONFINITE_RESET_CONSUMERS_SHIFT;
-/// Persistent workgroup count dispatched for `epilogue_subtractive_nonfinite_ieee754`.
+/// Persistent workgroup count dispatched for `epilogue_bf16_subtractive_nonfinite_ieee754_core13`.
 pub const SUBTRACTIVE_NONFINITE_INDIRECT_WGS: u32 = 64;
 /// Number of `256 B`-aligned concurrent Stage-A `VkDispatchIndirectCommand` slots allocated once
 /// inside `MatrixDispatchScratch` (`0` per-dispatch buffer clears).
@@ -614,10 +564,12 @@ pub const SUBTRACTIVE_ACT_META_GROUP_STRIDE_U32: u32 = 32;
 pub const SUBTRACTIVE_MAX_ACT_PAIRS: usize = 33;
 /// Minimum byte size (`256 KiB`) per Stage-A `act_meta_buf` slot.
 pub const SUBTRACTIVE_STAGE_A_META_SLOT_MIN_BYTES: usize = 256 * 1024;
-/// Bit `29`: `w0_b6`-tightened `findMSB(abs_high - 1 + same_sign)` `W0` decode (`BUF1_FLAG_W0_B6_TIGHT`).
-pub const PC_FLAG_W0_B6_TIGHT: u32 = 1 << 29;
 /// Bit `29` (when `format_id == 10`): super-block mode directory (`Mode 1..3`) active.
 pub const PC_FLAG_SUBTRACTIVE_HAS_NON_PRIMARY_MODES: u32 = 1 << 29;
+/// Ping-pong slot selector (`0` or `1`) for `kulisch_cold_buf` indirect failover on `FMT_PASSTHROUGH`.
+pub const PC_FLAG_KULISCH_SLOT_1: u32 = 1 << 29;
+/// Bit `26` (when `format_id == 10`): ping-pong slot selector for `kulisch_cold_buf` indirect failover.
+pub const PC_FLAG_SUBTRACTIVE_KULISCH_SLOT_1: u32 = 1 << 26;
 /// Bits `30..=31`: `Stage A` / `Pass 1` activation column-packing layout mode
 /// (`0 = standard A0+A1`, `1 = Dual-Window A0|A1 cols 0..7|8..15 for N<=8`,
 /// `2 = Triple-Window A0|A1|A2 cols 0..3|4..7|8..11 for N<=4`, or Format 10
@@ -673,7 +625,7 @@ pub struct MatrixPushConstants {
     pub funnel_norms_word_off: u32,
     pub aux_word_offset: u32,
     pub token_offset: u32,
-    pub reserved_pad: u32,
+    pub group_k_blocks: u32,
 }
 
 impl MatrixPushConstants {
@@ -704,9 +656,6 @@ impl MatrixPushConstants {
         if (b1.flags & BUF1_FLAG_HAS_O1_ROW_OFFSETS) != 0 {
             flags |= PC_FLAG_HAS_O1_ROW_OFFSETS;
         }
-        if (b1.flags & BUF1_FLAG_USE_SWAR_4LANE) != 0 {
-            flags |= PC_FLAG_USE_SWAR_4LANE;
-        }
         if (b1.flags & BUF1_FLAG_PLANE_A_IS_8BIT) != 0 {
             flags |= PC_FLAG_PLANE_A_IS_8BIT;
         }
@@ -719,16 +668,6 @@ impl MatrixPushConstants {
             }
             if b1.has_ragged_zero_pad() {
                 flags |= PC_FLAG_SUBTRACTIVE_RAGGED_ZERO_PAD;
-            }
-        } else {
-            if (b1.flags & BUF1_FLAG_BUF2_HAS_TAIL_CSR) != 0 {
-                flags |= PC_FLAG_HAS_BUF2_TAIL_CSR;
-            }
-            if (b1.flags & BUF1_FLAG_BITNEST_1R) != 0 {
-                flags |= PC_FLAG_BITNEST_1R;
-            }
-            if (b1.flags & BUF1_FLAG_W0_B6_TIGHT) != 0 {
-                flags |= PC_FLAG_W0_B6_TIGHT;
             }
         }
         Self {
@@ -763,19 +702,39 @@ impl MatrixPushConstants {
             funnel_norms_word_off: b1.funnel_norms_word_off,
             aux_word_offset: b1.superblock_mode_dir_word_off().unwrap_or(0),
             token_offset: 0,
-            reserved_pad: if b1.is_bitnest_1r() {
-                b1.group_k_blocks()
-            } else {
-                0
-            },
+            group_k_blocks: 0,
         }
     }
 
     #[inline]
     pub fn set_group_k_blocks(&mut self, group_k_blocks: u32) {
-        self.reserved_pad = group_k_blocks;
+        self.group_k_blocks = group_k_blocks;
     }
 
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        bytemuck::bytes_of(self)
+    }
+}
+
+/// Dedicated `36 B` (`9 x u32 <= 128 B`) Vulkan push-constant block for
+/// `lmhead_fp32_argmax_rows_core13.comp` (`Layout D`), eliminating legacy
+/// `MatrixPushConstants` slot overloading.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct ArgmaxRowsPushConstants {
+    pub vocab_size: u32,
+    pub batch_tokens: u32,
+    pub chunk_stride: u32,
+    pub flags: u32,
+    pub num_chunks_or_slot_stride: u32,
+    pub out_row_stride_u32: u32,
+    pub out_ids_word_offset: u32,
+    pub fork_base_node: u32,
+    pub tree_state_word_off: u32,
+}
+
+impl ArgmaxRowsPushConstants {
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         bytemuck::bytes_of(self)
@@ -965,7 +924,7 @@ impl SubtractiveSevenOctavePushConstants {
     }
 }
 
-/// Four static `SSBO` descriptor-set layouts (`set = 0`, `<= 6` bindings each, `ZERO_TO_ONE_SPEC.md` §6.2).
+/// Five static `SSBO` descriptor-set layouts (`set = 0`, `<= 7` bindings each, `ZERO_TO_ONE_SPEC.md` §6.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NextGenLayoutKind {
     /// Layout A (`ActivationPreSliceLayout`, `4` SSBOs).
@@ -976,6 +935,8 @@ pub enum NextGenLayoutKind {
     LayoutC,
     /// Layout D (`FunnelFilterAndSpecControlLayout`, `5` SSBOs).
     LayoutD,
+    /// Layout E (`ExtendedKulischFailoverLayout`, `7` SSBOs).
+    LayoutE,
 }
 
 impl NextGenLayoutKind {
@@ -986,6 +947,7 @@ impl NextGenLayoutKind {
             Self::LayoutB => 6,
             Self::LayoutC => 3,
             Self::LayoutD => 5,
+            Self::LayoutE => 7,
         }
     }
 }
@@ -1046,7 +1008,7 @@ pub const SPEC_EMA_INIT_Q8: u32 = 218;
 pub const SPEC_DEFAULT_COOLDOWN_STEPS: u32 = 16;
 
 /// Cost-ratio-derived speculative burst controller thresholds packed into
-/// `MatrixPushConstants.num_blk64` for `spec_verify_and_kv_rollback.comp` (`0` = `DEFAULT`).
+/// `MatrixPushConstants.num_blk64` for `speculative_bf16_verify_and_kv_rollback_core13.comp` (`0` = `DEFAULT`).
 ///
 /// Backed formally by `BitLock.NextGenLosslessOperational.wave112_spec_wald_ema_exact`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1062,7 +1024,7 @@ pub struct SpecThresholdConfig {
 }
 
 impl SpecThresholdConfig {
-    /// Universal default thresholds matching `pc.num_blk64 == 0` in `spec_verify_and_kv_rollback.comp`.
+    /// Universal default thresholds matching `pc.num_blk64 == 0` in `speculative_bf16_verify_and_kv_rollback_core13.comp`.
     pub const DEFAULT: Self = Self {
         threshold_k3_q8: 196,
         threshold_k7_q8: 230,
@@ -1175,7 +1137,7 @@ impl SpecThresholdConfig {
 /// 1-line order-invariant Wald-Identity EMA update
 /// (`observed_trials = min(accepted + 1, draft_k) in [1..15]`,
 /// `ema' = ((16 - observed_trials) * ema + (accepted << 8) + 8) >> 4`, `0` loops, `0` div),
-/// mirrored bit-for-bit in `spec_verify_and_kv_rollback.comp` and proved in `wave112_spec_wald_ema_exact`.
+/// mirrored bit-for-bit in `speculative_bf16_verify_and_kv_rollback_core13.comp` and proved in `wave112_spec_wald_ema_exact`.
 #[inline]
 pub const fn wald_ema_burst_q8(ema_q8: u32, draft_k: u32, accepted: u32) -> u32 {
     let clamped_ema_q8 = if ema_q8 > 256 { 256 } else { ema_q8 };
@@ -1255,7 +1217,7 @@ impl SpecControlState {
         }
     }
 
-    /// Pure-integer CPU reference oracle for `spec_verify_and_kv_rollback.comp` using default
+    /// Pure-integer CPU reference oracle for `speculative_bf16_verify_and_kv_rollback_core13.comp` using default
     /// thresholds (`SpecThresholdConfig::DEFAULT`).
     pub fn step_verify_and_kv_rollback(
         &mut self,
@@ -1271,7 +1233,7 @@ impl SpecControlState {
         );
     }
 
-    /// Pure-integer CPU reference oracle for `spec_verify_and_kv_rollback.comp` (`0` `OpUDiv`,
+    /// Pure-integer CPU reference oracle for `speculative_bf16_verify_and_kv_rollback_core13.comp` (`0` `OpUDiv`,
     /// `K ∈ {0, 3, 7, 15}` -> `N ∈ {1, 4, 8, 16}`, unbiased per-trial Bernoulli EMA + `cfg`).
     pub fn step_verify_and_kv_rollback_with_cfg(
         &mut self,
@@ -1431,7 +1393,8 @@ mod tests {
         assert_eq!((&pc.moe_expert_desc_u32 as *const u32 as usize) - base, 76);
         assert_eq!((&pc.num_m_tiles as *const u32 as usize) - base, 80);
         assert_eq!((&pc.funnel_norms_word_off as *const u32 as usize) - base, 96);
-        assert_eq!((&pc.reserved_pad as *const u32 as usize) - base, 108);
+        assert_eq!((&pc.group_k_blocks as *const u32 as usize) - base, 108);
+        assert_eq!(core::mem::size_of::<ArgmaxRowsPushConstants>(), 36);
 
         // Verify Buffer1Header.flags group_k_blocks bitfield (bits 9..=11) is disjoint from bits 0..=8.
         assert_eq!(BUF1_FLAG_GROUP_K_LOG2_MASK & ((1u32 << 9) - 1), 0);
@@ -1444,67 +1407,6 @@ mod tests {
             decode_buf1_group_k_blocks(7u32 << BUF1_FLAG_GROUP_K_LOG2_SHIFT),
             64
         );
-        // Verify Buffer1Header.flags bit 12 (`BUF1_FLAG_BUF2_HAS_TAIL_CSR`) is disjoint and forwarded.
-        assert_eq!(BUF1_FLAG_BUF2_HAS_TAIL_CSR & ((1u32 << 12) - 1), 0);
-        assert_eq!(BUF1_FLAG_BUF2_HAS_TAIL_CSR & BUF1_FLAG_GROUP_K_LOG2_MASK, 0);
-        let tail_csr_buf1 = Buffer1Header {
-            magic_u32: BUFFER1_MAGIC_U32,
-            format_id: FormatId::Bf16ChainedPopcount12OctSplitDraft as u32,
-            flags: BUF1_FLAG_USE_SWAR_4LANE | BUF1_FLAG_BUF2_HAS_TAIL_CSR,
-            orig_m: 16,
-            orig_k: 64,
-            num_experts: 1,
-            tile_off_word_off: 16,
-            tiles_data_word_off: 18,
-            csr_rowptr_word_off: WORD_OFFSET_ABSENT,
-            csr_entries_word_off: WORD_OFFSET_ABSENT,
-            expert_desc_word_off: WORD_OFFSET_ABSENT,
-            funnel_norms_word_off: WORD_OFFSET_ABSENT,
-            csr_chunk_count: 1,
-            n_csr_entries: 0,
-            total_tiles: 1,
-            reserved_zero: 0,
-        };
-        let forwarded_pc = MatrixPushConstants::from_headers(
-            &tail_csr_buf1,
-            None,
-            4,
-            NextGenDtype::Bf16,
-            NextGenDtype::Bf16,
-        );
-        assert_ne!(forwarded_pc.flags & PC_FLAG_HAS_BUF2_TAIL_CSR, 0);
-
-        // Verify BitNest-1R header/push-constant bits (15..=17 and 28..=31) are disjoint and forwarded.
-        assert_eq!(BUF1_FLAG_BITNEST_1R & ((1u32 << 15) - 1), 0);
-        assert_eq!(BUF1_FLAG_W0_B6_TIGHT & BUF1_FLAG_BITNEST_1R, 0);
-        assert_eq!(BUF1_FLAG_Z_CROSS_2Z & (BUF1_FLAG_BITNEST_1R | BUF1_FLAG_W0_B6_TIGHT), 0);
-        assert_eq!(PC_FLAG_BITNEST_1R & ((1u32 << 28) - 1), 0);
-        assert_eq!(PC_FLAG_W0_B6_TIGHT & PC_FLAG_BITNEST_1R, 0);
-        assert_eq!(
-            PC_FLAG_ACT_LAYOUT_MODE_MASK & (PC_FLAG_BITNEST_1R | PC_FLAG_W0_B6_TIGHT),
-            0
-        );
-        let bitnest_b1 = Buffer1Header {
-            flags: BUF1_FLAG_BITNEST_1R
-                | BUF1_FLAG_W0_B6_TIGHT
-                | BUF1_FLAG_BUF2_HAS_TAIL_CSR
-                | (1u32 << BUF1_FLAG_GROUP_K_LOG2_SHIFT),
-            ..tail_csr_buf1
-        };
-        assert!(bitnest_b1.is_bitnest_1r());
-        assert!(bitnest_b1.is_w0_b6_tight());
-        assert_eq!(bitnest_b1.group_k_blocks(), 2);
-        let bitnest_pc = MatrixPushConstants::from_headers(
-            &bitnest_b1,
-            None,
-            8,
-            NextGenDtype::Bf16,
-            NextGenDtype::Bf16,
-        );
-        assert_ne!(bitnest_pc.flags & PC_FLAG_BITNEST_1R, 0);
-        assert_ne!(bitnest_pc.flags & PC_FLAG_W0_B6_TIGHT, 0);
-        assert_ne!(bitnest_pc.flags & PC_FLAG_HAS_BUF2_TAIL_CSR, 0);
-        assert_eq!(bitnest_pc.flags & PC_FLAG_ACT_LAYOUT_MODE_MASK, 0);
 
         // Verify dedicated Format 10 struct sizes and byte offsets match subtractive_seven_octave_abi.glsl.
         assert_eq!(core::mem::size_of::<SubtractiveSevenOctaveBuffer1Header>(), 64);

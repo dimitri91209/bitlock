@@ -145,9 +145,7 @@ pub fn resolve_conv_act_dtype(weight: &LoadedNextGenWeight, fallback_dtype: Next
         FormatId::Fp16SubtractiveFourOctave => NextGenDtype::Fp16,
         FormatId::Fp32SevenOctaveSplitDraft => NextGenDtype::Fp32,
         FormatId::Bf16SubtractiveSevenOctave
-        | FormatId::Bf16Swar4Lane12OctDirect
-        | FormatId::Bf16ChainedPopcount12OctDirect
-        | FormatId::Bf16ChainedPopcount12OctSplitDraft => NextGenDtype::Bf16,
+        | FormatId::Bf16ChainedPopcount12OctDirect => NextGenDtype::Bf16,
         FormatId::Fp8E4M3SevenOctaveSplitDraft
         | FormatId::Int8Centered7BitSwarTile => NextGenDtype::Bf16,
         FormatId::GptqInt4SplitThreeBitCore

@@ -256,6 +256,7 @@ impl Qwen4RuntimeState {
         self.mrope_pos_stage.write_host_bytes(cast_slice(&mrope_words))?;
 
         let mut rec = self.ctx.begin_recording(true)?;
+        self.mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, false);
         rec.copy_buffer(self.token_id_stage.raw_buffer(), self.token_id_buf.raw_buffer(), 0, 0, 4);
         rec.copy_buffer(self.mrope_pos_stage.raw_buffer(), self.mrope_pos_buf.raw_buffer(), 0, 0, 12);
         rec.transfer_to_compute_barrier();
@@ -708,33 +709,52 @@ impl Qwen4RuntimeState {
             let shift_binding = self.lm_head.column_shift_buf.as_deref().map(BufferBinding::whole);
             let max_wg = self.ctx.caps.max_compute_work_group_invocations.max(64);
             let p3_wg = self.ctx.base_spec.subgroup_size.saturating_mul(4).clamp(64, 128).min(max_wg);
-            let p3_pipe = self.ctx.load_pipeline("funnel_pass3_survivors", NextGenLayoutKind::LayoutB, Some(p3_wg))?;
+            let p3_lease = self.mat_scratch.lease_kulisch_lane(0);
+            let p3_pipe = self.ctx.load_pipeline("lmhead_bf16_funnel_pass3_exact_survivors_core13", NextGenLayoutKind::LayoutE, Some(p3_wg))?;
             let (act_b1_off, act_xt_off) = record_stage_a_bf16(&self.ctx, &mut rec, &mut self.mat_scratch, BufferBinding::whole(&self.mixed_in_buf), shift_binding, 1, b1.orig_k, false, false)?;
             let mut pc_p3 = MatrixPushConstants::from_headers(b1, self.lm_head.buf2_header.as_ref(), 1, NextGenDtype::Bf16, NextGenDtype::Fp32);
             pc_p3.act_b1_or_rem_u32 = act_b1_off;
             pc_p3.act_xt_u32 = act_xt_off;
             pc_p3.num_experts_or_survivors = slot_stride;
             pc_p3.flags |= PC_FLAG_IS_FUNNEL_PASS3;
+            pc_p3.flags &= !crate::next_gen_runtime::abi::PC_FLAG_KULISCH_SLOT_1;
+            pc_p3.flags |= p3_lease.slot_flag(crate::next_gen_runtime::abi::PC_FLAG_KULISCH_SLOT_1);
+            let w2_binding = self.lm_head.weight_buf2.as_deref().map(BufferBinding::whole).unwrap_or_else(|| self.ctx.dummy_binding());
             let p3_bindings = [
                 BufferBinding::whole(&self.lm_head.weight_buf1),
-                self.lm_head.weight_buf2.as_deref().map(BufferBinding::whole).unwrap_or_else(|| self.ctx.dummy_binding()),
+                w2_binding,
                 BufferBinding::whole(&self.mat_scratch.sliced_act_buf),
                 self.ctx.dummy_binding(),
                 BufferBinding::whole(&self.logits_buf),
                 BufferBinding::whole(surv_buf),
+                p3_lease.producer_binding,
             ];
             rec.compute_barrier();
             rec.dispatch(&p3_pipe, &p3_bindings, &pc_p3, vocab, 1, 1)?;
+            rec.compute_to_indirect_barrier();
+            let cold_p3_pipe = self.ctx.load_pipeline("lmhead_bf16_funnel_pass3_kulisch_cold_core13", NextGenLayoutKind::LayoutB, Some(64u32.min(max_wg)))?;
+            let cold_p3_bindings = [
+                BufferBinding::whole(&self.lm_head.weight_buf1),
+                w2_binding,
+                BufferBinding::whole(&self.mat_scratch.sliced_act_buf),
+                self.ctx.dummy_binding(),
+                BufferBinding::whole(&self.logits_buf),
+                p3_lease.worklist_binding,
+            ];
+            rec.dispatch_indirect(&cold_p3_pipe, &cold_p3_bindings, &pc_p3, p3_lease.indirect_buffer, p3_lease.indirect_offset)?;
+            rec.compute_and_indirect_read_to_compute_barrier();
         } else {
             record_linear_with_dtype(&self.ctx, &mut rec, &mut self.mat_scratch, &self.lm_head, BufferBinding::whole(&self.mixed_in_buf), None, BufferBinding::whole(&self.logits_buf), 1, true, NextGenDtype::Bf16, NextGenDtype::Fp32)?;
         }
         rec.compute_barrier();
-        let argmax_pipe = self.ctx.load_pipeline("argmax_f32_rows", NextGenLayoutKind::LayoutD, Some(256))?;
-        let mut arg_pc = MatrixPushConstants::default();
-        arg_pc.m = self.config.vocab_size;
-        arg_pc.n = 1;
-        arg_pc.out_row_stride_u32 = self.config.vocab_size;
-        arg_pc.flags = argmax_flags_with_bf16_input(0, false);
+        let argmax_pipe = self.ctx.load_pipeline("lmhead_fp32_argmax_rows_core13", NextGenLayoutKind::LayoutD, Some(256))?;
+        let arg_pc = crate::next_gen_runtime::abi::ArgmaxRowsPushConstants {
+            vocab_size: self.config.vocab_size,
+            batch_tokens: 1,
+            flags: argmax_flags_with_bf16_input(0, false),
+            out_row_stride_u32: self.config.vocab_size,
+            ..Default::default()
+        };
         rec.dispatch_raw_pc(
             &argmax_pipe,
             &[
@@ -744,7 +764,7 @@ impl Qwen4RuntimeState {
                 self.ctx.dummy_binding(),
                 BufferBinding::whole(&self.argmax_out_buf),
             ],
-            bytemuck::bytes_of(&arg_pc),
+            arg_pc.as_bytes(),
             1,
             1,
             1,

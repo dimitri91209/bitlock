@@ -264,16 +264,12 @@ pub(super) fn quantize_dense_mlp_and_attn_groups(
                         nq,
                         nkv,
                         hd,
-                        use_subtractive_seven_octave
-                            || crate::next_gen_codec::binary_format::bitnest_1r_env_enabled(),
+                        use_subtractive_seven_octave,
                     ) {
                         let (vp, op) = expand_gqa_head_perms(&head_perms, nq, hd);
                         let v_cand = permute_rows_bf16(&v_w, vm.shape[0], hidden, &vp);
                         let o_cand = permute_cols_bf16(&o_w, om.shape[0], om.shape[1], &op);
-                        let accept_head_perm =
-                            if crate::next_gen_codec::binary_format::bitnest_1r_env_enabled()
-                                || use_subtractive_seven_octave
-                            {
+                        let accept_head_perm = if use_subtractive_seven_octave {
                                 let encoded_bytes = |weights: &[u16]| -> usize {
                                     crate::next_gen_codec::anchor_and_pack::encode_bf16_tensor(
                                         weights, 1, om.shape[0], om.shape[1], &[], dense_opts,

@@ -11,14 +11,14 @@ use crate::next_gen_runtime::oracle_tests::exact_bf16_dot_rne;
 /// Single-layer L2 GPU oracle test for strict `3`-pass `SubtractiveSevenOctave`
 /// (`FormatId::Bf16SubtractiveSevenOctave = 10`):
 /// - Verifies `N in {1, 4, 8, 16}` (`Stage A` subtractive `R=128` 7-oct + `Pass 1A` + `Pass 1B`
-///   deep bands + `Pass 2` pure `epilogue_subtractive_splitk_rne`) against BOTH pure-integer
+///   deep bands + `Pass 2` pure `epilogue_bf16_subtractive_splitk_rne_core13`) against BOTH pure-integer
 ///   unquantized Vulkan `FormatId::Passthrough` (`native_vk`) AND `i128` Kulisch-exact CPU oracle
 ///   (`0` bit diffs, `0` ties).
 /// - Exercises `col_shift`, `bias`, deep bands (`Band 2..4`), peak boundary `z = ±16,320` and
 ///   `z = -128 -> (-1, 0)`, subnormals (`0x0001..0x007F`), inline `-0.0` (`0x8000`), and
 ///   wide-span `A2|A3` (`activation_pair_index = 1`) activations.
-/// - Verifies ragged boundary (`19 x 73`), `embed_gather_subtractive_seven_octave`, and
-///   pure-linear `N = 1` Draft (`gemv_bf16_draft_subtractive_seven_octave`, NO Twin-Tree).
+/// - Verifies ragged boundary (`19 x 73`), `embed_bf16_gather_subtractive_seven_octave_core13`, and
+///   pure-linear `N = 1` Draft (`gemv_bf16_draft_subtractive_seven_octave_mode0_aligned_sdot`, NO Twin-Tree).
 #[test]
 fn test_l2_gpu_subtractive_seven_octave_verify_and_draft_exact() {
     use crate::next_gen_codec::anchor_and_pack::Bf16EncodeOptions;
@@ -100,19 +100,19 @@ fn test_l2_gpu_subtractive_seven_octave_verify_and_draft_exact() {
 
     let spv_dir = NextGenVulkanContext::resolve_nextgen_spv_dir();
     if !spv_dir
-        .join("gemm_subtractive_seven_octave_dual_window_verify_coop.spv")
+        .join("gemm_bf16_subtractive_seven_octave_dual_window_verify_coop.spv")
         .is_file()
         || !spv_dir
-            .join("gemm_subtractive_seven_octave_deep_bands_coop.spv")
+            .join("gemm_bf16_subtractive_seven_octave_deep_bands_core13.spv")
             .is_file()
-        || !spv_dir.join("epilogue_subtractive_splitk_rne.spv").is_file()
+        || !spv_dir.join("epilogue_bf16_subtractive_splitk_rne_core13.spv").is_file()
         || !spv_dir
-            .join("gemv_bf16_draft_subtractive_seven_octave.spv")
+            .join("gemv_bf16_draft_subtractive_seven_octave_mode0_aligned_sdot.spv")
             .is_file()
         || !spv_dir
-            .join("embed_gather_subtractive_seven_octave.spv")
+            .join("embed_bf16_gather_subtractive_seven_octave_core13.spv")
             .is_file()
-        || !spv_dir.join("act_preslice_bf16.spv").is_file()
+        || !spv_dir.join("stage_a_bf16_funnel_activation_preslice_core13.spv").is_file()
     {
         return;
     }
@@ -589,7 +589,7 @@ fn test_l2_gpu_subtractive_seven_octave_verify_and_draft_exact() {
         }
     }
 
-    // Case 2: embed_gather_subtractive_seven_octave bit-exact row gather check.
+    // Case 2: embed_bf16_gather_subtractive_seven_octave_core13 bit-exact row gather check.
     let gather_ids: [u32; 4] = [0, 1, 2, (row_count - 1) as u32];
     let gather_ids_dev = vulkan_ctx
         .alloc_and_upload_device(bytemuck::cast_slice(&gather_ids))
@@ -624,7 +624,7 @@ fn test_l2_gpu_subtractive_seven_octave_verify_and_draft_exact() {
         let got_row = &gather_u16[tok_slot * col_count..(tok_slot + 1) * col_count];
         assert_eq!(
             got_row, expected_row,
-            "embed_gather_subtractive_seven_octave mismatch on row {row_id}"
+            "embed_bf16_gather_subtractive_seven_octave_core13 mismatch on row {row_id}"
         );
     }
 

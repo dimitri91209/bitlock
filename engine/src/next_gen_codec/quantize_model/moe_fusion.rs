@@ -89,10 +89,10 @@ pub(super) fn fuse_moe_tensors(
                 .is_some_and(|m| m.dtype == "F16");
             let mut per_expert_perms: Option<Vec<Vec<u16>>> = None;
             if cfg.enable_paired_copermute && !is_f16_group {
-                if let (Some(dr), Some(gr), Some(ur)) = (down_role, gate_role, up_role) {
-                    let down_keys = &roles[dr].1;
-                    let gate_keys = &roles[gr].1;
-                    let up_keys = &roles[ur].1;
+                if let (Some(down_role_idx), Some(gate_role_idx), Some(up_role_idx)) = (down_role, gate_role, up_role) {
+                    let down_keys = &roles[down_role_idx].1;
+                    let gate_keys = &roles[gate_role_idx].1;
+                    let up_keys = &roles[up_role_idx].1;
                     if down_keys.len() == gate_keys.len() && down_keys.len() == up_keys.len() {
                         let d_shape = &loaded.tensors[&down_keys[0]].shape;
                         let g_shape = &loaded.tensors[&gate_keys[0]].shape;
@@ -205,12 +205,9 @@ pub(super) fn fuse_moe_tensors(
                         has_column_shift: false,
                     }
                 } else {
+                    let _ = use_subtractive_seven_octave;
                     Bf16EncodeOptions {
-                        format_id: if use_subtractive_seven_octave {
-                            FormatId::Bf16SubtractiveSevenOctave
-                        } else {
-                            FormatId::Bf16Swar4Lane12OctDirect
-                        },
+                        format_id: FormatId::Bf16SubtractiveSevenOctave,
                         has_o1_row_offsets: false,
                         plane_a_is_8bit: false,
                         emit_funnel_norms: false,
@@ -218,8 +215,8 @@ pub(super) fn fuse_moe_tensors(
                     }
                 };
                 let gate_up_shared_shift: Option<Vec<i8>> = if cfg.enable_column_shift && !is_f16_group {
-                    if let (Some(gr), Some(ur)) = (gate_role, up_role) {
-                        if let (Some(gs), Some(us)) = (role_slabs.get(gr), role_slabs.get(ur)) {
+                    if let (Some(gate_role_name), Some(up_role_name)) = (gate_role, up_role) {
+                        if let (Some(gs), Some(us)) = (role_slabs.get(gate_role_name), role_slabs.get(up_role_name)) {
                             if gs.2 == us.2 && gs.4 == us.4 {
                                 select_two_way_shared_shift_bf16_3d(
                                     &[(&gs.5, gs.2, gs.3), (&us.5, us.2, us.3)],
@@ -239,14 +236,14 @@ pub(super) fn fuse_moe_tensors(
                 } else {
                     None
                 };
-                let gate_slab_base = gate_role.map(|gr| format!("{prefix}.{gr}.moe_3d_slab"));
+                let gate_slab_base = gate_role.map(|gate_role_name| format!("{prefix}.{gate_role_name}.moe_3d_slab"));
                 let mut gate_emitted_ok = false;
 
                 // Emit gate_role first if present so up_role can safely reference `shared_column_shift_ref`.
                 let mut ordered_roles: Vec<String> = Vec::with_capacity(role_slabs.len());
-                if let Some(gr) = gate_role {
-                    if role_slabs.contains_key(gr) {
-                        ordered_roles.push(gr.to_string());
+                if let Some(gate_role_name) = gate_role {
+                    if role_slabs.contains_key(gate_role_name) {
+                        ordered_roles.push(gate_role_name.to_string());
                     }
                 }
                 for r in role_slabs.keys() {
@@ -268,7 +265,7 @@ pub(super) fn fuse_moe_tensors(
                     } else {
                         Some(inv_perms_flat.as_slice())
                     };
-                    let (sh_opt, sh_ref): (Option<&[i8]>, Option<&str>) = if is_gate {
+                    let (column_shift_slice, shared_column_shift_ref): (Option<&[i8]>, Option<&str>) = if is_gate {
                         (gate_up_shared_shift.as_deref(), None)
                     } else if is_up {
                         (
@@ -293,8 +290,8 @@ pub(super) fn fuse_moe_tensors(
                         *e_cnt,
                         *m,
                         *k,
-                        sh_opt,
-                        sh_ref,
+                        column_shift_slice,
+                        shared_column_shift_ref,
                         inv_opt,
                         perm_group.clone(),
                         SourceLayout::Split2dExperts,
@@ -560,12 +557,9 @@ pub(super) fn fuse_moe_tensors(
                     .insert(role.to_string(), name.clone());
             }
         }
+        let _ = use_subtractive_seven_octave;
         let moe3d_opts = Bf16EncodeOptions {
-            format_id: if use_subtractive_seven_octave {
-                FormatId::Bf16SubtractiveSevenOctave
-            } else {
-                FormatId::Bf16Swar4Lane12OctDirect
-            },
+            format_id: FormatId::Bf16SubtractiveSevenOctave,
             has_o1_row_offsets: false,
             plane_a_is_8bit: false,
             emit_funnel_norms: false,

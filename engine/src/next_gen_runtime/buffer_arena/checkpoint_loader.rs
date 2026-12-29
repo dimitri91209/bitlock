@@ -637,7 +637,7 @@ impl NextGenModelArena {
         // 4c. Bind unmodified base `.safetensors` GPTQ INT4 and NVFP4 2D Passthrough tensors.
         bind_base_quantized_2d_passthrough(&parsed, &mut weights);
 
-        // 5. Upload optional `lm_head` `MatrixBlockFibers` / `FlashProve` sidecar tables once at load time (`0` D2H).
+        // 5. Upload optional `lm_head` `MatrixBlockFibers` sidecar table once at load time (`0` D2H).
         let mut upload_optional_lm_head_sidecar =
             |suffix: &str| -> Result<Option<(Arc<VulkanDeviceBuffer>, Vec<u8>)>, String> {
                 let candidate_key = parsed
@@ -671,12 +671,6 @@ impl NextGenModelArena {
                 }
                 None => (None, None),
             };
-        let lm_head_residual_norm_ceil_buf =
-            upload_optional_lm_head_sidecar(".row_residual_norm_ceil_u16")?
-                .map(|(device_buf, _)| device_buf);
-        let lm_head_max_anchor_exp_buf =
-            upload_optional_lm_head_sidecar(".row_max_anchor_exp_u8")?
-                .map(|(device_buf, _)| device_buf);
 
         Ok(Self {
             is_nextgen_quantized: parsed.is_nextgen_quantized,
@@ -687,8 +681,6 @@ impl NextGenModelArena {
             shared_column_shifts,
             lm_head_fiber_perm_buf,
             lm_head_fiber_perm_host,
-            lm_head_residual_norm_ceil_buf,
-            lm_head_max_anchor_exp_buf,
         })
     }
 }

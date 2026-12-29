@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
 //! Exact GPU-matching BF16 sliced-activation NVFP4 kernels (`ExactMoEAcc`, scalar row dot,
-//! and Gate+Up / Down tile kernels matching `moe_gemv_3d_nvfp4_exact_n1.comp` with zero loss).
+//! and Gate+Up / Down tile kernels matching `moe_nvfp4_gemv_3d_exact_n1_sdot.comp` with zero loss).
 //!
 //! Used by: `nvfp4_cpu_kernels/{mod, exact_bf16_avx512}.rs`, hybrid CPU/GPU MoE worker pool.
 //! Calls: `super::{active_cpu_isa, exact_bf16_avx512, scalar_and_lut}`,
@@ -20,7 +20,7 @@ use super::super::nvfp4_cpu_math::{
 use super::super::nvfp4_cpu_quant::Bf16SlicedActivation;
 
 /// Exact `StickyAccI64` plus IEEE-754 non-finite sticky flags matching
-/// `gpu_vulkan/next_gen/nvfp4/moe/moe_gemv_3d_nvfp4_exact_n1.comp`.
+/// `gpu_vulkan/next_gen/nvfp4/moe/moe_nvfp4_gemv_3d_exact_n1_sdot.comp`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExactMoEAcc {
     pub acc: StickyAccI64,
@@ -86,7 +86,7 @@ pub(super) const fn decode_e4m3_sig4_eff_exp(sbyte: u8) -> (bool, i32, i32) {
 }
 
 /// Merge cold `BF16` elements for one 16-element NVFP4 group matching
-/// `moe_gemv_3d_nvfp4_exact_n1.comp:218-338`.
+/// `moe_nvfp4_gemv_3d_exact_n1_sdot.comp:218-338`.
 #[inline]
 pub(super) fn merge_cold_group16(
     acc: &mut ExactMoEAcc,
@@ -155,7 +155,7 @@ pub(super) fn merge_cold_group16(
 }
 
 /// Exact bit-for-bit scalar row dot product over [`Bf16SlicedActivation`], matching
-/// `gpu_vulkan/next_gen/nvfp4/moe/moe_gemv_3d_nvfp4_exact_n1.comp` line-for-line.
+/// `gpu_vulkan/next_gen/nvfp4/moe/moe_nvfp4_gemv_3d_exact_n1_sdot.comp` line-for-line.
 pub fn nvfp4_row_dot_bf16_exact_scalar(
     packed_w_row: &[u8],
     scales_e4m3_row: &[u8],

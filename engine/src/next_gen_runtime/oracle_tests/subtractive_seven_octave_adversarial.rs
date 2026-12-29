@@ -775,7 +775,6 @@ fn test_adv_slice1a_programmatic_copermute_matches_env_and_corrupt_offsets_rejec
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _unset_sub = EnvVarRestoreGuard::unset("BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE");
-    let _unset_bn = EnvVarRestoreGuard::unset("BITLOCK_NEXT_GEN_BITNEST_1R");
     let shm_guard = EphemeralShmDirGuard::create_fresh("bitlock_ephemeral_adv_coperm");
 
     // Part 1: Build MLP + GQA fixture where columns have provably opposite rankings under
@@ -2057,12 +2056,12 @@ fn test_adv_slice5b_nonfinite_inf_nan_weights_and_activations_exact() {
             if bf16_is_nan(exp_bits) {
                 assert!(
                     bf16_is_nan(got_bits),
-                    "Slice 5B embed_gather lost NaN at row={row_id} col={c}: expected NaN (0x{exp_bits:04X}), got 0x{got_bits:04X}"
+                    "Slice 5B embed_bf16_chained_popcount_gather_core13 lost NaN at row={row_id} col={c}: expected NaN (0x{exp_bits:04X}), got 0x{got_bits:04X}"
                 );
             } else {
                 assert_eq!(
                     got_bits, exp_bits,
-                    "Slice 5B embed_gather mismatch at row={row_id} col={c}: expected 0x{exp_bits:04X}, got 0x{got_bits:04X}"
+                    "Slice 5B embed_bf16_chained_popcount_gather_core13 mismatch at row={row_id} col={c}: expected 0x{exp_bits:04X}, got 0x{got_bits:04X}"
                 );
             }
         }

@@ -85,6 +85,8 @@ pub struct CkptConfigSnapshot {
     pub verify_restore: bool,
     pub active_slots: usize,
     pub prefs_path: String,
+    #[serde(default)]
+    pub chats_path: String,
 }
 
 impl Default for CkptConfigSnapshot {
@@ -99,6 +101,7 @@ impl Default for CkptConfigSnapshot {
             verify_restore: true,
             active_slots: 0,
             prefs_path: String::new(),
+            chats_path: String::new(),
         }
     }
 }
@@ -109,6 +112,73 @@ pub struct UpdateCkptConfigRequest {
     pub default_enabled: Option<bool>,
     pub max_slots: Option<usize>,
     pub ckpt_dir: Option<String>,
+}
+
+/// Snapshot of live GPU/runtime configuration (`GET`/`POST /api/runtime-config` and `GET /api/status`).
+///
+/// Used by: `crate::serve::openai_api::{router, types}`, `crate::cli::serve::{engine, mod}`.
+/// Calls: `crate::common::hardware_specs::DEFAULT_DISCRETE_COMPUTE_UNITS`, `serde`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeConfigSnapshot {
+    pub compute_units_override: Option<u32>,
+    pub effective_compute_units: u32,
+    pub auto_compute_units: u32,
+    pub gpu_name: String,
+}
+
+impl Default for RuntimeConfigSnapshot {
+    fn default() -> Self {
+        let default_cus = crate::common::hardware_specs::DEFAULT_DISCRETE_COMPUTE_UNITS;
+        Self {
+            compute_units_override: None,
+            effective_compute_units: default_cus,
+            auto_compute_units: default_cus,
+            gpu_name: String::new(),
+        }
+    }
+}
+
+/// Request body accepted by `POST /api/runtime-config`.
+///
+/// Accepts `compute_units` as JSON `null`, `"auto"`, `0` (reset to auto), or an integer /
+/// numeric string in `1..=4096`.
+///
+/// Used by: `crate::serve::openai_api::router::ServeState::handle_update_runtime_config`,
+/// `crate::cli::serve::engine::BitLockServeEngine::update_runtime_config`.
+/// Calls: `crate::common::hardware_specs::parse_compute_units_spec`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdateRuntimeConfigRequest {
+    #[serde(default)]
+    pub compute_units: Option<Value>,
+}
+
+impl UpdateRuntimeConfigRequest {
+    /// Parse and validate the requested `compute_units` value into `Ok(None)` (`auto`) or `Ok(Some(n))`.
+    ///
+    /// Used by: `crate::cli::serve::engine::BitLockServeEngine::update_runtime_config` and unit tests.
+    /// Calls: `crate::common::hardware_specs::parse_compute_units_spec`.
+    pub fn parse_compute_units(&self) -> Result<Option<u32>, String> {
+        match &self.compute_units {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(raw)) => {
+                crate::common::hardware_specs::parse_compute_units_spec(raw)
+            }
+            Some(Value::Number(num)) => {
+                if let Some(u) = num.as_u64() {
+                    crate::common::hardware_specs::parse_compute_units_spec(&u.to_string())
+                } else {
+                    Err(format!(
+                        "compute_units must be an integer in 1..={} or \"auto\"",
+                        crate::common::hardware_specs::MAX_CONFIGURABLE_COMPUTE_UNITS
+                    ))
+                }
+            }
+            Some(_) => Err(format!(
+                "compute_units must be an integer in 1..={} or \"auto\"",
+                crate::common::hardware_specs::MAX_CONFIGURABLE_COMPUTE_UNITS
+            )),
+        }
+    }
 }
 
 /// Completion statistics returned after a generation call finishes or aborts.
@@ -143,6 +213,7 @@ pub struct EngineStatusSnapshot {
     pub supports_tools: bool,
     pub use_graph: bool,
     pub telemetry: Value,
+    pub runtime_config: RuntimeConfigSnapshot,
 }
 
 /// Hot-swap parameters accepted by `POST /api/load`.
@@ -205,9 +276,38 @@ pub trait ServeEngine: Send {
         Err("checkpoint config updates are not supported by this engine".to_string())
     }
 
+    /// Snapshot live GPU/runtime configuration (`GET /api/runtime-config`).
+    fn runtime_config_snapshot(&self) -> RuntimeConfigSnapshot {
+        RuntimeConfigSnapshot::default()
+    }
+
+    /// Validate, persist, and hot-apply live runtime configuration updates (`POST /api/runtime-config`).
+    fn update_runtime_config(
+        &mut self,
+        _req: &UpdateRuntimeConfigRequest,
+    ) -> Result<RuntimeConfigSnapshot, String> {
+        Err("runtime config updates are not supported by this engine".to_string())
+    }
+
     /// Snapshot persisted model directories (`GET /api/model-dirs`).
     fn model_dirs_snapshot(&self) -> Value {
         json!({ "model_dirs": [], "last_model_dir": "", "default_output_dir": "" })
+    }
+
+    /// Load saved UI chat conversations from the active disk-cache checkpoint directory (`GET /api/chats`).
+    fn load_chats_json(&self) -> Result<Value, String> {
+        Ok(json!({
+            "version": 1,
+            "threads": {},
+            "activeThread": {},
+            "exists": false,
+            "path": "",
+        }))
+    }
+
+    /// Atomically persist UI chat conversations into the active disk-cache checkpoint directory (`POST /api/chats`).
+    fn save_chats_json(&mut self, _payload: &Value) -> Result<Value, String> {
+        Err("chat persistence is not supported by this engine".to_string())
     }
 
     /// Add/remove model directory, persist, and rescan catalog (`POST /api/model-dirs`).

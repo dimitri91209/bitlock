@@ -975,3 +975,190 @@ fn chat_and_completions_extract_and_validate_extended_sampling_fields() {
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();
 }
+
+#[test]
+fn runtime_config_endpoints_validate_persist_require_auth_and_invalidate_graphs() {
+    use crate::cli::serve::preferences_and_vram::PersistedDiskCachePrefs;
+
+    struct RuntimeConfigMockEngine {
+        prefs_path: std::path::PathBuf,
+        prefs: PersistedDiskCachePrefs,
+        auto_compute_units: u32,
+        gpu_name: String,
+        override_cus: Option<u32>,
+        graph_invalidations: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ServeEngine for RuntimeConfigMockEngine {
+        fn list_models_rich(&self) -> Vec<Value> { vec![] }
+        fn list_models_openai(&self) -> Vec<Value> { vec![] }
+        fn status_snapshot(&self) -> EngineStatusSnapshot {
+            EngineStatusSnapshot {
+                loaded: true,
+                model_id: Some("mock-cu".to_string()),
+                max_seq_len: 128,
+                runtime_config: self.runtime_config_snapshot(),
+                ..Default::default()
+            }
+        }
+        fn runtime_config_snapshot(&self) -> RuntimeConfigSnapshot {
+            RuntimeConfigSnapshot {
+                compute_units_override: self.override_cus,
+                effective_compute_units: self.override_cus.unwrap_or(self.auto_compute_units),
+                auto_compute_units: self.auto_compute_units,
+                gpu_name: self.gpu_name.clone(),
+            }
+        }
+        fn update_runtime_config(
+            &mut self,
+            req: &UpdateRuntimeConfigRequest,
+        ) -> Result<RuntimeConfigSnapshot, String> {
+            let parsed = req.parse_compute_units()?;
+            self.prefs.compute_units = parsed;
+            self.prefs.save_to(&self.prefs_path)?;
+            self.override_cus = parsed;
+            self.graph_invalidations.fetch_add(1, Ordering::AcqRel);
+            Ok(self.runtime_config_snapshot())
+        }
+        fn render_chat_prompt(
+            &self,
+            _messages: &[NormalizedMessage],
+            _tools: Option<&Value>,
+            _enable_thinking: bool,
+            _reasoning_effort: Option<&str>,
+        ) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn encode(&self, _text: &str) -> Result<Vec<u32>, String> { Ok(vec![1]) }
+        fn generate_stream(
+            &mut self,
+            _prompt_ids: &[u32],
+            _params: &GenerationParams,
+            _cancel: &AtomicBool,
+            _on_text: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<GenerationStats, String> {
+            Ok(GenerationStats::default())
+        }
+        fn load_model(&mut self, _req: &LoadModelRequest) -> Result<EngineStatusSnapshot, String> {
+            Ok(self.status_snapshot())
+        }
+        fn unload_model(&mut self) -> EngineStatusSnapshot { self.status_snapshot() }
+    }
+
+    let tmp_prefs = std::env::temp_dir().join(format!(
+        "bitlock_runtime_cfg_test_{}_{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let invalidations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let engine = RuntimeConfigMockEngine {
+        prefs_path: tmp_prefs.clone(),
+        prefs: PersistedDiskCachePrefs::default(),
+        auto_compute_units: 64,
+        gpu_name: "AMD Radeon RX 9070 XT".to_string(),
+        override_cus: None,
+        graph_invalidations: Arc::clone(&invalidations),
+    };
+    let state = ServeState::new(
+        Box::new(engine),
+        Some("topsecret".to_string()),
+        ServerVersions::default(),
+        "<html></html>",
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sd_cl = Arc::clone(&shutdown);
+    let st_cl = Arc::clone(&state);
+    let handle = thread::spawn(move || run_http_server(listener, st_cl, sd_cl, 4).unwrap());
+
+    // 1. Auth enforcement: unauthenticated GET & POST must return 401.
+    let unauth_get = send_raw(addr, "GET /api/runtime-config HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(unauth_get.starts_with("HTTP/1.1 401"), "unauth_get={}", unauth_get);
+    let unauth_post_body = r#"{"compute_units":84}"#;
+    let unauth_post = send_raw(
+        addr,
+        &format!(
+            "POST /api/runtime-config HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            unauth_post_body.len(),
+            unauth_post_body
+        ),
+    );
+    assert!(unauth_post.starts_with("HTTP/1.1 401"), "unauth_post={}", unauth_post);
+
+    // 2. Authenticated GET returns auto defaults and /api/status embeds runtime_config.
+    let auth_get = send_raw(
+        addr,
+        "GET /api/runtime-config HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer topsecret\r\n\r\n",
+    );
+    assert!(auth_get.starts_with("HTTP/1.1 200 OK"), "auth_get={}", auth_get);
+    assert!(auth_get.contains("\"effective_compute_units\":64"), "auth_get={}", auth_get);
+    assert!(auth_get.contains("\"compute_units_override\":null"), "auth_get={}", auth_get);
+    let status_resp = send_raw(
+        addr,
+        "GET /api/status HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer topsecret\r\n\r\n",
+    );
+    assert!(status_resp.starts_with("HTTP/1.1 200 OK"), "status_resp={}", status_resp);
+    assert!(status_resp.contains("\"runtime_config\""), "status_resp={}", status_resp);
+
+    // 3. Valid custom N updates live, persists to disk, refreshes status cache, and invalidates decode graphs.
+    let custom_body = r#"{"compute_units":84}"#;
+    let custom_resp = send_raw(
+        addr,
+        &format!(
+            "POST /api/runtime-config HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer topsecret\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            custom_body.len(),
+            custom_body
+        ),
+    );
+    assert!(custom_resp.starts_with("HTTP/1.1 200 OK"), "custom_resp={}", custom_resp);
+    assert!(custom_resp.contains("\"compute_units_override\":84"), "custom_resp={}", custom_resp);
+    assert!(custom_resp.contains("\"effective_compute_units\":84"), "custom_resp={}", custom_resp);
+    assert_eq!(invalidations.load(Ordering::Acquire), 1);
+    let persisted = PersistedDiskCachePrefs::load_from(&tmp_prefs);
+    assert_eq!(persisted.compute_units, Some(84));
+
+    // 4. Reset to auto via `"auto"` and `0` both succeed and persist `None`.
+    for reset_body in [r#"{"compute_units":"auto"}"#, r#"{"compute_units":0}"#] {
+        let reset_resp = send_raw(
+            addr,
+            &format!(
+                "POST /api/runtime-config HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer topsecret\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                reset_body.len(),
+                reset_body
+            ),
+        );
+        assert!(reset_resp.starts_with("HTTP/1.1 200 OK"), "reset_resp={}", reset_resp);
+        assert!(reset_resp.contains("\"compute_units_override\":null"), "reset_resp={}", reset_resp);
+        assert!(reset_resp.contains("\"effective_compute_units\":64"), "reset_resp={}", reset_resp);
+    }
+    assert_eq!(invalidations.load(Ordering::Acquire), 3);
+    assert_eq!(PersistedDiskCachePrefs::load_from(&tmp_prefs).compute_units, None);
+
+    // 5. Invalid values (out-of-range 99999, negative -1, float 64.5, non-numeric) return HTTP 400.
+    for bad_body in [
+        r#"{"compute_units":99999}"#,
+        r#"{"compute_units":-1}"#,
+        r#"{"compute_units":64.5}"#,
+        r#"{"compute_units":"invalid"}"#,
+    ] {
+        let bad_resp = send_raw(
+            addr,
+            &format!(
+                "POST /api/runtime-config HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer topsecret\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                bad_body.len(),
+                bad_body
+            ),
+        );
+        assert!(bad_resp.starts_with("HTTP/1.1 400"), "bad_body={} bad_resp={}", bad_body, bad_resp);
+        assert!(bad_resp.contains("invalid_runtime_config"), "bad_resp={}", bad_resp);
+    }
+    assert_eq!(invalidations.load(Ordering::Acquire), 3);
+
+    let _ = std::fs::remove_file(&tmp_prefs);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}

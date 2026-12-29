@@ -36,87 +36,189 @@ uint int8_split_escape_mask8(uint nib_word) {
     return (esc_raw | (esc_raw >> 12u)) & 0xFFu;
 }
 
+#ifdef NEXTGEN_STICKY_I64_UVEC2_GLSL
 // Multiply an exact StickyAccI64 by a raw BF16 per-row weight_scale (`scale_bf16` in low 16 bits).
 // Uses pure 32-bit `umulExtended` (`62b * 8b < 2^70`, shifted back to `< 2^62` with sticky LSB).
 // Exact IEEE-754 non-finite and signed-zero handling; 0 OpTypeFloat, 0 Int64, 0 u128.
 StickyAccI64 sticky_i64_mul_bf16_scale(StickyAccI64 acc, uint scale_bf16) {
-    uint sc_sign = (scale_bf16 >> 15u) & 1u;
-    uint sc_exp  = (scale_bf16 >> 7u) & 0xFFu;
-    uint sc_mant = scale_bf16 & 0x7Fu;
-    uint out_sign = (acc.flags & STICKY64_FLAG_SIGN) ^ sc_sign;
+    uint scale_sign = (scale_bf16 >> 15u) & 1u;
+    uint scale_exp  = (scale_bf16 >> 7u) & 0xFFu;
+    uint scale_mant = scale_bf16 & 0x7Fu;
+    uint acc_sign   = ((acc.flags & STICKY64_FLAG_NEG_INF) != 0u) ? 1u : (acc.flags & STICKY64_FLAG_SIGN);
+    uint out_sign   = acc_sign ^ scale_sign;
 
-    if ((acc.flags & (STICKY64_FLAG_NAN | STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u
-        || sc_exp == 0xFFu) {
-        if ((acc.flags & STICKY64_FLAG_NAN) != 0u || (sc_exp == 0xFFu && sc_mant != 0u)) {
-            StickyAccI64 r = sticky_i64_zero();
-            r.flags = STICKY64_FLAG_NAN;
-            return r;
+    bool acc_is_nonfin = (acc.flags & (STICKY64_FLAG_NAN | STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u;
+    if (acc_is_nonfin || scale_exp == 0xFFu) {
+        if ((acc.flags & STICKY64_FLAG_NAN) != 0u || (scale_exp == 0xFFu && scale_mant != 0u)) {
+            StickyAccI64 nan_acc = sticky_i64_zero();
+            nan_acc.flags = STICKY64_FLAG_NAN;
+            return nan_acc;
         }
-        bool acc_is_zero = ((acc.flags & STICKY64_FLAG_NONZERO) == 0u)
-            && ((acc.flags & (STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) == 0u);
-        bool sc_is_zero  = (sc_exp == 0u && sc_mant == 0u);
-        if (acc_is_zero || sc_is_zero) {
-            StickyAccI64 r = sticky_i64_zero();
-            r.flags = STICKY64_FLAG_NAN;
-            return r;
+        // Bug S4b: +/-Inf scale * finite DIRTY accumulator must force cold 640-bit Kulisch
+        // because the exact pre-rounded sum may be zero (0 * Inf -> NaN) or opposite-signed.
+        if (scale_exp == 0xFFu && !acc_is_nonfin && (acc.flags & STICKY64_FLAG_DIRTY) != 0u) {
+            StickyAccI64 cold_acc = sticky_i64_zero();
+            cold_acc.flags = out_sign | STICKY64_FORCE_COLD_FLAGS;
+            return cold_acc;
         }
-        StickyAccI64 r = sticky_i64_zero();
-        r.flags = (out_sign != 0u) ? (STICKY64_FLAG_NEG_INF | STICKY64_FLAG_SIGN) : STICKY64_FLAG_POS_INF;
-        return r;
+        bool acc_is_zero   = ((acc.flags & STICKY64_FLAG_NONZERO) == 0u) && !acc_is_nonfin;
+        bool scale_is_zero = (scale_exp == 0u && scale_mant == 0u);
+        if (acc_is_zero || scale_is_zero) {
+            StickyAccI64 nan_acc = sticky_i64_zero();
+            nan_acc.flags = STICKY64_FLAG_NAN;
+            return nan_acc;
+        }
+        StickyAccI64 inf_acc = sticky_i64_zero();
+        inf_acc.flags = (out_sign != 0u) ? (STICKY64_FLAG_NEG_INF | STICKY64_FLAG_SIGN) : STICKY64_FLAG_POS_INF;
+        return inf_acc;
     }
 
-    if ((acc.flags & STICKY64_FLAG_NONZERO) == 0u || (sc_exp | sc_mant) == 0u) {
-        StickyAccI64 r = sticky_i64_zero();
-        r.flags = out_sign;
-        return r;
+    // Exact +/-0.0 scale * finite accumulator -> clean zero.
+    if ((scale_exp | scale_mant) == 0u) {
+        StickyAccI64 zero_acc = sticky_i64_zero();
+        zero_acc.flags = out_sign;
+        return zero_acc;
+    }
+    // Bug S4a: finite non-zero scale * dirty zero must preserve DIRTY + force-cold flags.
+    if ((acc.flags & STICKY64_FLAG_NONZERO) == 0u) {
+        StickyAccI64 zero_acc = sticky_i64_zero();
+        zero_acc.flags = ((acc.flags & STICKY64_FLAG_DIRTY) != 0u)
+            ? (out_sign | STICKY64_FORCE_COLD_FLAGS)
+            : out_sign;
+        return zero_acc;
     }
 
     int  eff_exp;
     uint norm_mant;
-    if (sc_exp == 0u) {
-        int msb_bit = findMSB(sc_mant);
+    if (scale_exp == 0u) {
+        int msb_bit = findMSB(scale_mant);
         eff_exp     = msb_bit - 6;
-        norm_mant   = 0x80u | ((sc_mant << uint(7 - msb_bit)) & 0x7Fu);
+        norm_mant   = 0x80u | ((scale_mant << uint(7 - msb_bit)) & 0x7Fu);
     } else {
-        eff_exp   = int(sc_exp);
-        norm_mant = 0x80u | sc_mant;
+        eff_exp   = int(scale_exp);
+        norm_mant = 0x80u | scale_mant;
     }
 
-    // 62-bit acc.mag * 8-bit norm_mant -> <= 70-bit unsigned product (w2:w1:w0, w2 < 64)
-    uint lo_hi, lo_lo;
-    uint hi_hi, hi_lo;
-    umulExtended(acc.mag.x, norm_mant, lo_hi, lo_lo);
-    umulExtended(acc.mag.y, norm_mant, hi_hi, hi_lo);
+    // 62-bit acc.mag * 8-bit norm_mant -> <= 70-bit unsigned product (top_word:mid_word:low_lo, top_word < 64)
+    uint low_hi, low_lo;
+    uint high_hi, high_lo;
+    umulExtended(acc.mag.x, norm_mant, low_hi, low_lo);
+    umulExtended(acc.mag.y, norm_mant, high_hi, high_lo);
     uint carry_mid;
-    uint w1 = uaddCarry(hi_lo, lo_hi, carry_mid);
-    uint w2 = hi_hi + carry_mid;
+    uint mid_word = uaddCarry(high_lo, low_hi, carry_mid);
+    uint top_word = high_hi + carry_mid;
 
-    int out_exp2 = acc.exp2 + eff_exp - 134;
+    int  scale_shift_exp = eff_exp - 134;
+    int  out_exp2        = acc.exp2 + scale_shift_exp;
+    uint old_err_enc     = (acc.flags >> STICKY64_ERR_EXP_SHIFT) & STICKY64_EXP_MASK;
+    uint dirty_flag      = acc.flags & STICKY64_FLAG_DIRTY;
+    uint new_err_enc     = (old_err_enc == 0u || old_err_enc == 1023u)
+        ? old_err_enc
+        : sticky64_encode_exp(sticky64_decode_exp(old_err_enc) + scale_shift_exp + 8);
+
     uvec2 out_mag;
-    if (w2 != 0u) {
-        uint sh = uint(findMSB(w2)) + 3u; // w2 in [1..63] -> sh in [3..8]
-        uint rem_sh = 32u - sh;
-        uint dropped = lo_lo << rem_sh;
-        uint new_lo  = (lo_lo >> sh) | (w1 << rem_sh);
-        uint new_hi  = (w1 >> sh) | (w2 << rem_sh);
-        new_lo |= uint(dropped != 0u);
+    bool  dropped_nz = false;
+    if (top_word != 0u) {
+        uint shift_bits = uint(findMSB(top_word)) + 3u; // top_word in [1..63] -> shift_bits in [3..8]
+        uint rem_shift  = 32u - shift_bits;
+        uint dropped    = low_lo << rem_shift;
+        uint new_lo     = (low_lo >> shift_bits) | (mid_word << rem_shift);
+        uint new_hi     = (mid_word >> shift_bits) | (top_word << rem_shift);
+        dropped_nz = (dropped != 0u);
+        new_lo |= uint(dropped_nz);
         out_mag = uvec2(new_lo, new_hi);
-        out_exp2 += int(sh);
+        out_exp2 += int(shift_bits);
     } else {
-        out_mag = uvec2(lo_lo, w1);
+        out_mag = uvec2(low_lo, mid_word);
         int msb = u64_msb(out_mag);
         if (msb >= 62) {
-            uint ovf = uint(msb - 61);
-            out_mag = u64_shr_sticky(out_mag, ovf);
-            out_exp2 += int(ovf);
+            uint ovf_shift = uint(msb - 61);
+            out_mag = u64_shr_sticky_track(out_mag, ovf_shift, dropped_nz);
+            out_exp2 += int(ovf_shift);
         }
     }
+    if (dropped_nz) {
+        dirty_flag  = STICKY64_FLAG_DIRTY;
+        new_err_enc = max(new_err_enc, sticky64_encode_exp(out_exp2));
+    }
 
-    StickyAccI64 res;
-    res.mag   = out_mag;
-    res.exp2  = out_exp2;
-    res.flags = out_sign | STICKY64_FLAG_NONZERO;
-    return res;
+    StickyAccI64 scaled_acc;
+    scaled_acc.mag   = out_mag;
+    scaled_acc.exp2  = out_exp2;
+    scaled_acc.flags = out_sign | STICKY64_FLAG_NONZERO
+                     | dirty_flag
+                     | (new_err_enc << STICKY64_ERR_EXP_SHIFT);
+    return scaled_acc;
 }
+#endif // NEXTGEN_STICKY_I64_UVEC2_GLSL
+
+#ifdef NEXTGEN_EXACT_KULISCH_DYNAMIC_GLSL
+// Cold-path 8-bit escape mask alias sharing the canonical `int8_split_escape_mask8` primitive.
+uint int8_cold_esc_mask8(uint nib_word) {
+    return int8_split_escape_mask8(nib_word);
+}
+
+// Decode a raw 16-bit BF16 value into exact sign, integer significand, power-of-two exponent,
+// and non-finite classification (`0u` = finite, `1u` = +/-Inf, `2u` = NaN).
+void int8_decode_bf16_exact(
+    uint raw_bf16,
+    out uint sign_bit,
+    out uint sig_bits,
+    out int exp2_val,
+    out uint nonfinite_kind
+) {
+    sign_bit = (raw_bf16 >> 15u) & 1u;
+    uint raw_exp  = (raw_bf16 >> 7u) & 0xFFu;
+    uint raw_mant = raw_bf16 & 0x7Fu;
+    if (raw_exp == 0xFFu) {
+        sig_bits       = 0u;
+        exp2_val       = 0;
+        nonfinite_kind = (raw_mant != 0u) ? 2u : 1u;
+    } else if (raw_exp == 0u) {
+        sig_bits       = raw_mant;
+        exp2_val       = -133;
+        nonfinite_kind = 0u;
+    } else {
+        sig_bits       = 0x80u | raw_mant;
+        exp2_val       = int(raw_exp) - 134;
+        nonfinite_kind = 0u;
+    }
+}
+
+// Accumulate exact signed `weight_int8 * act_bf16 * row_scale` into the 640-bit LDS Kulisch
+// superaccumulator with exact IEEE-754 non-finite propagation (0 * +/-Inf -> NaN, +/-Inf * finite_nz -> +/-Inf).
+void int8_kulisch_add_scaled_bf16(
+    int weight_int8,
+    uint act_bf16,
+    uint scale_sign,
+    uint scale_sig,
+    int scale_exp2,
+    uint scale_nonfinite,
+    uint top_word
+) {
+    uint act_sign, act_sig, act_nonfinite;
+    int  act_exp2;
+    int8_decode_bf16_exact(act_bf16, act_sign, act_sig, act_exp2, act_nonfinite);
+    if (act_nonfinite == 2u || scale_nonfinite == 2u) {
+        atomicOr(s_kulisch_nonfin, 4u);
+        return;
+    }
+    if (act_nonfinite == 1u || scale_nonfinite == 1u) {
+        if (weight_int8 == 0
+            || (act_nonfinite == 0u && act_sig == 0u)
+            || (scale_nonfinite == 0u && scale_sig == 0u)) {
+            atomicOr(s_kulisch_nonfin, 4u);
+        } else {
+            uint prod_sign = uint(weight_int8 < 0) ^ act_sign ^ scale_sign;
+            atomicOr(s_kulisch_nonfin, (prod_sign != 0u) ? 2u : 1u);
+        }
+        return;
+    }
+    if (weight_int8 == 0 || act_sig == 0u || scale_sig == 0u) return;
+    int signed_prod = weight_int8 * int(act_sig * scale_sig);
+    if ((act_sign ^ scale_sign) != 0u) signed_prod = -signed_prod;
+    kulisch_add_i32_exp(signed_prod, act_exp2 + scale_exp2, top_word);
+}
+#endif // NEXTGEN_EXACT_KULISCH_DYNAMIC_GLSL
 
 #endif // NEXTGEN_INT8_SPLIT_DRAFT_COMMON_GLSL

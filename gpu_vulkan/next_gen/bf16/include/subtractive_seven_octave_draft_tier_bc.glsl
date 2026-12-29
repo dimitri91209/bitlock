@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Universal Vulkan 1.3+ Subgroup-Agnostic Tier B/C N = 1 Draft GEMV Body for Format 10
 //   (`SubtractiveSevenOctave`, S in {8, 16, 32, 64}, lx in {64, 128, 256}, 0 OpTypeFloat, 0 OpUDiv)
-//   Used by: gpu_vulkan/next_gen/bf16/gemv/gemv_bf16_draft_subtractive_seven_octave_sdot.comp (Tier B OpSDot)
-//            gpu_vulkan/next_gen/bf16/gemv/gemv_bf16_draft_subtractive_seven_octave_swar.comp (Tier C Core-1.3 SWAR)
+//   Used by: gpu_vulkan/next_gen/bf16/tier_b_sdot/gemv/gemv_bf16_draft_subtractive_seven_octave_sdot.comp (Tier B OpSDot)
+//            gpu_vulkan/next_gen/bf16/tier_c_core13/gemv/gemv_bf16_draft_subtractive_seven_octave_core13.comp (Tier C Core-1.3 ALU)
+//            gpu_vulkan/next_gen/bf16/tier_b_sdot/gemv/gemv_bf16_draft_subtractive_seven_octave_mode0_aligned_sdot.comp (S != 32 fallback)
+//            gpu_vulkan/next_gen/bf16/tier_b_sdot/gemv/gemv_bf16_draft_subtractive_seven_octave_multimode_ragged_sdot.comp (S != 32 fallback)
 //   Calls:   subtractive_seven_octave_abi.glsl, sticky_i64_uvec2.glsl,
 //            draft_bfp30_merge.glsl, subtractive_seven_octave_draft_common.glsl
 //   Proofs:  proofs/BitLock/NextGenSubtractiveRadix128.lean,
@@ -60,7 +62,7 @@ uint draft_tier_bc_read_unaligned_u32(uint base_word, uint start_bit, uint buf_l
     return (word_low >> bit_shift) | (word_high << (32u - bit_shift));
 }
 
-void main() {
+void run_bf16_draft_tier_bc() {
     uint row_tile_idx = gl_WorkGroupID.x;
     uint slice_idx    = gl_WorkGroupID.y;
     uint token_idx    = gl_WorkGroupID.z;

@@ -19,16 +19,8 @@ use std::path::Path;
 pub fn format_id_label(id: u32) -> String {
     match FormatId::from_u32(id) {
         Some(FormatId::Passthrough) => "Passthrough".to_string(),
-        Some(FormatId::Bf16ChainedPopcount12OctSplitDraft) => {
-            "Bf16ChainedPopcount12OctSplitDraft".to_string()
-        }
         Some(FormatId::Bf16ChainedPopcount12OctDirect) => "Bf16ChainedPopcount12OctDirect".to_string(),
-        Some(FormatId::Bf16ChainedPopcount20OctDirect) => "Bf16ChainedPopcount20OctDirect".to_string(),
-        Some(FormatId::Bf16Swar4Lane12OctDirect) => "Bf16Swar4Lane12OctDirect".to_string(),
-        Some(FormatId::Fp16ChainedPopcount10OctDirect) => "Fp16ChainedPopcount10OctDirect".to_string(),
-        Some(FormatId::Fp32ChainedPopcount11OctDirect) => "Fp32ChainedPopcount11OctDirect".to_string(),
         Some(FormatId::Int8Centered7BitSwarTile) => "Int8Centered7BitSwarTile".to_string(),
-        Some(FormatId::Fp8E4M3Modal2BitTile) => "Fp8E4M3Modal2BitTile".to_string(),
         Some(FormatId::Nvfp4E2M1Delta4Scales) => "Nvfp4E2M1Delta4Scales".to_string(),
         Some(FormatId::Bf16SubtractiveSevenOctave) => "Bf16SubtractiveSevenOctave".to_string(),
         Some(FormatId::Fp16SubtractiveFourOctave) => "Fp16SubtractiveFourOctave".to_string(),
@@ -43,6 +35,7 @@ pub(super) fn detect_quant_format(
     header_meta_list: &[serde_json::Map<String, Value>],
     has_bitlock_tensors: bool,
     native_dtype: NativeKvDtype,
+    hf_quant_dtypes: &[String],
 ) -> QuantFormatInfo {
     let mut format_ids_set: BTreeSet<u32> = BTreeSet::new();
     let mut has_nextgen = false;
@@ -125,9 +118,28 @@ pub(super) fn detect_quant_format(
         };
     }
 
+    let summary = if hf_quant_dtypes.is_empty() {
+        format!("Native {}", native_dtype.display_name())
+    } else {
+        let labels: Vec<String> = hf_quant_dtypes
+            .iter()
+            .map(|d| {
+                if d == "gptq_int4" {
+                    "INT4".to_string()
+                } else {
+                    d.to_ascii_uppercase()
+                }
+            })
+            .collect();
+        if labels.len() > 1 {
+            format!("{} (mixed)", labels.join(" + "))
+        } else {
+            labels[0].clone()
+        }
+    };
     QuantFormatInfo {
         kind: "native".to_string(),
-        summary: format!("Native {}", native_dtype.display_name()),
+        summary,
         format_ids: Vec::new(),
         format_names: Vec::new(),
         is_quantized: false,
@@ -394,12 +406,16 @@ pub(super) fn extract_native_effort_levels(
         return levels;
     }
 
-    // Parse quoted string lists in `<var> in [...]` / `<var> in (...)` inside chat template.
+    // Parse quoted string lists in `<var> [not ]in [...]` / `<var> [not ]in (...)` inside chat template.
     for needle in [
         "reasoning_effort in [",
         "reasoning_effort in (",
+        "reasoning_effort not in [",
+        "reasoning_effort not in (",
         "thinking_effort in [",
         "thinking_effort in (",
+        "thinking_effort not in [",
+        "thinking_effort not in (",
     ] {
         let mut rest = tpl_str;
         while let Some(pos) = rest.find(needle) {

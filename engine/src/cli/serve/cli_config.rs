@@ -34,6 +34,9 @@ pub struct ServeCliConfig {
     pub max_seq_len: Option<u32>,
     pub kv_dtype: String,
     pub backend: String,
+    /// Explicit `--compute-units <N|auto>` override (`None` = unspecified -> honor persisted prefs,
+    /// `Some(None)` = explicit `auto`, `Some(Some(n))` = explicit custom CU count).
+    pub compute_units: Option<Option<u32>>,
     pub ckpt_dir: PathBuf,
     pub max_slots: usize,
     pub min_tokens: usize,
@@ -55,6 +58,7 @@ impl Default for ServeCliConfig {
             max_seq_len: None,
             kv_dtype: "auto".to_string(),
             backend: "auto".to_string(),
+            compute_units: None,
             ckpt_dir: default_ckpt_dir(),
             max_slots: DEFAULT_MAX_SLOTS,
             min_tokens: DEFAULT_MIN_TOKENS,
@@ -85,6 +89,11 @@ pub fn parse_serve_args(args: &[String]) -> Result<Option<ServeCliConfig>, Strin
             i += 1;
             continue;
         }
+        if let Some(val) = arg.strip_prefix("--compute-units=") {
+            cfg.compute_units = Some(crate::common::hardware_specs::parse_compute_units_spec(val)?);
+            i += 1;
+            continue;
+        }
         match arg {
             "--serve" => {}
             "--config" => {
@@ -99,6 +108,12 @@ pub fn parse_serve_args(args: &[String]) -> Result<Option<ServeCliConfig>, Strin
                 }
                 if let Some(backend) = yaml_cfg.backend {
                     cfg.backend = backend.to_ascii_lowercase();
+                }
+                if let Some(ref cu_str) = yaml_cfg.compute_units {
+                    cfg.compute_units = Some(
+                        crate::common::hardware_specs::parse_compute_units_spec(cu_str)
+                            .map_err(|e| format!("{} in config YAML compute_units", e))?,
+                    );
                 }
                 if let Some(out_dir) = yaml_cfg.output {
                     let out_path = PathBuf::from(&out_dir);
@@ -158,6 +173,14 @@ pub fn parse_serve_args(args: &[String]) -> Result<Option<ServeCliConfig>, Strin
                     .get(i)
                     .ok_or("missing --backend value")?
                     .to_ascii_lowercase();
+            }
+            "--compute-units" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing --compute-units value (expected <N|auto>)")?;
+                cfg.compute_units =
+                    Some(crate::common::hardware_specs::parse_compute_units_spec(raw)?);
             }
             "--ckpt-dir" => {
                 i += 1;
@@ -331,5 +354,30 @@ mod tests {
         let args = vec!["--kv-dtype".to_string(), "fp8".to_string()];
         let err = parse_serve_args(&args).unwrap_err();
         assert!(err.contains("Roadmap #2"));
+    }
+
+    #[test]
+    fn parses_serve_compute_units_flags() {
+        let default_cfg = parse_serve_args(&[]).unwrap().unwrap();
+        assert_eq!(default_cfg.compute_units, None);
+
+        let custom_args = vec!["--compute-units".to_string(), "84".to_string()];
+        let custom_cfg = parse_serve_args(&custom_args).unwrap().unwrap();
+        assert_eq!(custom_cfg.compute_units, Some(Some(84)));
+
+        let eq_args = vec!["--compute-units=128".to_string()];
+        let eq_cfg = parse_serve_args(&eq_args).unwrap().unwrap();
+        assert_eq!(eq_cfg.compute_units, Some(Some(128)));
+
+        let auto_args = vec!["--compute-units=auto".to_string()];
+        let auto_cfg = parse_serve_args(&auto_args).unwrap().unwrap();
+        assert_eq!(auto_cfg.compute_units, Some(None));
+
+        let zero_args = vec!["--compute-units".to_string(), "0".to_string()];
+        let zero_cfg = parse_serve_args(&zero_args).unwrap().unwrap();
+        assert_eq!(zero_cfg.compute_units, Some(None));
+
+        let bad_args = vec!["--compute-units".to_string(), "99999".to_string()];
+        assert!(parse_serve_args(&bad_args).is_err());
     }
 }

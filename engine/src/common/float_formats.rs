@@ -370,7 +370,7 @@ pub fn f32_to_ue4m3_byte_exact(x: f32) -> u8 {
 /// Convert an unsigned `UE4M3` scale byte (`0x00..=0x7F`) into exact 16-bit brain-float (`BF16`) raw bits.
 ///
 /// Mathematical exactness: Normal `UE4M3` codes (`b >= 8`) shift exponent bias `7 -> 127` (`+120 = 0x3C00`
-/// after `<< 4`), subnormal codes `0..=7` use verified 8-entry register lookup tables (`b = 3 -> 0x3BC0 = 3 * 2^-9`),
+/// after `<< 4`), subnormal codes `0..=7` use pure-ALU in-register `u32` constant bit-shifts (`b = 3 -> 0x3BC0 = 3 * 2^-9`),
 /// and `0x7F` maps to quiet NaN `0x7FC0`.
 ///
 /// Used by: `ue4m3_to_f32` and hardware-matching `NVFP4` scale decoders.
@@ -383,14 +383,14 @@ pub const fn ue4m3_to_bf16_bits(b: u8) -> u16 {
     if b >= 8 {
         return ((b as u16) << 4) + 0x3C00;
     }
-    let (hi_lut, lo_lut) = if b < 4 {
+    let (hi_packed_bytes, lo_packed_bytes) = if b < 4 {
         (0x3B3B_3B00u32, 0xC080_0000u32)
     } else {
         (0x3C3C_3C3Cu32, 0x6040_2000u32)
     };
     let sh = 8 * ((b & 3) as u32);
-    let hi = ((hi_lut >> sh) & 0xFF) as u16;
-    let lo = ((lo_lut >> sh) & 0xFF) as u16;
+    let hi = ((hi_packed_bytes >> sh) & 0xFF) as u16;
+    let lo = ((lo_packed_bytes >> sh) & 0xFF) as u16;
     (hi << 8) | lo
 }
 

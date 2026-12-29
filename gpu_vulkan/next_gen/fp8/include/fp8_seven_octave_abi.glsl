@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Dedicated Vulkan 1.3+ / SPIR-V 1.6 ABI Header for Format 12 (Fp8E4M3SevenOctaveSplitDraft)
+// Dedicated Vulkan 1.3+ / SPIR-V 1.6 ABI Header for Format 14 (Fp8E4M3SevenOctaveSplitDraft)
 //   Used by: gpu_vulkan/next_gen/fp8/{stage_a,gemv,gemm}/*.comp
 //   Calls:   common_abi.glsl, sticky_i64_uvec2.glsl
 //   Proofs:  proofs/BitLock/NextGenFp8SevenOctaveSpec.lean
@@ -16,7 +16,7 @@
 #define NEXTGEN_CUSTOM_PUSH_CONSTANT_BLOCK
 #include "common_abi.glsl"
 
-// Dedicated 112 B (28 x u32) Push Constants for FormatId::Fp8E4M3SevenOctaveSplitDraft (12).
+// Dedicated 112 B (28 x u32) Push Constants for FormatId::Fp8E4M3SevenOctaveSplitDraft (14).
 layout(push_constant) uniform Fp8SevenOctavePushConstants {
     // +0..+12
     uint M;

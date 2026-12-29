@@ -98,7 +98,6 @@ void run_tile_dot_and_merge_tier_bc(
         uint act_flags    = activation_buf.data[tok_blk_base + ACT_OFF_HDR_U32 + 1u];
         if ((act_flags & ACT_FLAG_IS_ALL_ZERO) != 0u) continue;
 
-        int  act_block_exp2  = int(activation_buf.data[tok_blk_base + ACT_OFF_HDR_U32 + 0u]);
         uint deep_pair_mask  = activation_buf.data[tok_blk_base + SUBTRACTIVE_ACT_OFF_DEEP_PAIR_MASK_U32];
 
         bool is_pair0          = true;
@@ -185,27 +184,22 @@ void run_tile_dot_and_merge_tier_bc(
             int sum_ll = (ll0 << 7) + ll1;
             int sum_hl = ((hh0 + ll0 - dd0) << 7) + (hh1 + ll1 - dd1);
 
+            bool do_merge_tile = false;
+            uint merge_row     = 0u;
+            int  merge_hh      = 0;
+            int  merge_ll      = 0;
+            int  merge_hl      = 0;
             if (threads_per_row == SPEC_SG_SIZE) {
                 // Exact 1-subgroup-per-row reduction (0 shared_red LDS, 0 reduction barrier, 0 shuffle cap).
                 sum_hh = subgroupAdd(sum_hh);
                 sum_ll = subgroupAdd(sum_ll);
                 sum_hl = subgroupAdd(sum_hl);
                 if (col_worker == 0u && row_local < row_limit) {
-                    uint row_anchor_u8 = shared_anchors[row_local];
-                    if (row_anchor_u8 != 255u && ((sum_hh | sum_ll | sum_hl) != 0)) {
-                        uvec2 total_s64 = s64_add(
-                            s64_add(s64_shl_small(s64_from_i32(sum_hh), 14u), s64_from_i32(sum_ll)),
-                            s64_shl_small(s64_from_i32(sum_hl), 7u)
-                        );
-                        if ((total_s64.x | total_s64.y) != 0u) {
-                            int term_exp2 = int(row_anchor_u8) + act_block_exp2 + base_exp_shift
-                                          - (is_pair0 ? 0 : int(cur_pair_idx * 14u));
-                            StickyAccI64 term_acc = sticky_i64_from_s64_lt48(total_s64, term_exp2);
-                            uint acc_slot         = (tok_local << 4u) + row_local;
-                            StickyAccI64 prev_acc = sticky_i64_unpack_uvec4(shared_acc[acc_slot]);
-                            shared_acc[acc_slot]  = sticky_i64_pack_uvec4(sticky_merge_i64(prev_acc, term_acc));
-                        }
-                    }
+                    do_merge_tile = true;
+                    merge_row     = row_local;
+                    merge_hh      = sum_hh;
+                    merge_ll      = sum_ll;
+                    merge_hl      = sum_hl;
                 }
             } else {
                 uint red_slot = (row_local << 4u) + col_worker;
@@ -215,31 +209,31 @@ void run_tile_dot_and_merge_tier_bc(
                 barrier();
 
                 if (tid < 16u && tid < row_limit) {
-                    uint row_anchor_u8 = shared_anchors[tid];
-                    if (row_anchor_u8 != 255u) {
-                        int  acc_hh_r = 0;
-                        int  acc_ll_r = 0;
-                        int  acc_hl_r = 0;
-                        uint row_base = tid << 4u;
-                        [[dont_unroll]] for (uint c_idx = 0u; c_idx < threads_per_row; ++c_idx) {
-                            acc_hh_r += shared_red[row_base + c_idx];
-                            acc_ll_r += shared_red[256u + row_base + c_idx];
-                            acc_hl_r += shared_red[512u + row_base + c_idx];
-                        }
-                        if ((acc_hh_r | acc_ll_r | acc_hl_r) != 0) {
-                            uvec2 total_s64 = s64_add(
-                                s64_add(s64_shl_small(s64_from_i32(acc_hh_r), 14u), s64_from_i32(acc_ll_r)),
-                                s64_shl_small(s64_from_i32(acc_hl_r), 7u)
-                            );
-                            if ((total_s64.x | total_s64.y) != 0u) {
-                                int term_exp2 = int(row_anchor_u8) + act_block_exp2 + base_exp_shift
-                                              - (is_pair0 ? 0 : int(cur_pair_idx * 14u));
-                                StickyAccI64 term_acc = sticky_i64_from_s64_lt48(total_s64, term_exp2);
-                                uint acc_slot         = (tok_local << 4u) + tid;
-                                StickyAccI64 prev_acc = sticky_i64_unpack_uvec4(shared_acc[acc_slot]);
-                                shared_acc[acc_slot]  = sticky_i64_pack_uvec4(sticky_merge_i64(prev_acc, term_acc));
-                            }
-                        }
+                    uint row_base = tid << 4u;
+                    [[dont_unroll]] for (uint c_idx = 0u; c_idx < threads_per_row; ++c_idx) {
+                        merge_hh += shared_red[row_base + c_idx];
+                        merge_ll += shared_red[256u + row_base + c_idx];
+                        merge_hl += shared_red[512u + row_base + c_idx];
+                    }
+                    do_merge_tile = true;
+                    merge_row     = tid;
+                }
+            }
+            if (do_merge_tile) {
+                uint row_anchor_u8 = shared_anchors[merge_row];
+                if (row_anchor_u8 != 255u && ((merge_hh | merge_ll | merge_hl) != 0)) {
+                    uvec2 total_s64 = s64_add(
+                        s64_add(s64_shl_small(s64_from_i32(merge_hh), 14u), s64_from_i32(merge_ll)),
+                        s64_shl_small(s64_from_i32(merge_hl), 7u)
+                    );
+                    if ((total_s64.x | total_s64.y) != 0u) {
+                        int act_block_exp2 = int(activation_buf.data[tok_blk_base + ACT_OFF_HDR_U32 + 0u]);
+                        int term_exp2 = int(row_anchor_u8) + act_block_exp2 + base_exp_shift
+                                      - (is_pair0 ? 0 : int(cur_pair_idx * 14u));
+                        StickyAccI64 term_acc = sticky_i64_from_s64_lt48(total_s64, term_exp2);
+                        uint acc_slot         = (tok_local << 4u) + merge_row;
+                        StickyAccI64 prev_acc = sticky_i64_unpack_uvec4(shared_acc[acc_slot]);
+                        shared_acc[acc_slot]  = sticky_i64_pack_uvec4(sticky_merge_i64(prev_acc, term_acc));
                     }
                 }
             }

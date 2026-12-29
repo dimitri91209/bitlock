@@ -11,10 +11,9 @@
 
 use crate::next_gen_runtime::abi::{
     Buffer1Header, Buffer2Header, FormatId, BUFFER1_MAGIC_U32, BUFFER2_MAGIC_U32,
-    BUF1_FLAG_BITNEST_1R, BUF1_FLAG_BUF2_HAS_TAIL_CSR, BUF1_FLAG_FITS_STICKY_I32,
-    BUF1_FLAG_HAS_DEEP_BANDS, BUF1_FLAG_HAS_FUNNEL_NORMS, BUF1_FLAG_HAS_NONFINITE,
-    BUF1_FLAG_HAS_NON_PRIMARY_MODES, BUF1_FLAG_HAS_ROW_CSR, BUF1_FLAG_IS_MOE_3D,
-    BUF1_FLAG_RAGGED_ZERO_PAD, WORD_OFFSET_ABSENT,
+    BUF1_FLAG_FITS_STICKY_I32, BUF1_FLAG_HAS_DEEP_BANDS, BUF1_FLAG_HAS_FUNNEL_NORMS,
+    BUF1_FLAG_HAS_NONFINITE, BUF1_FLAG_HAS_NON_PRIMARY_MODES, BUF1_FLAG_HAS_ROW_CSR,
+    BUF1_FLAG_IS_MOE_3D, BUF1_FLAG_RAGGED_ZERO_PAD, WORD_OFFSET_ABSENT,
 };
 
 /// Check whether `>= 2` sibling `Buffer1Header`s satisfy the exact Lean-proved row-stacking
@@ -48,7 +47,6 @@ pub fn can_row_stack_headers(headers: &[Buffer1Header]) -> bool {
     }
     let layout_mask = !(BUF1_FLAG_FITS_STICKY_I32
         | BUF1_FLAG_HAS_ROW_CSR
-        | BUF1_FLAG_BUF2_HAS_TAIL_CSR
         | BUF1_FLAG_HAS_DEEP_BANDS);
     let layout0 = h0.flags & layout_mask;
     let mut sum_m: u32 = h0.orig_m;
@@ -216,29 +214,18 @@ pub fn stack_sibling_weight_buffers(
 
     let is_subtractive_seven_octave =
         h0.is_subtractive_seven_octave() || h0.is_fp16_subtractive_four_octave();
-    let any_buf2_tail_csr = !is_subtractive_seven_octave
-        && has_b2
-        && b2_list
-            .iter()
-            .any(|opt| opt.as_ref().is_some_and(|(header2, _)| header2.has_tail_csr()));
     let any_deep_bands = is_subtractive_seven_octave
         && has_b2
         && b2_list
             .iter()
             .any(|opt| opt.as_ref().is_some_and(|(header2, _)| header2.has_deep_bands()));
     let mut flags = h0.flags
-        & !(BUF1_FLAG_FITS_STICKY_I32
-            | BUF1_FLAG_HAS_ROW_CSR
-            | BUF1_FLAG_BUF2_HAS_TAIL_CSR
-            | BUF1_FLAG_HAS_DEEP_BANDS);
+        & !(BUF1_FLAG_FITS_STICKY_I32 | BUF1_FLAG_HAS_ROW_CSR | BUF1_FLAG_HAS_DEEP_BANDS);
     if fits_sticky_i32 {
         flags |= BUF1_FLAG_FITS_STICKY_I32;
     }
     if total_csr_entries > 0 {
         flags |= BUF1_FLAG_HAS_ROW_CSR;
-    }
-    if any_buf2_tail_csr {
-        flags |= BUF1_FLAG_BUF2_HAS_TAIL_CSR;
     }
     if any_deep_bands {
         flags |= BUF1_FLAG_HAS_DEEP_BANDS;
@@ -304,19 +291,7 @@ pub fn stack_sibling_weight_buffers(
         }
         stacked_tile_off2.push(data2_base);
 
-        // Merge optional `Buffer 2` `Tail-CSR`:
-        // - `BitNest-1R` (`BUF1_FLAG_BITNEST_1R`): `16b` tile-local `Tail-CSR` where `word[4]` is
-        //   `tail16_row_ptr_word_off` (`M + 1` u16-entry indices), `word[5]` is overloaded as
-        //   `tail16_blk_cnt_word_off` (`M * ceil(num_blk64 / 8)` u32s), followed immediately by
-        //   packed `tail16_entries_u16` (`2 x u16` per `u32`).
-        // - Legacy Mode-A (`e84e768`): chunked `32b` `Tail-CSR` (`M * csr_chunk_count + 1` rowptr + u32 entries).
-        let is_bitnest_1r = (h0.flags & BUF1_FLAG_BITNEST_1R) != 0;
-        let any_tail_csr = !is_subtractive_seven_octave
-            && b2_list
-                .iter()
-                .any(|opt| opt.as_ref().is_some_and(|(header2, _)| header2.has_tail_csr()));
         let mut stacked_tail_csr_rowptr: Vec<u32> = Vec::new();
-        let mut stacked_tail16_blk_cnt: Vec<u32> = Vec::new();
         let mut stacked_tail_csr_entries: Vec<u32> = Vec::new();
         let mut tail_csr_base: u32 = 0;
         if any_deep_bands {
@@ -380,98 +355,6 @@ pub fn stack_sibling_weight_buffers(
                 }
             }
             tail_csr_base = groups_rel_cursor.max(1);
-        } else if any_tail_csr && is_bitnest_1r {
-            let num_blk64 = h0.orig_k.div_ceil(64).max(1) as usize;
-            let blk_cnt_words_per_row = num_blk64.div_ceil(8);
-            stacked_tail_csr_rowptr.reserve(total_m as usize + 1);
-            stacked_tail16_blk_cnt.reserve((total_m as usize) * blk_cnt_words_per_row);
-            let mut stacked_tail16_u16: Vec<u16> = Vec::new();
-            for (idx, (header1, buf2_opt)) in hdr1s.iter().zip(b2_list.iter()).enumerate() {
-                let (header2, words2) = buf2_opt.as_ref().unwrap();
-                let sibling_rows = header1.orig_m as usize;
-                let sibling_blk_cnt_words = sibling_rows * blk_cnt_words_per_row;
-                if header2.has_tail_csr() {
-                    let rowptr_base = header2.tail_csr_rowptr_word_off as usize;
-                    let blk_cnt_base = header2.tail_csr_entries_word_off as usize;
-                    let entries_base = blk_cnt_base + sibling_blk_cnt_words;
-                    if rowptr_base + sibling_rows + 1 > words2.len()
-                        || entries_base > words2.len()
-                    {
-                        return Err(format!(
-                            "sibling {idx} BitNest-1R Tail-CSR rowptr/blk_cnt exceeds buffer bounds"
-                        ));
-                    }
-                    let sibling_u16_count = words2[rowptr_base + sibling_rows] as usize;
-                    let sibling_entry_words = sibling_u16_count.div_ceil(2);
-                    if entries_base + sibling_entry_words > words2.len() {
-                        return Err(format!(
-                            "sibling {idx} BitNest-1R Tail-CSR entries exceed buffer bounds"
-                        ));
-                    }
-                    for &rowptr_val in &words2[rowptr_base..rowptr_base + sibling_rows] {
-                        let shifted = rowptr_val
-                            .checked_add(tail_csr_base)
-                            .ok_or_else(|| "stacked tail16_row_ptr u32 overflow".to_string())?;
-                        stacked_tail_csr_rowptr.push(shifted);
-                    }
-                    stacked_tail16_blk_cnt
-                        .extend_from_slice(&words2[blk_cnt_base..blk_cnt_base + sibling_blk_cnt_words]);
-                    for entry_idx in 0..sibling_u16_count {
-                        let packed_word = words2[entries_base + (entry_idx >> 1)];
-                        let entry_u16 = ((packed_word >> ((entry_idx & 1) * 16)) & 0xFFFF) as u16;
-                        stacked_tail16_u16.push(entry_u16);
-                    }
-                    tail_csr_base = tail_csr_base
-                        .checked_add(sibling_u16_count as u32)
-                        .ok_or_else(|| "stacked tail16_entries u16 count overflow".to_string())?;
-                } else {
-                    stacked_tail_csr_rowptr
-                        .resize(stacked_tail_csr_rowptr.len() + sibling_rows, tail_csr_base);
-                    stacked_tail16_blk_cnt
-                        .resize(stacked_tail16_blk_cnt.len() + sibling_blk_cnt_words, 0u32);
-                }
-            }
-            stacked_tail_csr_rowptr.push(tail_csr_base);
-            let packed_words = stacked_tail16_u16.len().div_ceil(2);
-            stacked_tail_csr_entries.reserve(packed_words);
-            for pair in stacked_tail16_u16.chunks(2) {
-                let lo = pair[0] as u32;
-                let hi = if pair.len() > 1 { pair[1] as u32 } else { 0u32 };
-                stacked_tail_csr_entries.push(lo | (hi << 16));
-            }
-        } else if any_tail_csr {
-            let chunk_count = h0.csr_chunk_count as usize;
-            stacked_tail_csr_rowptr.reserve((total_m as usize) * chunk_count + 1);
-            for (idx, (header1, buf2_opt)) in hdr1s.iter().zip(b2_list.iter()).enumerate() {
-                let (header2, words2) = buf2_opt.as_ref().unwrap();
-                let rowptr_count = (header1.orig_m as usize) * chunk_count;
-                if header2.has_tail_csr() {
-                    let rowptr_base = header2.tail_csr_rowptr_word_off as usize;
-                    let entries_base = header2.tail_csr_entries_word_off as usize;
-                    if rowptr_base + rowptr_count + 1 > words2.len() {
-                        return Err(format!("sibling {idx} Tail-CSR rowptr exceeds buffer bounds"));
-                    }
-                    let sibling_tail_entries = words2[rowptr_base + rowptr_count] as usize;
-                    if entries_base + sibling_tail_entries > words2.len() {
-                        return Err(format!("sibling {idx} Tail-CSR entries exceed buffer bounds"));
-                    }
-                    for &rowptr_val in &words2[rowptr_base..rowptr_base + rowptr_count] {
-                        let shifted = rowptr_val
-                            .checked_add(tail_csr_base)
-                            .ok_or_else(|| "stacked tail_csr_rowptr u32 overflow".to_string())?;
-                        stacked_tail_csr_rowptr.push(shifted);
-                    }
-                    stacked_tail_csr_entries
-                        .extend_from_slice(&words2[entries_base..entries_base + sibling_tail_entries]);
-                    tail_csr_base = tail_csr_base
-                        .checked_add(sibling_tail_entries as u32)
-                        .ok_or_else(|| "stacked tail_csr_entries count overflow".to_string())?;
-                } else {
-                    stacked_tail_csr_rowptr
-                        .resize(stacked_tail_csr_rowptr.len() + rowptr_count, tail_csr_base);
-                }
-            }
-            stacked_tail_csr_rowptr.push(tail_csr_base);
         }
 
         let hdr2_words = core::mem::size_of::<Buffer2Header>() / 4;
@@ -482,12 +365,10 @@ pub fn stack_sibling_weight_buffers(
             let rowptr_off = buf2_cursor_words;
             buf2_cursor_words += stacked_tail_csr_rowptr.len() as u32;
             let second_off = buf2_cursor_words;
-            buf2_cursor_words += stacked_tail16_blk_cnt.len() as u32;
             buf2_cursor_words += stacked_tail_csr_entries.len() as u32;
             (rowptr_off, second_off)
         } else {
             stacked_tail_csr_rowptr.clear();
-            stacked_tail16_blk_cnt.clear();
             stacked_tail_csr_entries.clear();
             (WORD_OFFSET_ABSENT, WORD_OFFSET_ABSENT)
         };
@@ -504,7 +385,6 @@ pub fn stack_sibling_weight_buffers(
         buf2_bytes.extend_from_slice(bytemuck::cast_slice(&stacked_tile_off2));
         buf2_bytes.extend_from_slice(bytemuck::cast_slice(&stacked_tiles_data2));
         buf2_bytes.extend_from_slice(bytemuck::cast_slice(&stacked_tail_csr_rowptr));
-        buf2_bytes.extend_from_slice(bytemuck::cast_slice(&stacked_tail16_blk_cnt));
         buf2_bytes.extend_from_slice(bytemuck::cast_slice(&stacked_tail_csr_entries));
         buf2_bytes.extend_from_slice(&0u32.to_le_bytes()); // buffer-end sentinel word 0
         buf2_bytes.extend_from_slice(&0u32.to_le_bytes()); // buffer-end sentinel word 1 (+8 B guard)
@@ -515,98 +395,4 @@ pub fn stack_sibling_weight_buffers(
     };
 
     Ok((stacked_hdr1, buf1_bytes, stacked_b2))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::next_gen_runtime::abi::{BUF1_FLAG_BUF2_HAS_TAIL_CSR, BUF1_FLAG_USE_SWAR_4LANE};
-
-    #[test]
-    fn test_stack_sibling_weight_buffers_merges_buf2_tail_csr() {
-        let make_sibling = |tail_entries_row0: &[u32]| -> (Vec<u8>, Vec<u8>) {
-            let hdr1_words = (core::mem::size_of::<Buffer1Header>() / 4) as u32;
-            let header1 = Buffer1Header {
-                magic_u32: BUFFER1_MAGIC_U32,
-                format_id: FormatId::Bf16ChainedPopcount12OctSplitDraft as u32,
-                flags: BUF1_FLAG_USE_SWAR_4LANE | BUF1_FLAG_BUF2_HAS_TAIL_CSR,
-                orig_m: 16,
-                orig_k: 64,
-                num_experts: 1,
-                tile_off_word_off: hdr1_words,
-                tiles_data_word_off: hdr1_words + 2,
-                csr_rowptr_word_off: WORD_OFFSET_ABSENT,
-                csr_entries_word_off: WORD_OFFSET_ABSENT,
-                expert_desc_word_off: WORD_OFFSET_ABSENT,
-                funnel_norms_word_off: WORD_OFFSET_ABSENT,
-                csr_chunk_count: 1,
-                n_csr_entries: 0,
-                total_tiles: 1,
-                reserved_zero: 0,
-            };
-            let mut buf1_bytes = Vec::new();
-            buf1_bytes.extend_from_slice(bytemuck::bytes_of(&header1));
-            buf1_bytes.extend_from_slice(bytemuck::cast_slice(&[0u32, 1u32, 0xCAFE_BABEu32, 0u32]));
-
-            let hdr2_words = (core::mem::size_of::<Buffer2Header>() / 4) as u32;
-            let tile_off2 = [0u32, 1u32];
-            let tiles_data2 = [0x1234_5678u32];
-            let b2_to_off = hdr2_words;
-            let b2_td_off = b2_to_off + tile_off2.len() as u32;
-            let mut tail_rowptr = vec![0u32; 17];
-            for slot in &mut tail_rowptr[1..] {
-                *slot = tail_entries_row0.len() as u32;
-            }
-            let (tail_rp_off, tail_ent_off) = if tail_entries_row0.is_empty() {
-                (WORD_OFFSET_ABSENT, WORD_OFFSET_ABSENT)
-            } else {
-                let rowptr_off = b2_td_off + tiles_data2.len() as u32;
-                let entries_off = rowptr_off + tail_rowptr.len() as u32;
-                (rowptr_off, entries_off)
-            };
-            let header2 = Buffer2Header {
-                magic_u32: BUFFER2_MAGIC_U32,
-                format_id: FormatId::Bf16ChainedPopcount12OctSplitDraft as u32,
-                tile_off_word_off: b2_to_off,
-                tiles_data_word_off: b2_td_off,
-                tail_csr_rowptr_word_off: tail_rp_off,
-                tail_csr_entries_word_off: tail_ent_off,
-            };
-            let mut buf2_bytes = Vec::new();
-            buf2_bytes.extend_from_slice(bytemuck::bytes_of(&header2));
-            buf2_bytes.extend_from_slice(bytemuck::cast_slice(&tile_off2));
-            buf2_bytes.extend_from_slice(bytemuck::cast_slice(&tiles_data2));
-            if !tail_entries_row0.is_empty() {
-                buf2_bytes.extend_from_slice(bytemuck::cast_slice(&tail_rowptr));
-                buf2_bytes.extend_from_slice(bytemuck::cast_slice(tail_entries_row0));
-            }
-            buf2_bytes.extend_from_slice(&0u32.to_le_bytes());
-            (buf1_bytes, buf2_bytes)
-        };
-
-        let (sib0_b1, sib0_b2) = make_sibling(&[0x0001_3F80u32, 0x0002_BF80u32]);
-        let (sib1_b1, sib1_b2) = make_sibling(&[0x0005_4000u32]);
-        let (stacked_h1, _stacked_b1, stacked_b2_opt) = stack_sibling_weight_buffers(&[
-            (sib0_b1.as_slice(), Some(sib0_b2.as_slice())),
-            (sib1_b1.as_slice(), Some(sib1_b2.as_slice())),
-        ])
-        .expect("stack siblings with Buffer 2 Tail-CSR");
-        assert_eq!(stacked_h1.orig_m, 32);
-        assert_ne!(stacked_h1.flags & BUF1_FLAG_BUF2_HAS_TAIL_CSR, 0);
-        let (stacked_h2, stacked_b2_bytes) = stacked_b2_opt.expect("stacked buf2 present");
-        assert_eq!(stacked_h2.tile_off_word_off, 6);
-        assert!(stacked_h2.has_tail_csr());
-        let words2: &[u32] = bytemuck::cast_slice(&stacked_b2_bytes);
-        let rowptr_start = stacked_h2.tail_csr_rowptr_word_off as usize;
-        let entries_start = stacked_h2.tail_csr_entries_word_off as usize;
-        assert_eq!(words2[rowptr_start], 0);
-        assert_eq!(words2[rowptr_start + 1], 2);
-        assert_eq!(words2[rowptr_start + 16], 2);
-        assert_eq!(words2[rowptr_start + 17], 3);
-        assert_eq!(words2[rowptr_start + 32], 3);
-        assert_eq!(
-            &words2[entries_start..entries_start + 3],
-            &[0x0001_3F80u32, 0x0002_BF80u32, 0x0005_4000u32]
-        );
-    }
 }

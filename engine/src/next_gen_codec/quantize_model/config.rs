@@ -12,13 +12,9 @@ use crate::next_gen_codec::roofline_gate::RooflineProfile;
 use serde_json::Value;
 use std::path::Path;
 
-/// Quantization mode for dense BF16 linear projections.
+/// Quantization mode for dense BF16/FP16/FP32 linear projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeculativeMode {
-    /// Mode A (`Format 1`): two-buffer Split-Draft on dense hidden layers (`6.51-6.60 bpw` Draft).
-    ModeASplitDraft,
-    /// Mode B (`Format 2`): single-buffer Direct on all layers.
-    ModeBDirect,
     /// Universal strict `3`-pass Same-Sign Subtractive Radix-`128` (`Format 10`):
     /// zero `Passthrough` on `2D`/`3D` `BF16` matrices, zero `Tail16`, zero finite scalar `Row-CSR`.
     SubtractiveSevenOctave,
@@ -32,8 +28,6 @@ pub enum SpeculativeMode {
 impl SpeculativeMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ModeASplitDraft => "mode_a_split_draft",
-            Self::ModeBDirect => "mode_b_direct",
             Self::SubtractiveSevenOctave => "subtractive_seven_octave",
             Self::SubtractiveFourOctave => "subtractive_four_octave",
             Self::SevenOctaveSplitDraftFp32 => "seven_octave_split_draft_fp32",

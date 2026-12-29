@@ -162,17 +162,31 @@ void decode_fp16_subtractive_half_tile_to_lds_impl(
         shared_pool[wave_high_lds_base + lds_base + 3u] = fp16_decode_high_quad_no_escape(quotient_hi >> 16u,    residual_hi >> 16u,    sign_bits16 >> 12u);
 
         if (total_esc_bits != 0u) {
-            uint escape_bit = esc_bit_cursor + (exclusive_counts >> 20u);
-            esc_bit_cursor += total_esc_bits;
+            uint escape_bit    = esc_bit_cursor + (exclusive_counts >> 20u);
+            uint rel_esc       = (esc_bit_cursor & 31u) + (exclusive_counts >> 20u);
+            bool esc_in_wave   = (((esc_bit_cursor & 31u) + total_esc_bits) <= 992u);
+            uint preload_esc   = esc_in_wave
+                ? primary_weight_buf.data[min(esc_base + (esc_bit_cursor >> 5u) + lane_idx, buf1_last_word)]
+                : 0u;
+            uint w_esc         = min(rel_esc >> 5u, 30u);
+            // Uniform subgroupShuffle across ALL 32 active lanes BEFORE divergent `if (esc_nib_all != 0u)`.
+            uint esc_shuf_lo   = subgroupShuffle(preload_esc, w_esc);
+            uint esc_shuf_hi   = subgroupShuffle(preload_esc, w_esc + 1u);
+            esc_bit_cursor    += total_esc_bits;
             if (esc_nib_all != 0u) {
                 uint lane_esc_mask16 = collapse_eight_nibble_escape_raw(esc_nib_all & 0x11111111u)
                                      | (collapse_eight_nibble_escape_raw((esc_nib_all >> 1u) & 0x11111111u) << 8u);
-                uint escape_word = esc_base + (escape_bit >> 5u);
-                uint bits_escape = fp16_extract_unaligned_u32_window(
-                    primary_weight_buf.data[min(escape_word, buf1_last_word)],
-                    primary_weight_buf.data[min(escape_word + 1u, buf1_last_word)],
-                    escape_bit & 31u
-                );
+                uint bits_escape;
+                if (esc_in_wave) {
+                    bits_escape = fp16_extract_unaligned_u32_window(esc_shuf_lo, esc_shuf_hi, rel_esc & 31u);
+                } else {
+                    uint escape_word = esc_base + (escape_bit >> 5u);
+                    bits_escape = fp16_extract_unaligned_u32_window(
+                        primary_weight_buf.data[min(escape_word, buf1_last_word)],
+                        primary_weight_buf.data[min(escape_word + 1u, buf1_last_word)],
+                        escape_bit & 31u
+                    );
+                }
                 uint escape_slots_rem = 6u;
                 uint rem_esc = lane_esc_mask16;
                 [[dont_unroll]] while (rem_esc != 0u) {
@@ -231,20 +245,30 @@ void decode_fp16_subtractive_half_tile_to_lds_impl(
         }
         uint keep_bits16 = is_dual_mode ? ((dense_band_idx == 0u) ? (~band_sel_16 & 0xFFFFu) : band_sel_16) : 0xFFFFu;
 
-        // Rolled 4-quad Phase B (minimum VGPRs & ISA)
-        bool has_b1 = (total_b1_bits != 0u);
-        bool has_b0 = (total_b0_bits != 0u);
-        [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint res16 = (((q < 2u) ? res_b_lo : res_b_hi) >> ((q & 1u) << 4u)) & 0xFFFFu;
-            uint p43_b = (pair43_word >> (q << 3u)) & 0xFFu;
-            uint q_sh4 = q << 2u;
-            uint q_off = lds_base + q;
+        // 2x-unrolled Phase B (2 pairs of 2 quads -> halves loop branches/muxes while keeping Pre-Sched VGPRs <= 72)
+        bool has_bit1_stream = (total_b1_bits != 0u);
+        bool has_bit0_stream = (total_b0_bits != 0u);
+        [[dont_unroll]] for (uint q_pair = 0u; q_pair < 2u; ++q_pair) {
+            uint res_w  = (q_pair == 0u) ? res_b_lo : res_b_hi;
+            uint q_base = q_pair << 1u;
+            uint sh4_0  = q_pair << 3u;
+            uint sh4_1  = sh4_0 + 4u;
+            uint off0   = lds_base + q_base;
             fp16_decode_low_diff_quad(
-                res16, p43_b, (bit2_bits16 >> q_sh4) & 0xFu, (sign_bits16 >> q_sh4) & 0xFu,
-                (packed_b10_masks >> q_sh4) & 0xFu, (packed_b10_masks >> (16u + q_sh4)) & 0xFu,
-                expand_bytes01_to_ff(spread_nibble_to_bytes01((keep_bits16 >> q_sh4) & 0xFu)), is_dual_mode,
-                wave_high_lds_base + q_off, wave_low_lds_base + q_off, wave_diff_lds_base + q_off,
-                has_b1, has_b0, write_diff, bits_bit1, bits_bit0
+                res_w & 0xFFFFu, (pair43_word >> (q_pair << 4u)) & 0xFFu,
+                (bit2_bits16 >> sh4_0) & 0xFu, (sign_bits16 >> sh4_0) & 0xFu,
+                (packed_b10_masks >> sh4_0) & 0xFu, (packed_b10_masks >> (16u + sh4_0)) & 0xFu,
+                expand_bytes01_to_ff(spread_nibble_to_bytes01((keep_bits16 >> sh4_0) & 0xFu)), is_dual_mode,
+                wave_high_lds_base + off0, wave_low_lds_base + off0, wave_diff_lds_base + off0,
+                has_bit1_stream, has_bit0_stream, write_diff, bits_bit1, bits_bit0
+            );
+            fp16_decode_low_diff_quad(
+                res_w >> 16u, (pair43_word >> ((q_pair << 4u) + 8u)) & 0xFFu,
+                (bit2_bits16 >> sh4_1) & 0xFu, (sign_bits16 >> sh4_1) & 0xFu,
+                (packed_b10_masks >> sh4_1) & 0xFu, (packed_b10_masks >> (16u + sh4_1)) & 0xFu,
+                expand_bytes01_to_ff(spread_nibble_to_bytes01((keep_bits16 >> sh4_1) & 0xFu)), is_dual_mode,
+                wave_high_lds_base + off0 + 1u, wave_low_lds_base + off0 + 1u, wave_diff_lds_base + off0 + 1u,
+                has_bit1_stream, has_bit0_stream, write_diff, bits_bit1, bits_bit0
             );
         }
         return;

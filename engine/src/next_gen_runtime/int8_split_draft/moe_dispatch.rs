@@ -4,25 +4,28 @@
 //! `FormatId::Int8Centered7BitSwarTile = 7` (Split-Draft `W8A8 INT8`,
 //! `engine/src/next_gen_runtime/int8_split_draft/moe_dispatch.rs`).
 //!
-//! Reuses shared `moe_group_routes_bf16` (`cap4`) and BF16 Stage A
-//! (`act_preslice_subtractive_seven_octave` with `ACT_LAYOUT_MODE_MOE_PER_TOKEN`),
-//! dispatching `Tier A` (`moe_gemm_3d_int8_split_draft_dual_window_coop`), `Tier B/C`
-//! (`moe_gemm_3d_int8_split_draft_{sdot,swar}`), or Wave32 1-dispatch exact `N = 1`
-//! (`moe_gemv_3d_int8_exact_n1`).
+//! Reuses shared `moe_bf16_group_routes_core13` (`cap4`) and BF16 Stage A
+//! (`stage_a_bf16_activation_preslice_subtractive_seven_octave_core13` with `ACT_LAYOUT_MODE_MOE_PER_TOKEN`),
+//! dispatching `Tier A` (`moe_int8_gemm_3d_split_draft_dual_window_coop`), `Tier B/C`
+//! (`moe_int8_gemm_3d_split_draft_{sdot,core13}`), or universal 1-dispatch exact `N = 1`
+//! (`moe_int8_gemv_3d_exact_n1_sdot`, `SG in {8, 16, 32, 64}`).
 //!
 //! Backed formally by `BitLock.NextGenInt8SplitDraftSpec` (`Core Rule 13`).
 //!
 //! Used by: `crate::next_gen_runtime::{dispatch_matrix, int8_split_draft}`.
 //! Calls: `crate::next_gen_runtime::{abi, buffer_arena, dispatch_matrix, int8_split_draft, subtractive_seven_octave, vulkan_context}`.
 
+use crate::backends::vulkan::allocator::VulkanDeviceBuffer;
 use crate::next_gen_runtime::abi::{
-    Buffer1Header, FormatId, NextGenDtype, NextGenLayoutKind, ACT_LAYOUT_MODE_MOE_PER_TOKEN,
-    PC_FLAG_ACT_LAYOUT_MODE_SHIFT, PC_FLAG_HAS_ROW_SCALE, PC_FLAG_IS_MOE_3D,
+    Buffer1Header, FormatId, MatrixPushConstants, NextGenDtype, NextGenLayoutKind,
+    ACT_LAYOUT_MODE_MOE_PER_TOKEN, PC_FLAG_ACT_LAYOUT_MODE_SHIFT, PC_FLAG_HAS_ROW_SCALE,
+    PC_FLAG_IS_MOE_3D, PC_FLAG_KULISCH_SLOT_1,
 };
 use crate::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
 use crate::next_gen_runtime::dispatch_matrix::{
-    ctx_has_coop_mat, ctx_has_int_dot, record_moe_group_routes_bf16_cap4,
-    required_moe_route_words, MatrixDispatchScratch, STAGE_A_BLK_STRIDE_WORDS,
+    ctx_has_coop_mat, ctx_has_int_dot, record_batched_kulisch_indirects,
+    record_moe_group_routes_bf16_cap4, required_moe_route_words, KulischLaneLease,
+    MatrixDispatchScratch, STAGE_A_BLK_STRIDE_WORDS,
 };
 use crate::next_gen_runtime::int8_split_draft::build_int8_push_constants;
 use crate::next_gen_runtime::subtractive_seven_octave::{
@@ -90,12 +93,55 @@ fn ensure_int8_moe_stage_a(
     Ok(())
 }
 
+struct PendingInt8MoeCold<'a> {
+    weight_slab: &'a LoadedNextGenWeight,
+    weight_buf2: &'a VulkanDeviceBuffer,
+    input_bf16: BufferBinding,
+    scale_binding: BufferBinding,
+    out_bf16: BufferBinding,
+    route_binding: BufferBinding,
+    cold_push_constants: MatrixPushConstants,
+    kulisch_lane: KulischLaneLease,
+}
+
+/// Dispatch one or more `epilogue_int8_kulisch_cold_moe_split_draft_core13` (`LayoutE`, `WG=64`)
+/// indirect failovers sharing a single `compute_to_indirect` and `compute_and_indirect_read_to_compute`
+/// barrier pair.
+fn record_int8_moe_cold_indirects(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    pending_items: &[PendingInt8MoeCold<'_>],
+) -> Result<(), String> {
+    let cold_pipe = ctx.load_pipeline(
+        "epilogue_int8_kulisch_cold_moe_split_draft_core13",
+        NextGenLayoutKind::LayoutE,
+        Some(clamp_subtractive_wg_size(ctx, 64)),
+    )?;
+    record_batched_kulisch_indirects(rec, pending_items, true, |rec, item| {
+        rec.dispatch_indirect(
+            &cold_pipe,
+            &[
+                BufferBinding::whole(&item.weight_slab.weight_buf1),
+                BufferBinding::whole(item.weight_buf2),
+                item.input_bf16,
+                item.scale_binding,
+                item.out_bf16,
+                item.route_binding,
+                item.kulisch_lane.worklist_binding,
+            ],
+            &item.cold_push_constants,
+            item.kulisch_lane.indirect_buffer,
+            item.kulisch_lane.indirect_offset,
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-fn dispatch_int8_moe_slab(
+fn dispatch_int8_moe_slab<'a>(
     ctx: &NextGenVulkanContext,
     rec: &mut NextGenCommandRecorder<'_>,
     scratch: &MatrixDispatchScratch,
-    weight_slab: &LoadedNextGenWeight,
+    weight_slab: &'a LoadedNextGenWeight,
     input_bf16: BufferBinding,
     route_binding: BufferBinding,
     route_word_offset: u32,
@@ -104,7 +150,8 @@ fn dispatch_int8_moe_slab(
     max_groups_opt: Option<u32>,
     use_exact_n1: bool,
     out_dtype: NextGenDtype,
-) -> Result<(), String> {
+    kulisch_lane: KulischLaneLease,
+) -> Result<PendingInt8MoeCold<'a>, String> {
     let hdr1 = weight_slab
         .buf1_header
         .as_ref()
@@ -137,7 +184,8 @@ fn dispatch_int8_moe_slab(
         | ((NextGenDtype::Bf16 as u32) << 4)
         | (FormatId::Int8Centered7BitSwarTile.as_u32() << 8)
         | PC_FLAG_IS_MOE_3D
-        | ((ACT_LAYOUT_MODE_MOE_PER_TOKEN & 0x3) << PC_FLAG_ACT_LAYOUT_MODE_SHIFT);
+        | ((ACT_LAYOUT_MODE_MOE_PER_TOKEN & 0x3) << PC_FLAG_ACT_LAYOUT_MODE_SHIFT)
+        | kulisch_lane.slot_flag(PC_FLAG_KULISCH_SLOT_1);
     if has_row_scale {
         flags |= PC_FLAG_HAS_ROW_SCALE;
     }
@@ -165,11 +213,12 @@ fn dispatch_int8_moe_slab(
         );
         pc.num_experts_or_survivors = hdr1.num_experts;
         pc.aux_word_offset = route_word_offset;
-        let desired_wg = if num_m_tiles <= 64 { 256u32 } else { 128u32 };
+        let num_cus = ctx.estimated_compute_units().max(1);
+        let desired_wg = if num_m_tiles <= num_cus { 256u32 } else { 128u32 };
         let wg_x = clamp_subtractive_wg_size(ctx, desired_wg);
         let pipe = ctx.load_pipeline(
-            "moe_gemv_3d_int8_exact_n1",
-            NextGenLayoutKind::LayoutB,
+            "moe_int8_gemv_3d_exact_n1_sdot",
+            NextGenLayoutKind::LayoutE,
             Some(wg_x),
         )?;
         rec.dispatch(
@@ -181,13 +230,23 @@ fn dispatch_int8_moe_slab(
                 scale_bind,
                 out_bf16,
                 route_binding,
+                kulisch_lane.producer_binding,
             ],
             &pc,
             num_m_tiles,
             n_assignments,
             1,
         )?;
-        return Ok(());
+        return Ok(PendingInt8MoeCold {
+            weight_slab,
+            weight_buf2: buf2,
+            input_bf16,
+            scale_binding: scale_bind,
+            out_bf16,
+            route_binding,
+            cold_push_constants: pc,
+            kulisch_lane,
+        });
     }
 
     if let Some(max_groups) = max_groups_opt {
@@ -219,8 +278,8 @@ fn dispatch_int8_moe_slab(
         let _active_sg = subtractive_coop_active_subgroups(ctx, wg_x_coop);
         let grid_x = orig_m.div_ceil(rows_per_wg).max(1);
         let pipe = ctx.load_pipeline(
-            "moe_gemm_3d_int8_split_draft_dual_window_coop",
-            NextGenLayoutKind::LayoutB,
+            "moe_int8_gemm_3d_split_draft_dual_window_coop",
+            NextGenLayoutKind::LayoutE,
             Some(wg_x_coop),
         )?;
         rec.dispatch(
@@ -232,13 +291,28 @@ fn dispatch_int8_moe_slab(
                 scale_bind,
                 out_bf16,
                 BufferBinding::whole(&scratch.moe_grouped_routes_buf),
+                kulisch_lane.producer_binding,
             ],
             &pc,
             grid_x,
             1,
             max_groups,
         )?;
-        return Ok(());
+        // Cold Kulisch MoE shader reads the original direct-route buffer (`route_binding`)
+        // indexed by `out_assign` rather than `moe_grouped_routes_buf`.
+        let mut cold_push_constants = pc;
+        cold_push_constants.num_experts_or_survivors = hdr1.num_experts;
+        cold_push_constants.aux_word_offset = route_word_offset;
+        return Ok(PendingInt8MoeCold {
+            weight_slab,
+            weight_buf2: buf2,
+            input_bf16,
+            scale_binding: scale_bind,
+            out_bf16,
+            route_binding,
+            cold_push_constants,
+            kulisch_lane,
+        });
     }
 
     let mut pc = build_int8_push_constants(
@@ -265,12 +339,12 @@ fn dispatch_int8_moe_slab(
     pc.aux_word_offset = route_word_offset;
 
     let shader_name = if ctx_has_int_dot(ctx) {
-        "moe_gemm_3d_int8_split_draft_sdot"
+        "moe_int8_gemm_3d_split_draft_sdot"
     } else {
-        "moe_gemm_3d_int8_split_draft_swar"
+        "moe_int8_gemm_3d_split_draft_core13"
     };
     let wg_bc = clamp_subtractive_wg_size(ctx, 128);
-    let pipe = ctx.load_pipeline(shader_name, NextGenLayoutKind::LayoutB, Some(wg_bc))?;
+    let pipe = ctx.load_pipeline(shader_name, NextGenLayoutKind::LayoutE, Some(wg_bc))?;
     rec.dispatch(
         &pipe,
         &[
@@ -280,13 +354,23 @@ fn dispatch_int8_moe_slab(
             scale_bind,
             out_bf16,
             route_binding,
+            kulisch_lane.producer_binding,
         ],
         &pc,
         num_m_tiles,
         n_assignments,
         1,
     )?;
-    Ok(())
+    Ok(PendingInt8MoeCold {
+        weight_slab,
+        weight_buf2: buf2,
+        input_bf16,
+        scale_binding: scale_bind,
+        out_bf16,
+        route_binding,
+        cold_push_constants: pc,
+        kulisch_lane,
+    })
 }
 
 /// Record a single Format-7 `W8A8 INT8` `3D [E, M, K]` MoE projection (`gate`, `up`, or `down`).
@@ -307,8 +391,7 @@ pub(crate) fn record_int8_split_draft_moe_3d(
     let hdr1 = weight_slab
         .buf1_header
         .ok_or_else(|| format!("{}: missing INT8 MoE Buffer1Header", weight_slab.logical_name))?;
-    let use_exact_n1 = ctx.base_spec.subgroup_size == 32
-        && ctx_has_int_dot(ctx)
+    let use_exact_n1 = ctx_has_int_dot(ctx)
         && (hdr1.orig_k & 1) == 0
         && n_assignments <= 16;
 
@@ -343,7 +426,8 @@ pub(crate) fn record_int8_split_draft_moe_3d(
         grouped
     };
 
-    dispatch_int8_moe_slab(
+    let kulisch_lane = scratch.lease_kulisch_lane(0);
+    let pending_cold = dispatch_int8_moe_slab(
         ctx,
         rec,
         scratch,
@@ -356,8 +440,9 @@ pub(crate) fn record_int8_split_draft_moe_3d(
         max_groups_opt,
         use_exact_n1,
         out_dtype,
+        kulisch_lane,
     )?;
-    rec.compute_barrier();
+    record_int8_moe_cold_indirects(ctx, rec, &[pending_cold])?;
     Ok(())
 }
 
@@ -382,8 +467,7 @@ pub(crate) fn record_int8_split_draft_moe_3d_pair(
     let hdr1_g = gate_slab
         .buf1_header
         .ok_or_else(|| format!("{}: missing INT8 MoE Buffer1Header", gate_slab.logical_name))?;
-    let use_exact_n1 = ctx.base_spec.subgroup_size == 32
-        && ctx_has_int_dot(ctx)
+    let use_exact_n1 = ctx_has_int_dot(ctx)
         && (hdr1_g.orig_k & 1) == 0
         && n_assignments <= 16;
 
@@ -418,7 +502,9 @@ pub(crate) fn record_int8_split_draft_moe_3d_pair(
         grouped
     };
 
-    dispatch_int8_moe_slab(
+    let gate_lane = scratch.lease_kulisch_lane(0);
+    let up_lane = scratch.lease_kulisch_lane(1);
+    let pending_gate = dispatch_int8_moe_slab(
         ctx,
         rec,
         scratch,
@@ -431,8 +517,9 @@ pub(crate) fn record_int8_split_draft_moe_3d_pair(
         max_groups_opt,
         use_exact_n1,
         out_dtype,
+        gate_lane,
     )?;
-    dispatch_int8_moe_slab(
+    let pending_up = dispatch_int8_moe_slab(
         ctx,
         rec,
         scratch,
@@ -445,13 +532,14 @@ pub(crate) fn record_int8_split_draft_moe_3d_pair(
         max_groups_opt,
         use_exact_n1,
         out_dtype,
+        up_lane,
     )?;
-    rec.compute_barrier();
+    record_int8_moe_cold_indirects(ctx, rec, &[pending_gate, pending_up])?;
     Ok(())
 }
 
 /// Record a single-dispatch Format-7 `W8A8 INT8` `3D [E, M, K]` **Draft** MoE projection
-/// (`moe_gemv_3d_int8_draft_n1`, Buffer 1 only, inline raw BF16 slicing) on Wave32 `OpSDot`
+/// (`moe_int8_gemv_3d_draft_n1_sdot`, Buffer 1 only, inline raw BF16 slicing) on Wave32 `OpSDot`
 /// hardware, falling back cleanly to universal `Tier B/C` (`moe_gemm_3d_int8_split_draft_{sdot,swar}`)
 /// on non-Wave32 / non-`OpSDot` Vulkan `1.3+` GPUs (`Core Rule 16`).
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -540,10 +628,15 @@ pub(crate) fn record_int8_split_draft_moe_3d_draft_n1(
     pc.num_experts_or_survivors = hdr1.num_experts;
     pc.aux_word_offset = aux_word_offset;
 
-    let desired_wg = if num_m_tiles >= 128 { 64u32 } else { 128u32 };
+    let num_cus = ctx.estimated_compute_units().max(1);
+    let desired_wg = if num_m_tiles >= num_cus.saturating_mul(2) {
+        64u32
+    } else {
+        128u32
+    };
     let wg_x = clamp_subtractive_wg_size(ctx, desired_wg);
     let pipe = ctx.load_pipeline(
-        "moe_gemv_3d_int8_draft_n1",
+        "moe_int8_gemv_3d_draft_n1_sdot",
         NextGenLayoutKind::LayoutB,
         Some(wg_x),
     )?;
@@ -851,7 +944,7 @@ mod tests {
                 | if use_bias { PC_FLAG_HAS_BIAS } else { 0 };
 
             let pipe_ref = ctx
-                .load_pipeline("gemv_int8_passthrough", NextGenLayoutKind::LayoutB, Some(256))
+                .load_pipeline("gemv_int8_passthrough_core13", NextGenLayoutKind::LayoutB, Some(256))
                 .unwrap();
             let pipe_coop = ctx
                 .load_pipeline(
@@ -1009,7 +1102,7 @@ mod tests {
 
             let pipe_moe = ctx
                 .load_pipeline(
-                    "moe_gemv_3d_int8_draft_n1",
+                    "moe_int8_gemv_3d_draft_n1_sdot",
                     NextGenLayoutKind::LayoutB,
                     Some(clamp_subtractive_wg_size(&ctx, 128)),
                 )
@@ -1040,13 +1133,13 @@ mod tests {
 
             let moe_bytes = ctx.download_from_device(&out_moe, 0, out_bytes).unwrap();
 
-            // Verify every routed assignment bit-for-bit against 2D `gemv_int8_split_draft_n1` (Wave32).
+            // Verify every routed assignment bit-for-bit against 2D `gemv_int8_split_draft_n1_sdot` (Wave32 path via SpecId 3).
             if ctx.base_spec.subgroup_size != 32 {
                 continue;
             }
             let pipe_2d = ctx
                 .load_pipeline(
-                    "gemv_int8_split_draft_n1",
+                    "gemv_int8_split_draft_n1_sdot",
                     NextGenLayoutKind::LayoutB,
                     Some(clamp_subtractive_wg_size(&ctx, 128)),
                 )
@@ -1135,7 +1228,7 @@ mod tests {
                 assert_eq!(
                     got_slice,
                     &ref_slice[..],
-                    "moe_gemv_3d_int8_draft_n1 mismatch at a_idx={a_idx} tok={tok} ex={ex} scale={use_scale} out={out_dtype:?}"
+                    "moe_int8_gemv_3d_draft_n1_sdot mismatch at a_idx={a_idx} tok={tok} ex={ex} scale={use_scale} out={out_dtype:?}"
                 );
             }
         }

@@ -84,6 +84,11 @@ pub fn run_serve(args: &[String]) -> Result<(), String> {
 
     let engine = BitLockServeEngine::new(cfg)?;
     let ckpt_dir_display = engine.ckpt_config_snapshot().ckpt_dir;
+    let runtime_cfg = engine.runtime_config_snapshot();
+    let cu_display = match runtime_cfg.compute_units_override {
+        Some(n) => format!("{} (custom)", n),
+        None => format!("{} (auto estimate)", runtime_cfg.effective_compute_units),
+    };
     let versions = ServerVersions {
         bitlock: BITLOCK_VERSION.to_string(),
         tokenizers: TOKENIZERS_VERSION.to_string(),
@@ -125,6 +130,10 @@ pub fn run_serve(args: &[String]) -> Result<(), String> {
     if password.is_some() {
         eprintln!("[bitlock serve] Password:    enabled (required for API & Web UI)");
     }
+    eprintln!(
+        "[bitlock serve] GPU CUs:     {} — {}",
+        cu_display, runtime_cfg.gpu_name
+    );
     eprintln!("[bitlock serve] KV ckpt dir: {}", ckpt_dir_display);
 
     if let Some(ref rp) = report_out {
@@ -133,6 +142,10 @@ pub fn run_serve(args: &[String]) -> Result<(), String> {
             "local_url": local_url,
             "lan_url": lan_url,
             "ckpt_dir": ckpt_dir_display,
+            "gpu_name": runtime_cfg.gpu_name,
+            "compute_units": runtime_cfg.effective_compute_units,
+            "compute_units_override": runtime_cfg.compute_units_override,
+            "auto_compute_units": runtime_cfg.auto_compute_units,
             "bitlock_version": BITLOCK_VERSION,
             "tokenizers_version": TOKENIZERS_VERSION,
             "minijinja_version": MINIJINJA_VERSION,

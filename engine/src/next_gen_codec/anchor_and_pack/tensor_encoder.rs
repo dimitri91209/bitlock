@@ -4,24 +4,17 @@
 //! routing tile encoders, chunked CSR assembly, expert descriptors, and funnel norms.
 //!
 //! Used by: `anchor_and_pack/mod.rs`.
-//! Calls: `tile_encoders_standard`, `tile_encoders_compact`, `bitnest_1r`, `subtractive_seven_octave`, `subtractive_four_octave_fp16`, `funnel_norms`, `binary_format`.
+//! Calls: `tile_encoders_standard`, `subtractive_seven_octave`, `subtractive_four_octave_fp16`, `funnel_norms`, `binary_format`.
 
-use super::tile_encoders_compact::{
-    encode_single_bf16_tile_format1_swar, encode_single_bf16_tile_format4,
-    select_optimal_mode_a_anchor,
-};
 use super::tile_encoders_standard::{encode_single_bf16_tile, encode_single_bf16_tile_s8_plane_a};
 use super::{flatten_chunked_csr_buckets, Bf16EncodeOptions, EncodedBf16Buffers, EncodedTile};
 use crate::next_gen_codec::binary_format::{
-    bf16_unpack, bitnest_1r_env_enabled, ceil_div, encode_group_k_blocks_flag,
-    resolve_codec_group_k_blocks, Buffer1Header, Buffer2Header, ExpertDescriptor, FormatId,
-    ABSENT_WORD_OFF, BUF1_FLAG_BUF2_HAS_TAIL_CSR, BUF1_FLAG_FITS_STICKY_I32,
-    BUF1_FLAG_HAS_COLUMN_SHIFT, BUF1_FLAG_HAS_FUNNEL_NORMS, BUF1_FLAG_HAS_O1_ROW_OFFSETS,
-    BUF1_FLAG_HAS_ROW_CSR, BUF1_FLAG_IS_MOE_3D, BUF1_FLAG_PLANE_A_IS_8BIT,
-    BUF1_FLAG_PLANE_A_IS_S8, BUF1_FLAG_USE_SWAR_4LANE, BUFFER1_MAGIC_U32, BUFFER2_MAGIC_U32,
-    CSR_CHUNK_COLS, TILE_COLS, TILE_ROWS,
+    bf16_unpack, ceil_div, Buffer1Header, ExpertDescriptor, FormatId, ABSENT_WORD_OFF,
+    BUF1_FLAG_FITS_STICKY_I32, BUF1_FLAG_HAS_COLUMN_SHIFT, BUF1_FLAG_HAS_FUNNEL_NORMS,
+    BUF1_FLAG_HAS_O1_ROW_OFFSETS, BUF1_FLAG_HAS_ROW_CSR, BUF1_FLAG_IS_MOE_3D,
+    BUF1_FLAG_PLANE_A_IS_8BIT, BUF1_FLAG_PLANE_A_IS_S8, BUFFER1_MAGIC_U32, CSR_CHUNK_COLS,
+    TILE_COLS, TILE_ROWS,
 };
-use crate::next_gen_codec::bitnest_1r::encode_bf16_bitnest_1r_tensor;
 use crate::next_gen_codec::funnel_norms::{
     compute_bf16_lm_head_funnel_norms_u32, compute_bf16_lm_head_s8_funnel_norms_u32,
 };
@@ -29,8 +22,8 @@ use crate::next_gen_codec::subtractive_four_octave_fp16::encode_fp16_subtractive
 use crate::next_gen_codec::subtractive_seven_octave::encode_bf16_subtractive_seven_octave_tensor;
 use rayon::prelude::*;
 
-/// Encode a `2D [M, K]` (`num_experts == 1`) or `3D [E, M, K]` BF16 weight tensor
-/// into `weight_buf1_u32` (and `weight_buf2_u32` when `format_id == FormatId::Bf16ChainedPopcount12OctSplitDraft`).
+/// Encode a `2D [M, K]` (`num_experts == 1`) or `3D [E, M, K]` BF16/FP16 weight tensor
+/// into `weight_buf1_u32` (and `weight_buf2_u32` for delegated subtractive-octave formats).
 ///
 /// `column_shifts_i8` has length `num_experts * k` if `opts.has_column_shift` is true, or empty otherwise.
 pub fn encode_bf16_tensor(
@@ -71,41 +64,14 @@ pub fn encode_bf16_tensor(
             opts,
         );
     }
-    let mode_a_split = opts.format_id == FormatId::Bf16ChainedPopcount12OctSplitDraft;
-    let is_swar_4lane = opts.format_id == FormatId::Bf16Swar4Lane12OctDirect;
-    let is_mode_a_swar = mode_a_split && !opts.has_o1_row_offsets && !opts.plane_a_is_8bit;
-    if is_mode_a_swar && bitnest_1r_env_enabled() {
-        return encode_bf16_bitnest_1r_tensor(
-            weights_bf16,
-            num_experts,
-            m,
-            k,
-            column_shifts_i8,
-            opts,
-        );
+    if opts.format_id != FormatId::Bf16ChainedPopcount12OctDirect {
+        return Err(format!(
+            "encode_bf16_tensor does not handle format {:?}",
+            opts.format_id
+        ));
     }
-    let is_s8_plane_a = opts.format_id == FormatId::Bf16ChainedPopcount12OctDirect
-        && opts.plane_a_is_8bit
-        && opts.has_o1_row_offsets
-        && opts.emit_funnel_norms;
-    let ext_bits: u32 = match opts.format_id {
-        FormatId::Bf16ChainedPopcount12OctSplitDraft
-        | FormatId::Bf16ChainedPopcount12OctDirect
-        | FormatId::Bf16Swar4Lane12OctDirect => 3,
-        FormatId::Bf16ChainedPopcount20OctDirect => 4,
-        other => {
-            return Err(format!(
-                "encode_bf16_tensor does not handle format {:?}",
-                other
-            ))
-        }
-    };
-    if is_swar_4lane && (opts.has_o1_row_offsets || opts.plane_a_is_8bit) {
-        return Err(
-            "Format 4 (Bf16Swar4Lane12OctDirect) does not support O(1) row offsets or 8+2 Plane-A"
-                .to_string(),
-        );
-    }
+    let is_s8_plane_a = opts.plane_a_is_8bit && opts.has_o1_row_offsets && opts.emit_funnel_norms;
+    let ext_bits: u32 = 3;
     let max_delta = opts.format_id.max_inline_delta();
     let shared_1d_shift = opts.has_column_shift && num_experts > 1 && column_shifts_i8.len() == k;
     if opts.has_column_shift && !shared_1d_shift && column_shifts_i8.len() != num_experts * k {
@@ -128,21 +94,10 @@ pub fn encode_bf16_tensor(
 
     let mut tile_off1: Vec<u32> = Vec::with_capacity(total_tiles + 1);
     let mut tiles_data1: Vec<u32> = Vec::new();
-    let mut tile_off2: Vec<u32> = if mode_a_split {
-        Vec::with_capacity(total_tiles + 1)
-    } else {
-        Vec::new()
-    };
-    let mut tiles_data2: Vec<u32> = Vec::new();
 
-    // Per-(expert, row, chunk) CSR buckets (`Buffer 1` `Row-CSR` and `Buffer 2` `Tail-CSR`).
+    // Per-(expert, row, chunk) CSR buckets (`Buffer 1` `Row-CSR`).
     let total_csr_rows = num_experts * m * csr_chunk_count;
     let mut csr_buckets: Vec<Vec<u32>> = vec![Vec::new(); total_csr_rows];
-    let mut tail_csr_buckets: Vec<Vec<u32>> = if is_mode_a_swar {
-        vec![Vec::new(); total_csr_rows]
-    } else {
-        Vec::new()
-    };
     let mut csr_mask_per_elem: Vec<bool> = if opts.emit_funnel_norms {
         vec![false; m * k]
     } else {
@@ -150,44 +105,6 @@ pub fn encode_bf16_tensor(
     };
     let mut expert_descs: Vec<ExpertDescriptor> = Vec::with_capacity(num_experts);
     let mut total_csr_entries: usize = 0;
-    let mut total_tail_csr_entries: usize = 0;
-
-    let mode_a_group_k_blocks: u32 = if is_mode_a_swar {
-        resolve_codec_group_k_blocks(k_tiles as u32)
-    } else {
-        1
-    };
-    let anchor_group_count = if mode_a_group_k_blocks > 1 {
-        ceil_div(k_tiles, mode_a_group_k_blocks as usize)
-    } else {
-        0
-    };
-    let shared_group_anchors: Vec<i32> = if mode_a_group_k_blocks > 1 {
-        let group_cols = (mode_a_group_k_blocks as usize) * TILE_COLS;
-        (0..(num_experts * m * anchor_group_count))
-            .into_par_iter()
-            .map(|flat_group_idx| {
-                let expert_row_idx = flat_group_idx / anchor_group_count;
-                let group_idx = flat_group_idx % anchor_group_count;
-                let expert_idx = expert_row_idx / m;
-                let row_slice = &weights_bf16[expert_row_idx * k..(expert_row_idx + 1) * k];
-                let expert_shifts: &[i8] = if opts.has_column_shift {
-                    if shared_1d_shift {
-                        column_shifts_i8
-                    } else {
-                        &column_shifts_i8[expert_idx * k..(expert_idx + 1) * k]
-                    }
-                } else {
-                    &[]
-                };
-                let col_start = group_idx * group_cols;
-                let col_end = (col_start + group_cols).min(k);
-                select_optimal_mode_a_anchor(row_slice, expert_shifts, col_start, col_end)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
 
     // Encode all tiles in parallel (deterministic order preserved via collect()).
     let encoded_tiles: Vec<EncodedTile> = (0..total_tiles)
@@ -207,37 +124,7 @@ pub fn encode_bf16_tensor(
             } else {
                 &[]
             };
-            if is_swar_4lane {
-                encode_single_bf16_tile_format4(
-                    expert_w,
-                    m,
-                    k,
-                    mt * TILE_ROWS,
-                    kt * TILE_COLS,
-                    expert_sh,
-                )
-            } else if is_mode_a_swar {
-                let group_anchor_lookup = if mode_a_group_k_blocks > 1 {
-                    let group_idx = kt / (mode_a_group_k_blocks as usize);
-                    Some((
-                        &shared_group_anchors
-                            [e * m * anchor_group_count..(e + 1) * m * anchor_group_count],
-                        anchor_group_count,
-                        group_idx,
-                    ))
-                } else {
-                    None
-                };
-                encode_single_bf16_tile_format1_swar(
-                    expert_w,
-                    m,
-                    k,
-                    mt * TILE_ROWS,
-                    kt * TILE_COLS,
-                    expert_sh,
-                    group_anchor_lookup,
-                )
-            } else if is_s8_plane_a {
+            if is_s8_plane_a {
                 encode_single_bf16_tile_s8_plane_a(
                     expert_w,
                     m,
@@ -256,7 +143,7 @@ pub fn encode_bf16_tensor(
                     expert_sh,
                     max_delta,
                     ext_bits,
-                    mode_a_split,
+                    false,
                     opts.has_o1_row_offsets,
                     opts.plane_a_is_8bit,
                 )
@@ -279,10 +166,6 @@ pub fn encode_bf16_tensor(
 
         tile_off1.push(tiles_data1.len() as u32);
         tiles_data1.extend_from_slice(&tile.buf1_words);
-        if mode_a_split {
-            tile_off2.push(tiles_data2.len() as u32);
-            tiles_data2.extend_from_slice(&tile.buf2_words);
-        }
 
         for (local_r, global_c, raw16) in tile.csr_entries {
             let global_r = base_row + local_r;
@@ -296,37 +179,15 @@ pub fn encode_bf16_tensor(
                 csr_mask_per_elem[global_r * k + global_c] = true;
             }
         }
-        if is_mode_a_swar {
-            for (local_row, global_col, raw_bf16) in tile.tail_csr_entries {
-                let global_row = base_row + local_row;
-                let chunk_idx = global_col / CSR_CHUNK_COLS;
-                let col_in_chunk = (global_col % CSR_CHUNK_COLS) as u32;
-                let packed_entry = ((raw_bf16 as u32) << 16) | col_in_chunk;
-                let bucket_idx = (e * m + global_row) * csr_chunk_count + chunk_idx;
-                tail_csr_buckets[bucket_idx].push(packed_entry);
-                total_tail_csr_entries += 1;
-            }
-        }
     }
 
     tile_off1.push(tiles_data1.len() as u32);
     // Mandatory trailing +4 B (1 x u32) sentinel word on tiles_data1.
     tiles_data1.push(0u32);
 
-    if mode_a_split {
-        tile_off2.push(tiles_data2.len() as u32);
-        // Mandatory trailing +4 B sentinel word on tiles_data2.
-        tiles_data2.push(0u32);
-    }
-
-    // Build flat Row-CSR (`Buffer 1`) and Tail-CSR (`Buffer 2`) arrays via single canonical helper.
+    // Build flat Row-CSR (`Buffer 1`) arrays via single canonical helper.
     let (csr_rowptr_u32, csr_entries_u32) =
         flatten_chunked_csr_buckets(&csr_buckets, total_csr_entries);
-    let (tail_csr_rowptr_words, tail_csr_entry_words) = if is_mode_a_swar {
-        flatten_chunked_csr_buckets(&tail_csr_buckets, total_tail_csr_entries)
-    } else {
-        (Vec::new(), Vec::new())
-    };
 
     // Optional lm_head 16-sub-block funnel norms (20 B/row = 5 x u32).
     let funnel_norms_u32: Vec<u32> = if opts.emit_funnel_norms {
@@ -433,20 +294,11 @@ pub fn encode_bf16_tensor(
     if opts.has_column_shift {
         flags |= BUF1_FLAG_HAS_COLUMN_SHIFT;
     }
-    if is_swar_4lane || is_mode_a_swar {
-        flags |= BUF1_FLAG_USE_SWAR_4LANE;
-    }
     if opts.plane_a_is_8bit {
         flags |= BUF1_FLAG_PLANE_A_IS_8BIT;
     }
     if is_s8_plane_a {
         flags |= BUF1_FLAG_PLANE_A_IS_S8;
-    }
-    if is_mode_a_swar {
-        flags |= BUF1_FLAG_BUF2_HAS_TAIL_CSR;
-        if mode_a_group_k_blocks > 1 {
-            flags |= encode_group_k_blocks_flag(mode_a_group_k_blocks);
-        }
     }
 
     // Assemble weight_buf1_u32 contiguously.
@@ -515,43 +367,9 @@ pub fn encode_bf16_tensor(
     // Final buffer-end sentinel word (+4 B).
     buf1_u32.push(0u32);
 
-    let buf2_u32 = if mode_a_split {
-        let buf2_tile_off_word_off = Buffer2Header::WORD_COUNT as u32;
-        let buf2_tiles_data_word_off = buf2_tile_off_word_off + tile_off2.len() as u32;
-        let mut buf2_cursor_words = buf2_tiles_data_word_off + tiles_data2.len() as u32;
-        let (tail_csr_rowptr_word_off, tail_csr_entries_word_off) =
-            if is_mode_a_swar && total_tail_csr_entries > 0 {
-                let rowptr_off = buf2_cursor_words;
-                buf2_cursor_words += tail_csr_rowptr_words.len() as u32;
-                let entries_off = buf2_cursor_words;
-                buf2_cursor_words += tail_csr_entry_words.len() as u32;
-                (rowptr_off, entries_off)
-            } else {
-                (ABSENT_WORD_OFF, ABSENT_WORD_OFF)
-            };
-        let header2 = Buffer2Header {
-            magic_u32: BUFFER2_MAGIC_U32,
-            format_id: opts.format_id.as_u32(),
-            tile_off_word_off: buf2_tile_off_word_off,
-            tiles_data_word_off: buf2_tiles_data_word_off,
-            tail_csr_rowptr_word_off,
-            tail_csr_entries_word_off,
-        };
-        let mut buf2_words = Vec::with_capacity(buf2_cursor_words as usize + 1);
-        buf2_words.extend_from_slice(&header2.to_words());
-        buf2_words.extend_from_slice(&tile_off2);
-        buf2_words.extend_from_slice(&tiles_data2);
-        buf2_words.extend_from_slice(&tail_csr_rowptr_words);
-        buf2_words.extend_from_slice(&tail_csr_entry_words);
-        buf2_words.push(0u32);
-        Some(buf2_words)
-    } else {
-        None
-    };
-
     Ok(EncodedBf16Buffers {
         buf1_u32,
-        buf2_u32,
+        buf2_u32: None,
         header1,
         n_csr_entries: total_csr_entries,
     })

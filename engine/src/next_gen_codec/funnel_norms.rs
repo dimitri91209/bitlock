@@ -10,7 +10,7 @@
 //!
 //! Zero hardware float math (`u128` / `i128` exact dyadic integer arithmetic only).
 //!
-//! Used by: `anchor_and_pack.rs`, `quantize_model.rs`, `bitnest_1r.rs` (`isqrt_ceil_u128`).
+//! Used by: `anchor_and_pack.rs`, `quantize_model.rs` (`isqrt_ceil_u128`).
 //! Calls: `binary_format::bf16_unpack`.
 
 use crate::next_gen_codec::binary_format::bf16_unpack;
@@ -40,8 +40,8 @@ pub fn isqrt_ceil_u128(value: u128) -> u128 {
 /// For `lm_head` with `PLANE_A_IS_8BIT == 1` (`8+2` split):
 /// - Inline normal weights keep `sign, exp, mant[6:2]` in `Plane-A`; residual is strictly
 ///   `mant[1:0] * 2^(e - 127 - 7) = (mant & 3) * 2^(e - 134)`.
-/// - Escaped finite `Row-CSR` weights are merged EXACTLY during Pass-1 (`funnel_pass1_draft_8p2_o1`
-///   and `gemv_bf16_draft`), so their finite residual is `0` (`0` survivor inflation from CSR outliers!).
+/// - Escaped finite `Row-CSR` weights are merged EXACTLY during Pass-1 (`lmhead_bf16_funnel_pass1_draft_sdot`
+///   and `lmhead_bf16_funnel_pass1_draft_core13`), so their finite residual is `0` (`0` survivor inflation from CSR outliers!).
 ///   Non-finite (`±Inf`/`NaN`) weights still force maximum sentinel norm (`255` with `shift = 32767`)
 ///   so `ExactFunnel` never prunes a row containing `±Inf`/`NaN`.
 pub fn compute_bf16_lm_head_funnel_norms_u32(

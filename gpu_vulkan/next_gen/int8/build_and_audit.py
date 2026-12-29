@@ -22,29 +22,42 @@ BF16_INC_DIR = os.path.join(NEXT_GEN_ROOT, "bf16", "include")
 INT8_INC_DIR = os.path.join(INT8_ROOT, "include")
 INT8_BIN_DIR = os.path.join(INT8_ROOT, "bin")
 PARENT_AUDIT = os.path.join(NEXT_GEN_ROOT, "build_and_audit.py")
+if NEXT_GEN_ROOT not in sys.path:
+    sys.path.insert(0, NEXT_GEN_ROOT)
+from tier_and_naming_gate import (
+    check_no_stale_spv_in_bin,
+    scan_banned_preprocessor_branching,
+    validate_layout_a_path_and_name,
+    validate_spirv_tier_capabilities,
+    validate_universal_subgroup_audit_sizes,
+)
 
-LAYOUT_BINDINGS = {"A": 4, "B": 6, "C": 3, "D": 5}
+LAYOUT_BINDINGS = {"A": 4, "B": 6, "C": 3, "D": 5, "E": 7}
 
 INT8_SHADERS = [
-    ("gemv/gemv_int8_split_draft_n1.comp",                        "B", 128, (32,),           False, False, 48, 24576),
-    ("gemv/gemv_int8_split_exact_n1.comp",                        "B", 128, (32,),           False, False, 64, 24576),
-    ("gemv/gemv_int8_split_draft_n1_sdot.comp",                   "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_int8_split_draft_n1_swar.comp",                   "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemm/gemm_int8_split_draft_dual_window_verify_coop.comp",   "B", 256, (16, 32, 64),    True,  False, 72, 24576),
-    ("gemm/gemm_int8_split_draft_n16_verify_coop.comp",           "B", 256, (16, 32, 64),    True,  False, 72, 24576),
-    ("gemm/gemm_int8_split_draft_verify_sdot.comp",               "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemm/gemm_int8_split_draft_verify_swar.comp",               "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("epilogue/epilogue_int8_splitk_scale_rne.comp",              "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("epilogue/epilogue_int8_nonfinite_ieee754.comp",             "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_gemm_3d_int8_split_draft_dual_window_coop.comp",    "B", 256, (16, 32, 64),    True,  False, 72, 24576),
-    ("moe/moe_gemm_3d_int8_split_draft_sdot.comp",                "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_gemm_3d_int8_split_draft_swar.comp",                "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_gemv_3d_int8_exact_n1.comp",                        "B", 128, (32,),           False, False, 64, 24576),
-    ("moe/moe_gemv_3d_int8_draft_n1.comp",                        "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_int8_passthrough.comp",                           "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_u8_passthrough.comp",                             "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemm/gemm_int8_passthrough_coop.comp",                      "B", 256, (16, 32, 64),    True,  False, 72, 24576),
-    ("moe/moe_gemm_3d_int8_passthrough.comp",                     "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/gemv/gemv_int8_split_exact_n1_sdot.comp",                                "E", 128, (8, 16, 32, 64), False, False, 64, 24576),
+    ("tier_b_sdot/gemv/gemv_int8_split_draft_n1_sdot.comp",                                "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemv/gemv_int8_split_draft_n1_core13.comp",                            "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_a_coopmat/gemm/gemm_int8_split_draft_dual_window_verify_coop.comp",             "B", 256, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_a_coopmat/gemm/gemm_int8_split_draft_n16_verify_coop.comp",                     "B", 256, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_b_sdot/gemm/gemm_int8_split_draft_verify_sdot.comp",                            "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemm/gemm_int8_split_draft_verify_core13.comp",                        "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_int8_splitk_scale_rne_core13.comp",                  "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_int8_nonfinite_ieee754_core13.comp",                 "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_a_coopmat/moe/moe_int8_gemm_3d_split_draft_dual_window_coop.comp",              "E", 256, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_b_sdot/moe/moe_int8_gemm_3d_split_draft_sdot.comp",                             "E", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/moe/moe_int8_gemm_3d_split_draft_core13.comp",                         "E", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/moe/moe_int8_gemv_3d_exact_n1_sdot.comp",                                "E", 128, (8, 16, 32, 64), False, False, 64, 24576),
+    ("tier_b_sdot/moe/moe_int8_gemv_3d_draft_n1_sdot.comp",                                "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemv/gemv_int8_passthrough_core13.comp",                               "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemv/gemv_u8_passthrough_core13.comp",                                 "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_a_coopmat/gemm/gemm_int8_passthrough_coop.comp",                                "B", 256, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_c_core13/moe/moe_int8_gemm_3d_passthrough_core13.comp",                         "E", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_int8_kulisch_cold_moe_passthrough_core13.comp",      "E",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_int8_kulisch_cold_passthrough_core13.comp",          "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_u8_kulisch_cold_passthrough_core13.comp",            "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_int8_kulisch_cold_split_draft_core13.comp",          "E",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_int8_kulisch_cold_moe_split_draft_core13.comp",      "E",  64, (8, 16, 32, 64), False, False, 48, 24576),
 ]
 
 BANNED_TOKEN_RE = re.compile(
@@ -54,6 +67,10 @@ BANNED_TOKEN_RE = re.compile(
 
 
 def check_orphans_and_naming():
+    scan_banned_preprocessor_branching(INT8_ROOT)
+    for entry in INT8_SHADERS:
+        validate_layout_a_path_and_name("int8", entry[0], entry[4])
+        validate_universal_subgroup_audit_sizes("int8", entry[0], entry[3], entry[4])
     registered = {e[0] for e in INT8_SHADERS}
     on_disk = set()
     for dirpath, _, filenames in os.walk(INT8_ROOT):
@@ -89,6 +106,7 @@ def audit_one(entry):
     assert len(re.findall(r"\bOpExtInst\b.*\bFma\b", asm)) == 0, f"{stem}: Fma"
     assert len(re.findall(r"\bOpCapability\s+Int64\b", asm)) == 0, f"{stem}: Int64"
     assert len(re.findall(r"\bLocalSizeId\b", asm)) >= 1, f"{stem}: LocalSizeId missing"
+    validate_spirv_tier_capabilities("int8", rel, asm, use_coop)
 
     worst_vgprs = worst_pre = worst_lds = worst_isa = 0
     for sg in sg_sizes:
@@ -130,7 +148,8 @@ def audit_one(entry):
 def main():
     check_orphans_and_naming()
     targets = INT8_SHADERS
-    if len(sys.argv) >= 3 and sys.argv[1] == "--single":
+    is_single = len(sys.argv) >= 3 and sys.argv[1] == "--single"
+    if is_single:
         stem = sys.argv[2]
         targets = [e for e in INT8_SHADERS if os.path.splitext(os.path.basename(e[0]))[0] == stem]
         assert targets, f"Unknown INT8 shader stem: {stem}"
@@ -143,6 +162,11 @@ def main():
         lines = [audit_one(entry) for entry in targets]
     for line in lines:
         print(line)
+    if not is_single:
+        check_no_stale_spv_in_bin(
+            INT8_BIN_DIR,
+            [os.path.splitext(os.path.basename(e[0]))[0] for e in INT8_SHADERS],
+        )
     print(f"ALL {len(targets)} INT8 NEXT-GEN SHADERS PASSED L0 SPIR-V + RADV GFX1201 AUDIT!")
 
 

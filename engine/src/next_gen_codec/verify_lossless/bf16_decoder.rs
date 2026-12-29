@@ -4,9 +4,9 @@
 //! (`verify_lossless::bf16_decoder`).
 //!
 //! Validates Buffer 1 and Buffer 2 trailing sentinels, expert descriptor tables, ExactFunnel norm
-//! tables, overflow-safe subtractive seven/four-octave container offsets, `BitNest-1R` / `tail_csr`
-//! bounds, column shifts, and inverse row/column/fiber permutations before returning exact `u16`
-//! payloads (or 2x `u16` halves for `FP32`).
+//! tables, overflow-safe subtractive seven/four-octave container offsets, column shifts, and
+//! inverse row/column/fiber permutations before returning exact `u16` payloads (or 2x `u16`
+//! halves for `FP32`).
 //!
 //! Used by: `verify_lossless`, `verify_lossless::indexed_shard_verify`,
 //! `verify_lossless::loaded_shard_verify`, and `next_gen_codec::inspect_and_dequantize`.
@@ -16,12 +16,12 @@
 use crate::next_gen_codec::anchor_and_pack::decode_bf16_tensor;
 use crate::next_gen_codec::binary_format::{
     ceil_div, decode_group_k_blocks_flag, le_bytes_to_u16_vec, le_bytes_to_u32_vec,
-    unpack_column_shift_i8, Buffer1Header, Buffer2Header, FormatId,
-    SubtractiveFourOctaveFp16Buffer1Header, SubtractiveFourOctaveFp16Buffer2Header,
-    SubtractiveSevenOctaveBuffer1Header, SubtractiveSevenOctaveBuffer2Header, TensorDescriptor,
-    ABSENT_WORD_OFF, BUF1_FLAG_BITNEST_1R, BUF1_FLAG_HAS_COLUMN_SHIFT, BUF1_FLAG_HAS_DEEP_BANDS,
-    BUF1_FLAG_HAS_FUNNEL_NORMS, BUF1_FLAG_HAS_MULTIMODE_SUPERBLOCKS, BUF1_FLAG_HAS_NONFINITE,
-    BUF1_FLAG_IS_MOE_3D, TILE_COLS, TILE_ROWS,
+    unpack_column_shift_i8, Buffer1Header, FormatId, SubtractiveFourOctaveFp16Buffer1Header,
+    SubtractiveFourOctaveFp16Buffer2Header, SubtractiveSevenOctaveBuffer1Header,
+    SubtractiveSevenOctaveBuffer2Header, TensorDescriptor, ABSENT_WORD_OFF,
+    BUF1_FLAG_HAS_COLUMN_SHIFT, BUF1_FLAG_HAS_DEEP_BANDS, BUF1_FLAG_HAS_FUNNEL_NORMS,
+    BUF1_FLAG_HAS_MULTIMODE_SUPERBLOCKS, BUF1_FLAG_HAS_NONFINITE, BUF1_FLAG_IS_MOE_3D, TILE_COLS,
+    TILE_ROWS,
 };
 use crate::next_gen_codec::channel_copermute::{permute_cols_bf16, permute_rows_bf16};
 use crate::next_gen_codec::safetensors_io::LoadedSafetensors;
@@ -68,7 +68,6 @@ pub(crate) fn decode_described_bf16(
         return Ok(as_u16);
     }
 
-    let has_split_buf2 = hdr1.format_id == FormatId::Bf16ChainedPopcount12OctSplitDraft.as_u32();
     let b2_u32 = if is_subtractive_seven_octave || is_subtractive_four_octave_fp16 {
         let b2_key = format!("{base_name}.weight_buf2_u32");
         let words = le_bytes_to_u32_vec(quant.tensor_bytes(&b2_key)?)?;
@@ -78,11 +77,6 @@ pub(crate) fn decode_described_bf16(
             &words,
             is_subtractive_four_octave_fp16,
         )?;
-        Some(words)
-    } else if has_split_buf2 {
-        let b2_key = format!("{base_name}.weight_buf2_u32");
-        let words = le_bytes_to_u32_vec(quant.tensor_bytes(&b2_key)?)?;
-        validate_chained_popcount_buffer2(base_name, &hdr1, &words, mismatches)?;
         Some(words)
     } else {
         None
@@ -392,115 +386,6 @@ fn validate_double_sentinel_tile_region(
         ));
     }
     Ok(after_tiles)
-}
-
-/// Validate `Buffer2Header` sentinels and `BitNest-1R` / `tail_csr` table bounds for
-/// `FormatId::Bf16ChainedPopcount12OctSplitDraft`.
-///
-/// Used by: `decode_described_bf16`.
-/// Calls: `Buffer2Header::from_words`, `ceil_div`.
-fn validate_chained_popcount_buffer2(
-    base_name: &str,
-    hdr1: &Buffer1Header,
-    words: &[u32],
-    mismatches: &mut Vec<String>,
-) -> Result<(), String> {
-    let hdr2 = Buffer2Header::from_words(words)?;
-    let total_tiles = hdr1.total_tiles as usize;
-    let b2_tiles_base = hdr2.tiles_data_word_off as usize;
-    let b2_off_base = hdr2.tile_off_word_off as usize;
-    if b2_off_base + total_tiles < words.len() {
-        let b2_data_words = words[b2_off_base + total_tiles] as usize;
-        let sent_idx = b2_tiles_base + b2_data_words;
-        let needs_double_sentinel = (hdr1.flags & BUF1_FLAG_BITNEST_1R) != 0;
-        if sent_idx >= words.len() || words[sent_idx] != 0u32 {
-            mismatches.push(format!(
-                "Buffer2 '{}' missing 0u sentinel after tiles_data (idx={})",
-                base_name, sent_idx
-            ));
-        } else if needs_double_sentinel
-            && (sent_idx + 1 >= words.len() || words[sent_idx + 1] != 0u32)
-        {
-            mismatches.push(format!(
-                "Buffer2 '{}' missing second 0u sentinel after tiles_data (idx={})",
-                base_name,
-                sent_idx + 1
-            ));
-        }
-    }
-    if words.last().copied() != Some(0u32) {
-        mismatches.push(format!(
-            "Buffer2 '{}' missing trailing 0u sentinel word",
-            base_name
-        ));
-    }
-    if hdr2.tail_csr_rowptr_word_off != u32::MAX || hdr2.tail_csr_entries_word_off != u32::MAX {
-        let tail_rowptr_base = hdr2.tail_csr_rowptr_word_off as usize;
-        let is_bitnest_1r = (hdr1.flags & BUF1_FLAG_BITNEST_1R) != 0;
-        if is_bitnest_1r {
-            let total_rows = (hdr1.num_experts as usize).saturating_mul(hdr1.orig_m as usize);
-            let expected_rowptr_len = total_rows + 1;
-            let blk_cnt_base = hdr2.tail_csr_entries_word_off as usize;
-            let num_blk64 = ceil_div(hdr1.orig_k as usize, TILE_COLS);
-            let blk_cnt_words = total_rows.saturating_mul(ceil_div(num_blk64, 8));
-            if hdr2.tail_csr_rowptr_word_off == u32::MAX
-                || hdr2.tail_csr_entries_word_off == u32::MAX
-                || tail_rowptr_base + expected_rowptr_len > words.len()
-                || blk_cnt_base + blk_cnt_words > words.len()
-            {
-                mismatches.push(format!(
-                    "Buffer2 '{}' invalid BitNest-1R tail16 offsets ({}, {}) for total_rows={}",
-                    base_name,
-                    hdr2.tail_csr_rowptr_word_off,
-                    hdr2.tail_csr_entries_word_off,
-                    total_rows
-                ));
-            } else {
-                let tail16_count = words[tail_rowptr_base + total_rows] as usize;
-                let entries_words = ceil_div(tail16_count, 2);
-                let entries_base = blk_cnt_base + blk_cnt_words;
-                if entries_base + entries_words >= words.len() {
-                    mismatches.push(format!(
-                        "Buffer2 '{}' BitNest-1R tail16_entries out of bounds (base={}, words={}, len={})",
-                        base_name,
-                        entries_base,
-                        entries_words,
-                        words.len()
-                    ));
-                }
-            }
-        } else {
-            let tail_entries_base = hdr2.tail_csr_entries_word_off as usize;
-            let expected_rowptr_len = (hdr1.num_experts as usize)
-                .saturating_mul(hdr1.orig_m as usize)
-                .saturating_mul(hdr1.csr_chunk_count as usize)
-                + 1;
-            if hdr2.tail_csr_rowptr_word_off == u32::MAX
-                || hdr2.tail_csr_entries_word_off == u32::MAX
-                || tail_rowptr_base + expected_rowptr_len > words.len()
-            {
-                mismatches.push(format!(
-                    "Buffer2 '{}' invalid tail_csr offsets ({}, {}) for rowptr_len={}",
-                    base_name,
-                    hdr2.tail_csr_rowptr_word_off,
-                    hdr2.tail_csr_entries_word_off,
-                    expected_rowptr_len
-                ));
-            } else {
-                let tail_entry_count = words[tail_rowptr_base + expected_rowptr_len - 1] as usize;
-                if tail_entries_base + tail_entry_count >= words.len() {
-                    mismatches.push(format!(
-                        "Buffer2 '{}' tail_csr_entries out of bounds (base={}, count={}, len={})",
-                        base_name,
-                        tail_entries_base,
-                        tail_entry_count,
-                        words.len()
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Unpack per-column exponent shifts when `BUF1_FLAG_HAS_COLUMN_SHIFT` is set (supporting both

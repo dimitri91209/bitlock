@@ -153,7 +153,7 @@ pub struct Qwen4RuntimeState {
     /// Running accumulator for `BITLOCK_QWEN4_TRACE=1` so per-pos logging never zeroes summary totals.
     pub trace_stats_accum: Qwen4MoeStepStats,
     /// Pre-built full-vocab survivor list for `FormatId 2 + BUF1_FLAG_PLANE_A_IS_S8` `lm_head`
-    /// (`funnel_pass3_survivors`, allocated once at load time per `Core Rule 1`).
+    /// (`lmhead_bf16_funnel_pass3_exact_survivors_core13`, allocated once at load time per `Core Rule 1`).
     pub full_lm_head_surv_buf: Option<VulkanDeviceBuffer>,
     pub max_blocks: u32,
     pub mtp_state: Option<Qwen4MtpState>,

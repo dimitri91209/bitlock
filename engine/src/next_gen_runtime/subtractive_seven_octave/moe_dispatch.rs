@@ -4,13 +4,13 @@
 //! `FormatId::Bf16SubtractiveSevenOctave`
 //! (`engine/src/next_gen_runtime/subtractive_seven_octave/moe_dispatch.rs`).
 //!
-//! Runs `Stage A` (`act_preslice_subtractive_seven_octave` with `ACT_LAYOUT_MODE_MOE_PER_TOKEN`)
+//! Runs `Stage A` (`stage_a_bf16_activation_preslice_subtractive_seven_octave_core13` with `ACT_LAYOUT_MODE_MOE_PER_TOKEN`)
 //! once across `n_input_tokens`, packs `{act_tok, eid}` routes into `<= 4`-token expert groups via
-//! `moe_group_routes_bf16` (`cap4`), dispatches `Pass 1A`
-//! (`moe_gemm_3d_subtractive_seven_octave_dual_window_coop` or
-//! `moe_gemm_3d_subtractive_seven_octave_multimode_ragged_coop`) and optional `Pass 1B`
-//! (`moe_gemm_3d_subtractive_seven_octave_deep_bands_mad`) concurrently in one single wave, and
-//! finalizes via `Pass 2` (`epilogue_subtractive_splitk_rne`).
+//! `moe_bf16_group_routes_core13` (`cap4`), dispatches `Pass 1A`
+//! (`moe_bf16_gemm_3d_subtractive_seven_octave_dual_window_coop` or
+//! `moe_bf16_gemm_3d_subtractive_seven_octave_multimode_ragged_coop`) and optional `Pass 1B`
+//! (`moe_bf16_gemm_3d_subtractive_seven_octave_deep_bands_core13`) concurrently in one single wave, and
+//! finalizes via `Pass 2` (`epilogue_bf16_subtractive_splitk_rne_core13`).
 //!
 //! Used by: `crate::next_gen_runtime::{dispatch_matrix, subtractive_seven_octave}`.
 //! Calls: `crate::next_gen_runtime::{abi, buffer_arena, dispatch_matrix, splitk_planner, subtractive_seven_octave, vulkan_context}`.
@@ -43,7 +43,7 @@ use crate::next_gen_runtime::vulkan_context::{
 /// True when a `FormatId::Bf16SubtractiveSevenOctave` `3D [E, M, K]` MoE slab qualifies for the
 /// dedicated `3D` MoE path (`Tier A` grouped-route `CoopMat` or universal `Tier B/C` direct-route
 /// `OpSDot` / `Core-1.3` SWAR) across all `n_input_tokens >= 1 && n_assignments >= 1`
-/// (`0` fallback to legacy `gemv_bf16_full`).
+/// (`0` fallback to retired legacy BF16 shaders).
 #[inline]
 pub(crate) fn can_use_subtractive_seven_octave_moe_coop(
     ctx: &NextGenVulkanContext,
@@ -139,17 +139,19 @@ fn plan_subtractive_seven_octave_moe_split_k(
     let tiles_per_slice = groups_per_slice.saturating_mul(effective_group_k);
 
     // Size concurrent-aware power-of-two `deep_slices in {0, 1, 2, 4}` (`target_deep = 8 * CUs`,
-    // matching `verify_dispatch.rs`: capped to `1` when `base_wgs >= 384`, `2` when `>= 128`,
-    // `4` otherwise) within remaining `max_partials_bytes` so `Pass 1B` avoids excess serial
-    // `skip_iter` header walks and `Pass 2` partial-slice bandwidth without reducing `primary_slices`.
-    let max_deep_slices: u32 = if base_wgs >= 384 {
+    // matching `verify_dispatch.rs`: capped to `1` when `base_wgs >= 6 * CUs`, `2` when
+    // `>= 2 * CUs`, `4` otherwise; preserving `384`/`128` at `64` CUs) within remaining
+    // `max_partials_bytes` so `Pass 1B` avoids excess serial `skip_iter` header walks and
+    // `Pass 2` partial-slice bandwidth without reducing `primary_slices`.
+    let effective_cus = num_compute_units.max(1);
+    let max_deep_slices: u32 = if base_wgs >= effective_cus.saturating_mul(6) {
         1
-    } else if base_wgs >= 128 {
+    } else if base_wgs >= effective_cus.saturating_mul(2) {
         2
     } else {
         4
     };
-    let target_deep_wgs = num_compute_units.max(1).saturating_mul(8);
+    let target_deep_wgs = effective_cus.saturating_mul(8);
     let mut deep_slices: u32 = if !has_deep_bands {
         0
     } else {
@@ -241,7 +243,6 @@ fn ensure_subtractive_moe_stage_a(
         k: orig_k,
         with_funnel_norms: false,
         is_karatsuba: true,
-        is_bitnest1r: false,
         is_subtractive_seven_octave: true,
         act_layout_mode: ACT_LAYOUT_MODE_MOE_PER_TOKEN,
         group_k_blocks: effective_group_k,
@@ -269,7 +270,7 @@ fn ensure_subtractive_moe_stage_a(
         )?;
         return Ok(());
     }
-    // Caller immediately follows with independent `moe_group_routes_bf16` (which emits a single
+    // Caller immediately follows with independent `moe_bf16_group_routes_core13` (which emits a single
     // shared `compute_barrier()` covering both `sliced_act_buf` and `moe_grouped_routes_buf`).
     let base_words = n_input_tokens
         .saturating_mul(num_blk64)
@@ -378,10 +379,10 @@ fn record_subtractive_moe_pass1_job(
     if !use_coop {
         if run_primary {
             let shader = match (is_fp16, ctx_has_int_dot(ctx)) {
-                (true, true) => "moe_gemm_3d_fp16_subtractive_four_octave_sdot",
-                (true, false) => "moe_gemm_3d_fp16_subtractive_four_octave_swar",
-                (false, true) => "moe_gemm_3d_subtractive_seven_octave_sdot",
-                (false, false) => "moe_gemm_3d_subtractive_seven_octave_swar",
+                (true, true) => "moe_fp16_gemm_3d_subtractive_four_octave_sdot",
+                (true, false) => "moe_fp16_gemm_3d_subtractive_four_octave_core13",
+                (false, true) => "moe_bf16_gemm_3d_subtractive_seven_octave_sdot",
+                (false, false) => "moe_bf16_gemm_3d_subtractive_seven_octave_core13",
             };
             let pipe = ctx.load_pipeline(shader, NextGenLayoutKind::LayoutB, Some(wg_size))?;
             let mut tier_bc_pc = base_pc;
@@ -416,10 +417,10 @@ fn record_subtractive_moe_pass1_job(
             || (b1.orig_m % 16 != 0)
             || (b1.orig_k % 64 != 0);
         let primary_shader = match (is_fp16, use_multimode_ragged) {
-            (true, true) => "moe_gemm_3d_fp16_subtractive_four_octave_multimode_ragged_coop",
-            (true, false) => "moe_gemm_3d_fp16_subtractive_four_octave_dual_window_coop",
-            (false, true) => "moe_gemm_3d_subtractive_seven_octave_multimode_ragged_coop",
-            (false, false) => "moe_gemm_3d_subtractive_seven_octave_dual_window_coop",
+            (true, true) => "moe_fp16_gemm_3d_subtractive_four_octave_multimode_ragged_coop",
+            (true, false) => "moe_fp16_gemm_3d_subtractive_four_octave_dual_window_coop",
+            (false, true) => "moe_bf16_gemm_3d_subtractive_seven_octave_multimode_ragged_coop",
+            (false, false) => "moe_bf16_gemm_3d_subtractive_seven_octave_dual_window_coop",
         };
         let primary_pipe =
             ctx.load_pipeline(primary_shader, NextGenLayoutKind::LayoutB, Some(wg_size))?;
@@ -446,9 +447,9 @@ fn record_subtractive_moe_pass1_job(
 
     if run_deep && deep_slices > 0 {
         let deep_shader = if is_fp16 {
-            "moe_gemm_3d_fp16_subtractive_four_octave_deep_bands_mad"
+            "moe_fp16_gemm_3d_subtractive_four_octave_deep_bands_core13"
         } else {
-            "moe_gemm_3d_subtractive_seven_octave_deep_bands_mad"
+            "moe_bf16_gemm_3d_subtractive_seven_octave_deep_bands_core13"
         };
         let deep_pipe = ctx.load_pipeline(deep_shader, NextGenLayoutKind::LayoutB, Some(wg_size))?;
         let mut deep_pc = base_pc;
@@ -473,12 +474,31 @@ fn record_subtractive_moe_pass1_job(
     Ok(())
 }
 
+/// Deferred cold-Kulisch indirect dispatch descriptor for a `3D` MoE `SubtractiveSevenOctave` /
+/// `Fp16SubtractiveFourOctave` epilogue pass.
+struct PendingSubtractiveMoeCold {
+    cold_shader: &'static str,
+    weight_buf1: BufferBinding,
+    weight_buf2: BufferBinding,
+    out_binding: BufferBinding,
+    aux_routing_buf: BufferBinding,
+    push_constants: MatrixPushConstants,
+    lease: crate::next_gen_runtime::dispatch_matrix::KulischLaneLease,
+}
+
+/// Record the `Pass 2` epilogue producer for a `3D` MoE slab on `lane_index`, returning a deferred
+/// cold-Kulisch descriptor when the slab requires cold failover.
 #[allow(clippy::too_many_arguments)]
-fn record_subtractive_moe_pass2_epilogue(
+fn record_subtractive_moe_pass2_epilogue_producer(
     ctx: &NextGenVulkanContext,
     rec: &mut NextGenCommandRecorder<'_>,
-    scratch: &MatrixDispatchScratch,
+    scratch: &mut MatrixDispatchScratch,
+    weight_slab: &LoadedNextGenWeight,
     orig_m: u32,
+    orig_k: u32,
+    effective_group_k: u32,
+    aux_routing_buf: BufferBinding,
+    route_word_offset: u32,
     chunk_assignments: u32,
     chunk_assign_offset: u32,
     total_slices: u32,
@@ -486,47 +506,282 @@ fn record_subtractive_moe_pass2_epilogue(
     out_binding: BufferBinding,
     act_dtype: NextGenDtype,
     out_dtype: NextGenDtype,
-) -> Result<(), String> {
+    lane_index: usize,
+) -> Result<Option<PendingSubtractiveMoeCold>, String> {
     if !matches!(
         scratch.verify_stage_filter,
         VerifyStageFilter::All | VerifyStageFilter::Pass2EpilogueOnly
     ) {
-        return Ok(());
+        return Ok(None);
     }
     let fmt_id = if act_dtype == NextGenDtype::Fp16 {
         FormatId::Fp16SubtractiveFourOctave
     } else {
         FormatId::Bf16SubtractiveSevenOctave
     };
-    let mut epilogue_pc = MatrixPushConstants::default();
-    epilogue_pc.m = orig_m;
-    epilogue_pc.n = chunk_assignments;
-    epilogue_pc.split_k_slices = total_slices;
-    epilogue_pc.token_offset = chunk_assign_offset;
-    epilogue_pc.out_row_stride_u32 = if out_dtype == NextGenDtype::Fp32 {
+    let b1 = weight_slab.buf1_header.as_ref();
+    let b2 = weight_slab.buf2_header.as_ref();
+    let mut base_mpc = MatrixPushConstants::default();
+    base_mpc.m = orig_m;
+    base_mpc.n = chunk_assignments;
+    base_mpc.k = orig_k;
+    base_mpc.num_blk64 = orig_k.div_ceil(64);
+    base_mpc.num_m_tiles = orig_m.div_ceil(16);
+    base_mpc.split_k_slices = total_slices;
+    base_mpc.token_offset = chunk_assign_offset;
+    base_mpc.out_row_stride_u32 = if out_dtype == NextGenDtype::Fp32 {
         orig_m
     } else {
         orig_m.div_ceil(2)
     };
-    epilogue_pc.flags = out_dtype.as_u32()
+    base_mpc.flags = out_dtype.as_u32()
         | (act_dtype.as_u32() << 4)
-        | (fmt_id.as_u32() << PC_FLAG_FORMAT_ID_SHIFT);
+        | (fmt_id.as_u32() << PC_FLAG_FORMAT_ID_SHIFT)
+        | PC_FLAG_IS_MOE_3D
+        | ((ACT_LAYOUT_MODE_MOE_PER_TOKEN & 0x3) << PC_FLAG_ACT_LAYOUT_MODE_SHIFT);
+    base_mpc.set_group_k_blocks(effective_group_k);
+
+    let build_header_backed_epilogue_pc =
+        |b1_hdr: &Buffer1Header, lease: &crate::next_gen_runtime::dispatch_matrix::KulischLaneLease| -> MatrixPushConstants {
+            let mut epilogue_pc = SubtractiveSevenOctavePushConstants::from_headers(
+                b1_hdr,
+                b2,
+                chunk_assignments,
+                act_dtype,
+                out_dtype,
+            );
+            epilogue_pc.m = orig_m;
+            epilogue_pc.k = orig_k;
+            epilogue_pc.num_blk64 = orig_k.div_ceil(64);
+            epilogue_pc.num_m_tiles = orig_m.div_ceil(16);
+            epilogue_pc.split_k_slices = total_slices;
+            epilogue_pc.token_offset = chunk_assign_offset;
+            epilogue_pc.out_row_stride_u32 = base_mpc.out_row_stride_u32;
+            epilogue_pc.aux_word_offset = route_word_offset;
+            epilogue_pc.group_k_blocks = effective_group_k.max(1);
+            epilogue_pc.flags |= PC_FLAG_IS_MOE_3D
+                | ((ACT_LAYOUT_MODE_MOE_PER_TOKEN & 0x3) << PC_FLAG_ACT_LAYOUT_MODE_SHIFT);
+            epilogue_pc.flags &= !crate::next_gen_runtime::abi::PC_FLAG_SUBTRACTIVE_KULISCH_SLOT_1;
+            epilogue_pc.flags |=
+                lease.slot_flag(crate::next_gen_runtime::abi::PC_FLAG_SUBTRACTIVE_KULISCH_SLOT_1);
+            bytemuck::cast(epilogue_pc)
+        };
+
+    if fmt_id == FormatId::Bf16SubtractiveSevenOctave {
+        if let Some(b1_hdr) = b1 {
+            let lease = scratch.lease_kulisch_lane(lane_index);
+            let k_mpc = build_header_backed_epilogue_pc(b1_hdr, &lease);
+            let epilogue_wg = clamp_subtractive_wg_size(ctx, 128);
+            let ep_shader = if out_dtype == NextGenDtype::Fp16 {
+                "epilogue_fp16_splitk_rne_core13"
+            } else {
+                "epilogue_bf16_subtractive_splitk_kulisch_rne_core13"
+            };
+            let ep_pipe = ctx.load_pipeline(ep_shader, NextGenLayoutKind::LayoutA, Some(epilogue_wg))?;
+            let ep_bindings = [
+                partials_binding,
+                ctx.dummy_binding(),
+                out_binding,
+                lease.producer_binding,
+            ];
+            if out_dtype == NextGenDtype::Fp16 {
+                let items = k_mpc.m.div_ceil(2);
+                rec.dispatch(
+                    &ep_pipe,
+                    &ep_bindings,
+                    &k_mpc,
+                    items.div_ceil(epilogue_wg).max(1),
+                    chunk_assignments,
+                    1,
+                )?;
+            } else {
+                let token_tile_shift: u32 = if chunk_assignments <= 1 {
+                    0
+                } else if chunk_assignments <= 2 {
+                    1
+                } else if chunk_assignments <= 4 {
+                    2
+                } else if chunk_assignments <= 8 {
+                    3
+                } else {
+                    4
+                };
+                let token_tile_size = 1u32 << token_tile_shift;
+                let rows_per_workgroup = (epilogue_wg >> token_tile_shift).max(1);
+                rec.dispatch(
+                    &ep_pipe,
+                    &ep_bindings,
+                    &k_mpc,
+                    k_mpc.m.div_ceil(rows_per_workgroup).max(1),
+                    chunk_assignments.div_ceil(token_tile_size).max(1),
+                    1,
+                )?;
+            }
+            let w2_binding = weight_slab
+                .weight_buf2
+                .as_deref()
+                .map(BufferBinding::whole)
+                .unwrap_or_else(|| ctx.dummy_binding());
+            return Ok(Some(PendingSubtractiveMoeCold {
+                cold_shader: "epilogue_bf16_kulisch_cold_subtractive_moe_core13",
+                weight_buf1: BufferBinding::whole(&weight_slab.weight_buf1),
+                weight_buf2: w2_binding,
+                out_binding,
+                aux_routing_buf,
+                push_constants: k_mpc,
+                lease,
+            }));
+        }
+    }
+    if fmt_id == FormatId::Fp16SubtractiveFourOctave {
+        let epilogue_wg = clamp_subtractive_wg_size(ctx, 128);
+        let ep_pipe = ctx.load_pipeline(
+            "epilogue_fp16_splitk_rne_core13",
+            NextGenLayoutKind::LayoutA,
+            Some(epilogue_wg),
+        )?;
+        let lease = scratch.lease_kulisch_lane(lane_index);
+        let k_mpc = if let Some(b1_hdr) = b1 {
+            build_header_backed_epilogue_pc(b1_hdr, &lease)
+        } else {
+            let mut fallback_pc = base_mpc;
+            fallback_pc.aux_word_offset = route_word_offset;
+            fallback_pc.flags &= !crate::next_gen_runtime::abi::PC_FLAG_SUBTRACTIVE_KULISCH_SLOT_1;
+            fallback_pc.flags |=
+                lease.slot_flag(crate::next_gen_runtime::abi::PC_FLAG_SUBTRACTIVE_KULISCH_SLOT_1);
+            fallback_pc
+        };
+        let ep_bindings = [
+            partials_binding,
+            ctx.dummy_binding(),
+            out_binding,
+            lease.producer_binding,
+        ];
+        let items = k_mpc.m.div_ceil(2);
+        rec.dispatch(
+            &ep_pipe,
+            &ep_bindings,
+            &k_mpc,
+            items.div_ceil(epilogue_wg).max(1),
+            chunk_assignments,
+            1,
+        )?;
+        if b1.is_some() {
+            let w2_binding = weight_slab
+                .weight_buf2
+                .as_deref()
+                .map(BufferBinding::whole)
+                .unwrap_or_else(|| ctx.dummy_binding());
+            return Ok(Some(PendingSubtractiveMoeCold {
+                cold_shader: "epilogue_fp16_kulisch_cold_subtractive_moe_core13",
+                weight_buf1: BufferBinding::whole(&weight_slab.weight_buf1),
+                weight_buf2: w2_binding,
+                out_binding,
+                aux_routing_buf,
+                push_constants: k_mpc,
+                lease,
+            }));
+        }
+        return Ok(None);
+    }
     record_subtractive_seven_octave_epilogue(
         ctx,
         rec,
         None,
         out_binding,
         partials_binding,
-        &epilogue_pc,
+        &base_mpc,
         chunk_assignments,
         out_dtype,
+    )?;
+    Ok(None)
+}
+
+/// Record one deferred cold-Kulisch indirect dispatch for a `3D` MoE slab.
+fn record_subtractive_moe_cold_indirect(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    scratch: &MatrixDispatchScratch,
+    pending: &PendingSubtractiveMoeCold,
+) -> Result<(), String> {
+    let cold_pipe = ctx.load_pipeline(
+        pending.cold_shader,
+        NextGenLayoutKind::LayoutE,
+        Some(clamp_subtractive_wg_size(ctx, 64)),
+    )?;
+    let cold_bindings = [
+        pending.weight_buf1,
+        pending.weight_buf2,
+        BufferBinding::whole(&scratch.sliced_act_buf),
+        ctx.dummy_binding(),
+        pending.out_binding,
+        pending.aux_routing_buf,
+        pending.lease.worklist_binding,
+    ];
+    rec.dispatch_indirect(
+        &cold_pipe,
+        &cold_bindings,
+        &pending.push_constants,
+        pending.lease.indirect_buffer,
+        pending.lease.indirect_offset,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_subtractive_moe_pass2_epilogue(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut MatrixDispatchScratch,
+    weight_slab: &LoadedNextGenWeight,
+    orig_m: u32,
+    orig_k: u32,
+    effective_group_k: u32,
+    aux_routing_buf: BufferBinding,
+    route_word_offset: u32,
+    chunk_assignments: u32,
+    chunk_assign_offset: u32,
+    total_slices: u32,
+    partials_binding: BufferBinding,
+    out_binding: BufferBinding,
+    act_dtype: NextGenDtype,
+    out_dtype: NextGenDtype,
+    emit_trailing_barrier: bool,
+) -> Result<(), String> {
+    if let Some(pending_cold) = record_subtractive_moe_pass2_epilogue_producer(
+        ctx,
+        rec,
+        scratch,
+        weight_slab,
+        orig_m,
+        orig_k,
+        effective_group_k,
+        aux_routing_buf,
+        route_word_offset,
+        chunk_assignments,
+        chunk_assign_offset,
+        total_slices,
+        partials_binding,
+        out_binding,
+        act_dtype,
+        out_dtype,
+        0,
+    )? {
+        crate::next_gen_runtime::dispatch_matrix::record_batched_kulisch_indirects(
+            rec,
+            &[pending_cold],
+            emit_trailing_barrier,
+            |rec, pending| record_subtractive_moe_cold_indirect(ctx, rec, scratch, pending),
+        )?;
+    } else if emit_trailing_barrier {
+        rec.compute_barrier();
+    }
+    Ok(())
+}
+
 /// Record a standalone `FormatId::Bf16SubtractiveSevenOctave` `3D [E, M, K]` MoE projection via
-/// `act_preslice_subtractive_seven_octave` (`ACT_LAYOUT_MODE_MOE_PER_TOKEN`) +
-/// `moe_group_routes_bf16` (`cap4`) + `moe_gemm_3d_subtractive_seven_octave_{dual_window,multimode_ragged}_coop` +
-/// optional `moe_gemm_3d_subtractive_seven_octave_deep_bands_mad` + `epilogue_subtractive_splitk_rne`,
+/// `stage_a_bf16_activation_preslice_subtractive_seven_octave_core13` (`ACT_LAYOUT_MODE_MOE_PER_TOKEN`) +
+/// `moe_bf16_group_routes_core13` (`cap4`) + `moe_gemm_3d_subtractive_seven_octave_{dual_window,multimode_ragged}_coop` +
+/// optional `moe_bf16_gemm_3d_subtractive_seven_octave_deep_bands_core13` + `epilogue_bf16_subtractive_splitk_rne_core13`,
 /// chunking assignments automatically whenever `n_assignments` exceeds scratch capacity.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_subtractive_seven_octave_moe_3d(
@@ -727,11 +982,17 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d(
         )?;
         rec.compute_barrier();
 
+        let next_chunk_offset = chunk_offset + chunk_n;
         record_subtractive_moe_pass2_epilogue(
             ctx,
             rec,
             scratch,
+            weight_slab,
             b1.orig_m,
+            b1.orig_k,
+            effective_group_k,
+            aux_routing_buf,
+            chunk_aux_off,
             chunk_n,
             chunk_offset,
             total_slices,
@@ -739,12 +1000,10 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d(
             out_bf16,
             act_dtype,
             out_dtype,
+            next_chunk_offset < n_assignments || emit_trailing_barrier,
         )?;
 
-        chunk_offset += chunk_n;
-        if chunk_offset < n_assignments || emit_trailing_barrier {
-            rec.compute_barrier();
-        }
+        chunk_offset = next_chunk_offset;
     }
 
     Ok(())
@@ -752,7 +1011,7 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d(
 
 /// Record `{gate_slab, up_slab}` `FormatId::Bf16SubtractiveSevenOctave` `3D` MoE sibling
 /// projections with a single shared `Stage A` (`ACT_LAYOUT_MODE_MOE_PER_TOKEN`) and single shared
-/// `moe_group_routes_bf16` dispatch per chunk, binding strictly disjoint `splitk_partials_buf`
+/// `moe_bf16_group_routes_core13` dispatch per chunk, binding strictly disjoint `splitk_partials_buf`
 /// slices so `gate` and `up` overlap `Pass 1A/1B` and `Pass 2` concurrently with zero data races
 /// (falling back to barrier-serialized `gate` -> `up` if scratch cannot hold both slices at once).
 #[allow(clippy::too_many_arguments)]
@@ -1055,11 +1314,17 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_pair(
             )?;
             rec.compute_barrier();
 
-            record_subtractive_moe_pass2_epilogue(
+            let mut pending_cold = Vec::with_capacity(2);
+            if let Some(pending) = record_subtractive_moe_pass2_epilogue_producer(
                 ctx,
                 rec,
                 scratch,
+                gate_slab,
                 gate_b1.orig_m,
+                gate_b1.orig_k,
+                gate_group_k,
+                aux_routing_buf,
+                chunk_aux_off,
                 chunk_n,
                 chunk_offset,
                 gate_plan.2,
@@ -1067,12 +1332,20 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_pair(
                 gate_out_bf16,
                 act_dtype,
                 out_dtype,
-            )?;
-            record_subtractive_moe_pass2_epilogue(
+                0,
+            )? {
+                pending_cold.push(pending);
+            }
+            if let Some(pending) = record_subtractive_moe_pass2_epilogue_producer(
                 ctx,
                 rec,
                 scratch,
+                up_slab,
                 up_b1.orig_m,
+                up_b1.orig_k,
+                up_group_k,
+                aux_routing_buf,
+                chunk_aux_off,
                 chunk_n,
                 chunk_offset,
                 up_plan.2,
@@ -1080,8 +1353,20 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_pair(
                 up_out_bf16,
                 act_dtype,
                 out_dtype,
-            )?;
-            rec.compute_barrier();
+                1,
+            )? {
+                pending_cold.push(pending);
+            }
+            if pending_cold.is_empty() {
+                rec.compute_barrier();
+            } else {
+                crate::next_gen_runtime::dispatch_matrix::record_batched_kulisch_indirects(
+                    rec,
+                    &pending_cold,
+                    true,
+                    |rec, pending| record_subtractive_moe_cold_indirect(ctx, rec, scratch, pending),
+                )?;
+            }
         } else {
             // Safe serialized fallback sharing the already-computed Stage A and routing buffer.
             for (slab, b1, group_k, has_deep, grid_x, out_binding) in [
@@ -1135,7 +1420,12 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_pair(
                     ctx,
                     rec,
                     scratch,
+                    slab,
                     b1.orig_m,
+                    b1.orig_k,
+                    group_k,
+                    aux_routing_buf,
+                    chunk_aux_off,
                     chunk_n,
                     chunk_offset,
                     total_slices,
@@ -1143,8 +1433,8 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_pair(
                     out_binding,
                     act_dtype,
                     out_dtype,
+                    true,
                 )?;
-                rec.compute_barrier();
             }
         }
 

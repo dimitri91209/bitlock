@@ -14,6 +14,7 @@ layout(std430, binding = 3) readonly  buffer RawActBuffer           { uint  data
 layout(std430, binding = 4)           buffer OutputOrPartialsBuffer { uint  data[]; } out_buf;
 layout(std430, binding = 4)           buffer PartialsU4Buffer       { uvec4 data[]; } partials_u4_buf;
 layout(std430, binding = 5) readonly  buffer BiasBuffer             { uint  data[]; } bias_buf;
+layout(std430, binding = 6)           buffer KulischColdBuffer      { uint  data[]; } kulisch_buf;
 
 // 7,184 B LDS (<= 16,384 B): weights + 1-deep LDS cache + 16-token cached activations
 shared uint smem_esc_prefix[32];
@@ -435,6 +436,16 @@ void main() {
             } else {
                 enc = sticky_i64_to_bf16_rne(tot);
             }
+            uint slot_idx    = ((pc.flags & PC_FLAG_KULISCH_SLOT_1) != 0u) ? 1u : 0u;
+            uint k_log2_ceil = (pc.K <= 1u) ? 0u : uint(findMSB(pc.K - 1u) + 1);
+            if (sticky64_interval_needs_cold(tot, k_log2_ceil, out_f32 ? 2u : 0u)) {
+                uint worklist_idx      = atomicAdd(kulisch_buf.data[slot_idx * 64u], 1u);
+                uint worklist_word_off = 128u + (worklist_idx << 2u);
+                kulisch_buf.data[worklist_word_off + 0u] = row_g;
+                kulisch_buf.data[worklist_word_off + 1u] = token_base + tok_loc;
+                kulisch_buf.data[worklist_word_off + 2u] = 1023u;
+                kulisch_buf.data[worklist_word_off + 3u] = (tot.flags >> STICKY64_ERR_EXP_SHIFT) & STICKY64_EXP_MASK;
+            }
         }
         if (!out_f32) {
             if (tid < 256u) smem_out_bf16[tid] = enc;
@@ -451,5 +462,9 @@ void main() {
                 }
             }
         }
+    }
+    if (!is_split_k && gl_WorkGroupID == uvec3(0u) && tid == 0u) {
+        uint partner_slot = ((pc.flags & PC_FLAG_KULISCH_SLOT_1) != 0u) ? 0u : 1u;
+        kulisch_buf.data[partner_slot * 64u] = 0u;
     }
 }

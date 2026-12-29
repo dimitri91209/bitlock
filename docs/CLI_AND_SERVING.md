@@ -32,18 +32,19 @@ You can also run `./engine/target/release/bitlock --config bitlock.yaml`.
 BITLOCK_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" \
   ./engine/target/release/bitlock gpu-verify --backend vulkan
 
-# Pure-Rust Eager + Command-Buffer Graph decode benchmark
+# Pure-Rust Eager + Command-Buffer Graph decode benchmark (pass your GPU's CU/SM/Xe-Core count via --compute-units)
 BITLOCK_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" \
   ./engine/target/release/bitlock model-bench \
   --model ./models/OLMoE-1B-7B-0924-Instruct-bitlock \
-  --backend vulkan --graph --gen-tokens 64 --max-seq-len 2048
+  --backend vulkan --compute-units 64 --graph --gen-tokens 64 --max-seq-len 2048
 
 # Pure-Rust text or token-ID generation (dynamically defaults to checkpoint generation_config.json / .safetensors sampling metadata;
-# supports --prompt, --prompt-ids, --tokens, --temperature, --top-p, --top-k, --min-p, --repetition-penalty, --frequency-penalty,
-# --presence-penalty, --seed, --greedy, --ignore-eos, --max-seq-len, --max-batch-n, --mode auto|eager|direct|spec, --compare-native)
+# supports --prompt, --prompt-ids, --tokens, --compute-units <N|auto>, --temperature, --top-p, --top-k, --min-p, --repetition-penalty,
+# --frequency-penalty, --presence-penalty, --seed, --greedy, --ignore-eos, --max-seq-len, --max-batch-n, --mode auto|eager|direct|spec, --compare-native)
 BITLOCK_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" \
   ./engine/target/release/bitlock generate \
   --model ./models/Qwen3-8B-bitlock \
+  --compute-units 64 \
   --prompt "Explain how CPU caches accelerate matrix multiplication." \
   --tokens 128 --seed 42
 ```
@@ -57,11 +58,12 @@ BITLOCK_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" \
 Single-binary OpenAI-compatible HTTP/1.1 + SSE server with an embedded browser chat UI (no Python, no npm/node build step, pre-vendored `tokenizers` + `minijinja`):
 
 ```bash
-# Local desktop browser (opens http://127.0.0.1:8096 automatically with --open)
+# Local desktop browser (opens http://127.0.0.1:8096 automatically with --open; pass --compute-units <N> for your GPU)
 BITLOCK_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" \
   ./engine/target/release/bitlock --serve \
   --model ./models/Qwen3-8B-bitlock \
   --models-dir ./models \
+  --compute-units 64 \
   --max-seq-len 4096 \
   --open
 
@@ -72,7 +74,7 @@ BITLOCK_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" \
   --lan --port 8096
 ```
 
-**Endpoints:** `GET /` and `GET /index.html` (embedded web UI), `OPTIONS *` (CORS), `GET /health`, `GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions`, `POST /v1/completions`, `GET /api/models`, `GET /api/status` (lock-free), `GET /api/access` and `POST /api/access` (live LAN toggle and server password without unloading models), `GET /api/browse-dirs` (cross-OS server folder picker), `GET /api/ckpt-config`, `POST /api/ckpt-config` (persists server-wide Disk KV Cache defaults in `$XDG_CONFIG_HOME/bitlock/serve_defaults.json` on Linux/Android, `~/Library/Application Support/bitlock/serve_defaults.json` on macOS, or `%APPDATA%\bitlock\serve_defaults.json` on Windows), `GET /api/model-dirs`, `POST /api/model-dirs`, `GET /api/quant-options` (excludes already-quantized checkpoints and surfaces dynamic Rec badges), `POST /api/quantize`, `GET /api/quantize/status`, `POST /api/quantize/cancel`, `POST /api/load`, `POST /api/unload`, and `POST /api/stop` (cancels the active turn in place).
+**Endpoints:** `GET /` and `GET /index.html` (embedded web UI), `OPTIONS *` (CORS), `GET /health`, `GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions`, `POST /v1/completions`, `GET /api/models`, `GET /api/status` (lock-free, includes `runtime_config` GPU Compute Units snapshot), `GET /api/runtime-config` and `POST /api/runtime-config` (live GPU Compute Units override, persisted to `serve_defaults.json`, invalidating cached decode graphs without unloading the active model), `GET /api/access` and `POST /api/access` (live LAN toggle and server password without unloading models), `GET /api/browse-dirs` (cross-OS server folder picker), `GET /api/ckpt-config`, `POST /api/ckpt-config` (persists server-wide Disk KV Cache defaults in `$XDG_CONFIG_HOME/bitlock/serve_defaults.json` on Linux/Android, `~/Library/Application Support/bitlock/serve_defaults.json` on macOS, or `%APPDATA%\bitlock\serve_defaults.json` on Windows), `GET /api/model-dirs`, `POST /api/model-dirs`, `GET /api/quant-options` (excludes already-quantized checkpoints and surfaces dynamic Rec badges), `POST /api/quantize`, `GET /api/quantize/status`, `POST /api/quantize/cancel`, `POST /api/load`, `POST /api/unload`, and `POST /api/stop` (cancels the active turn in place).
 
 **Flags:**
 
@@ -87,6 +89,7 @@ BITLOCK_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" \
 | `--max-seq-len <N>` | VRAM-aware auto | Static KV cache size in tokens (`>= 16`; `auto` reserves `max(512 MiB, free_vram / 16)` headroom, divides leftover VRAM by `kv_bytes_per_token`, aligns down to `128`, clamps to `model_max_position_embeddings` or `4096` if unset, and floors at `16`). Returns HTTP 400 `context_length_exceeded` if `prompt_tokens >= max_seq_len`. |
 | `--kv-dtype <dtype>` | `auto` | Native KV-cache precision (`auto`, `bf16`, `fp16`, `fp32`). Quantized options (`fp8`, `int8`, `int4`) are Roadmap Item 2 and currently rejected. |
 | `--backend <name>` | `auto` | Execution backend (`auto`, `vulkan`; `hip` is accepted by the parser only for legacy ABI compatibility while Vulkan `1.3+` is active). |
+| `--compute-units <N\|auto>` | `auto` (`64` discrete / `16` integrated) | Override GPU Compute Unit count (**AMD CU / NVIDIA SM / Intel Xe-Core**, `1..=4096` or `auto`/`0`). Vulkan cannot query CU count directly; setting your GPU's exact count scales Split-K and workgroup planners for peak throughput and can also be updated live in the Web UI Settings drawer (`/api/runtime-config`). |
 | `--ckpt-dir <dir>` | OS cache dir | Persistent KV disk checkpoint directory (`$XDG_CACHE_HOME/bitlock/kv_checkpoints` on Linux/Android, `~/Library/Caches/bitlock/kv_checkpoints` on macOS, `%LOCALAPPDATA%\bitlock\kv_checkpoints` on Windows). |
 | `--max-slots <N>` | 8 | Maximum LRU conversation slots retained on disk (0 disables KV disk caching). |
 | `--min-tokens <N>` | 4096 | Minimum conversation token count before writing a disk KV checkpoint. |
@@ -127,7 +130,7 @@ Generate launcher scripts and JSON configs for `bitlock --serve`, OpenCode, and 
   --out-dir runtime_configs
 ```
 
-- **Native Server / OpenCode / Lemonade:** Run `bash runtime_configs/run_bitlock_serve.sh` (or `run_bitlock_serve.ps1` on Windows), then launch OpenCode via `bash runtime_configs/run_opencode_bitlock.sh` or register with Lemonade via `bash runtime_configs/register_lemonade_bitlock.sh`.
+- **Native Server / OpenCode / Lemonade:** Run `bash runtime_configs/run_bitlock_serve.sh` (or the generated `runtime_configs/run_bitlock_serve.ps1` on Windows), then launch OpenCode via `bash runtime_configs/run_opencode_bitlock.sh` or register with Lemonade via `bash runtime_configs/register_lemonade_bitlock.sh`.
 
 ---
 
@@ -153,21 +156,24 @@ ExactFunnel Plane-B vocabulary tails stay in GPU VRAM when they fit within `BITL
 
 ## 4. CLI Subcommands & Policies
 
-Precedence order: `BITLOCK_*` env vars < `--config bitlock.yaml` < CLI flags. Global flags: `-h` / `--help` / `help`, `-V` / `--version`, `--config <bitlock.yaml>`, `--max-memory` (alias `--mem-max`), `--vram-max`, `--threads`, `--disable-*`, `--report-out`.
+Precedence order: `BITLOCK_*` env vars < `--config bitlock.yaml` < CLI flags. Global flags: `-h` / `--help` / `help`, `-V` / `--version`, `--config <bitlock.yaml>`, `--compute-units <N|auto>`, `--max-memory` (alias `--mem-max`), `--vram-max`, `--threads`, `--disable-*`, `--report-out`.
 
 - `quantize-model`: quantize a `.safetensors` directory or file (`--input` / `-i`, `--output` / `-o`, `--format safetensors`, `--max-memory`, `--vram-max`, `--threads`, `--roofline-passthrough`, `--disable-*`, `--report-out`).
 - `verify`: bit-for-bit lossless check against the unmodified original `.safetensors` (`--input` / `-i`, `--original`, `--with-inspect`, `--max-memory`, `--threads`, `--report-out`).
 - `inspect`: emit JSON breakdown of per-tensor formats, plane sizes, and compression ratios (`--input` / `-i`, `--max-memory`, `--report-out`).
 - `dequantize`: reconstruct bit-exact native `.safetensors` shards from a quantized checkpoint (`--input` / `-i`, `--output` / `-o`, `--max-memory`, `--threads`, `--report-out`).
-- `gpu-verify`: run the built-in pure-integer `u32` Vulkan GPU self-test (`--backend vulkan`, `--max-memory`, `--vram-max`, `--disable-*`, `--report-out`).
-- `model-bench`: pure-Rust `BitLockModelRunner` greedy generation and throughput benchmark (`--model` / `-m`, `--backend` / `-b` `vulkan`, `--graph`, `--prompt`, `--prompt-ids`, `--gen-tokens`, `--iters`, `--warmup-ms`, `--max-seq-len`, `--report-out`).
+- `gpu-verify`: run the built-in pure-integer `u32` Vulkan GPU self-test (`--backend vulkan`, `--compute-units <N|auto>`, `--max-memory`, `--vram-max`, `--disable-*`, `--report-out`).
+- `model-bench`: pure-Rust `BitLockModelRunner` greedy generation and throughput benchmark (`--model` / `-m`, `--backend` / `-b` `vulkan`, `--compute-units <N|auto>`, `--graph`, `--prompt`, `--prompt-ids`, `--gen-tokens`, `--iters`, `--warmup-ms`, `--max-seq-len`, `--report-out`).
 - `roundtrip`: shard-by-shard in-RAM quantize and bit-exact lossless verify (`--input` / `-i`, `--mode`).
-- `generate`: direct text or token-ID generation on `NextGenTransformerRunner`, inheriting checkpoint sampling defaults when omitted (`--model` / `-m` / `--input` / `-i`, `--prompt <text>`, `--prompt-ids 1,2,3`, `--tokens` / `--max-new-tokens`, `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--repetition-penalty`, `--frequency-penalty`, `--presence-penalty`, `--seed`, `--greedy`, `--ignore-eos`, `--max-seq-len`, `--max-batch-n`, `--mode auto|eager|direct|spec`, `--compare-native <orig_dir>`, `--report-out`).
-- `bench`: direct throughput benchmark on `NextGenTransformerRunner` (`--model` / `-m` / `--input` / `-i`, `--native` / `--original` `<orig_dir>`, `--prompt-ids`, `--tokens` / `--max-new-tokens`, `--warmup`, `--iters`, `--max-seq-len`, `--max-batch-n`, `--report-out`).
+- `generate`: direct text or token-ID generation on `NextGenTransformerRunner`, inheriting checkpoint sampling defaults when omitted (`--model` / `-m` / `--input` / `-i`, `--compute-units <N|auto>`, `--prompt <text>`, `--prompt-ids 1,2,3`, `--tokens` / `--max-new-tokens`, `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--repetition-penalty`, `--frequency-penalty`, `--presence-penalty`, `--seed`, `--greedy`, `--ignore-eos`, `--max-seq-len`, `--max-batch-n`, `--mode auto|eager|direct|spec`, `--compare-native <orig_dir>`, `--report-out`).
+- `bench`: direct throughput benchmark on `NextGenTransformerRunner` (`--model` / `-m` / `--input` / `-i`, `--compute-units <N|auto>`, `--native` / `--original` `<orig_dir>`, `--prompt-ids`, `--tokens` / `--max-new-tokens`, `--warmup`, `--iters`, `--max-seq-len`, `--max-batch-n`, `--report-out`).
 - `--serve` / `serve`: start the native offline Rust OpenAI-compatible HTTP/SSE server and embedded browser chat UI (see [§2](#2-serving-native-server-opencode-lemonade)).
 - `--update` / `update`: dry-run or update pre-vendored `tokenizers`, `minijinja`, and `minijinja-contrib` crates and rebuild offline.
-- `emit-configs`: generate native `bitlock --serve`, OpenCode, and Lemonade configs.
+- `emit-configs`: generate native `bitlock --serve`, OpenCode, and Lemonade configs (propagates `BITLOCK_COMPUTE_UNITS` when `--compute-units` or `compute_units:` in `bitlock.yaml` is set).
 - `quantize` / `slice-safetensors`: single-file `.safetensors` quantizer and tensor slicing helper (`--max-tensors <K>`).
+
+### GPU Compute Units (`--compute-units <N|auto>`)
+Vulkan cannot query a GPU's Compute Unit (AMD CU / NVIDIA SM / Intel Xe-Core) count directly, so BitLock estimates `64` for discrete GPUs and `16` for integrated GPUs unless configured. Pass `--compute-units <N|auto>` (`1..=4096` or `auto`/`0`), set `compute_units: <N|auto>` in `bitlock.yaml`, export `BITLOCK_COMPUTE_UNITS=<N>`, or change it live in the Web UI Settings drawer (`POST /api/runtime-config`, which invalidates cached decode graphs immediately without unloading the model).
 
 ### Lossless Mode & Output-Dtype Policies
 - **Single canonical lossless `u32` mode:** BitLock v0.6.0+ uses one bit-exact lossless `u32` format with native IEEE-754 NaN/Inf handling across all 7 input dtypes (legacy `--accuracy-mode` and `--bitwise-strict` flags are silently accepted as compatibility no-ops).
@@ -214,6 +220,7 @@ At runtime, Passthrough tensors execute directly on native pure-integer Vulkan 1
 
 - `BITLOCK_VULKAN_BIN_DIR` (optional; default: `<exe_dir>/gpu_vulkan/bin`, `<exe_dir>/../gpu_vulkan/bin`, `<exe_dir>/../share/bitlock/gpu_vulkan/bin`, `<exe_dir>/../../gpu_vulkan/bin`, `<repo>/gpu_vulkan/bin`, or `./gpu_vulkan/bin`): custom `.spv` and `manifest.json` directory (related shader path overrides: `BITLOCK_NEXTGEN_SPV_DIR`, `BITLOCK_SHADER_MANIFEST`).
 - `BITLOCK_VULKAN_DEVICE` (default: `auto`, prioritizing Discrete > Integrated > Virtual > CPU): GPU index or name substring.
+- `BITLOCK_COMPUTE_UNITS` (legacy alias `BITLOCK_VULKAN_CU_COUNT`; default: `auto`, `64` discrete / `16` integrated): override GPU Compute Unit count (**AMD CU / NVIDIA SM / Intel Xe-Core**, `1..=4096` or `auto`/`0`). Precedence: runtime override (CLI `--compute-units` / Web UI `POST /api/runtime-config` / `bitlock.yaml` `compute_units:`) > `BITLOCK_COMPUTE_UNITS` > `BITLOCK_VULKAN_CU_COUNT` > device-type estimate.
 - `BITLOCK_VULKAN_LIB` (default: system `libvulkan` + Homebrew / `$VULKAN_SDK`): custom `libvulkan.so.1` / `vulkan-1.dll` / `libMoltenVK.dylib` path.
 - `BITLOCK_BACKEND` (default: `auto`): select the Vulkan 1.3+ backend (`auto` or `vulkan` / `vk`).
 - `BITLOCK_SELF_SPEC` (default: `1` where Mode-A speculative decode is supported): set `BITLOCK_SELF_SPEC=0` to force direct `N=1` decode when `use_self_spec` is not explicitly overridden per request.
@@ -232,12 +239,12 @@ At runtime, Passthrough tensors execute directly on native pure-integer Vulkan 1
 All components build completely offline:
 
 ```bash
-# 1. Compile & audit all 98 shaders in gpu_vulkan/bin/ (90 backbone/ + 8 conv/) + 173 next_gen Vulkan 1.3 / SPIR-V 1.6 shaders (271 .spv)
+# 1. Compile & audit all 110 shaders in gpu_vulkan/bin/ (102 backbone/ + 8 conv/) + 184 next_gen Vulkan 1.3 / SPIR-V 1.6 shaders (294 .spv)
 #    Requires: glslc, spirv-val, spirv-dis
 PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_vulkan/build_and_audit.py --require-shaders
 PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_vulkan/build_and_audit.py --self-test
-PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_vulkan/next_gen/build_and_audit.py
-# Remaining 103 non-BF16 next_gen shaders use per-dtype scripts under gpu_vulkan/next_gen/<dtype>/build_and_audit.py
+PYTHONDONTWRITEBYTECODE=1 python3 -B gpu_vulkan/next_gen/build_and_audit.py --strict-no-allowlist
+# Remaining 126 non-BF16 next_gen shaders use per-dtype scripts under gpu_vulkan/next_gen/<dtype>/build_and_audit.py
 # (fp16, fp32, fp8, int8, gptq_int4, nvfp4).
 
 # 2. Build Rust CLI (`bitlock`) & C-ABI library (`libbitlock.so`) + unit tests
@@ -245,7 +252,7 @@ CARGO_BUILD_JOBS=8 cargo build --manifest-path engine/Cargo.toml --release --off
 BITLOCK_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" CARGO_BUILD_JOBS=8 \
   cargo test --manifest-path engine/Cargo.toml --release --lib --offline -- --test-threads=1 --skip backends::cpu
 
-# 3. (Optional, Lean 4.35.0) Cold-build & kernel-check all 825 theorems across 36 modules
+# 3. (Optional, Lean 4.35.0) Cold-build & kernel-check all 846 theorems across 37 modules
 (cd proofs && LEAN_NUM_THREADS=4 LAKE_JOBS=4 lake build --no-ansi && \
   LEAN_NUM_THREADS=4 lake env leanchecker --fresh BitLock)
 ```

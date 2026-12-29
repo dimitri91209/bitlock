@@ -23,9 +23,12 @@ use std::path::{Path, PathBuf};
 
 mod benchmark_catalog;
 mod capabilities;
+mod media_spec;
 
 #[cfg(test)]
 mod tests;
+
+pub use media_spec::{AudioPreprocessorSpec, MediaPreprocessorSpec, VisionPreprocessorSpec};
 
 pub use benchmark_catalog::{
     format_x100, json_number_x100, load_canonical_benchmark_recommendations,
@@ -155,6 +158,8 @@ pub struct ModelMetadata {
     pub native_kv_dtype: NativeKvDtype,
     /// Canonical lowercase weight source dtype (`"bf16"`, `"fp16"`, `"fp32"`, `"fp8"`, `"int8"`, `"gptq_int4"`, `"nvfp4"`).
     pub source_dtype: String,
+    /// Ordered distinct source weight dtypes (dominant first), e.g. `["nvfp4", "fp8"]` for mixed-precision models.
+    pub source_dtypes: Vec<String>,
     pub supported_kv_dtypes: Vec<String>,
     pub kv_bytes_per_token: u64,
     pub disk_bytes: u64,
@@ -162,6 +167,8 @@ pub struct ModelMetadata {
     pub quant: QuantFormatInfo,
     pub defaults: CheckpointSamplingDefaults,
     pub multimodal: MultimodalCapabilities,
+    #[serde(default)]
+    pub media_preprocessor: MediaPreprocessorSpec,
     pub template: TemplateCapabilities,
     pub has_tokenizer_json: bool,
 }
@@ -213,6 +220,7 @@ impl ModelMetadata {
         }
 
         let config_val = read_optional_json_file(&abs_dir.join("config.json"));
+        let hf_quant_config_val = read_optional_json_file(&abs_dir.join("hf_quant_config.json"));
         let gen_config_val = read_optional_json_file(&abs_dir.join("generation_config.json"));
         let tok_config_val = read_optional_json_file(&abs_dir.join("tokenizer_config.json"));
         let has_tokenizer_json = abs_dir.join("tokenizer.json").is_file();
@@ -224,27 +232,34 @@ impl ModelMetadata {
         let mut first_weight_dtype: Option<NativeKvDtype> = None;
         let mut first_weight_dtype_raw: Option<String> = None;
         let mut has_bitlock_tensors = false;
+        let mut header_weight_dtypes: [bool; 4] = [false; 4]; // [fp8, bf16, fp16, fp32]
 
         for shard in &shard_paths {
             if let Ok(meta) = fs::metadata(shard) {
                 disk_bytes = disk_bytes.saturating_add(meta.len());
             }
             if let Ok((_hdr_len, _raw, tensors, meta_opt)) = read_safetensors_header_from_file(shard) {
-                if !has_bitlock_tensors
-                    && tensors
-                        .iter()
-                        .any(|t| t.name.ends_with(".bitlock_desc") || t.name.ends_with(".bitlock_planes"))
-                {
-                    has_bitlock_tensors = true;
-                }
-                if first_weight_dtype_raw.is_none() {
-                    if let Some(t) = tensors.iter().find(|t| {
-                        !t.name.ends_with(".bitlock_desc")
-                            && !t.name.ends_with(".bitlock_planes")
-                            && !t.name.ends_with("_scale")
-                    }) {
+                for t in &tensors {
+                    let low_name = t.name.to_ascii_lowercase();
+                    if low_name.contains("bitlock") {
+                        if t.name.ends_with(".bitlock_desc") || t.name.ends_with(".bitlock_planes") {
+                            has_bitlock_tensors = true;
+                        }
+                        continue;
+                    }
+                    if low_name.contains("scale") || low_name.contains("zero") {
+                        continue;
+                    }
+                    if first_weight_dtype_raw.is_none() {
                         first_weight_dtype_raw = Some(t.dtype.clone());
                         first_weight_dtype = NativeKvDtype::from_str_lossy(&t.dtype);
+                    }
+                    match t.dtype.as_str() {
+                        "F8_E4M3" | "F8_E5M2" => header_weight_dtypes[0] = true,
+                        "BF16" => header_weight_dtypes[1] = true,
+                        "F16" => header_weight_dtypes[2] = true,
+                        "F32" => header_weight_dtypes[3] = true,
+                        _ => {}
                     }
                 }
                 // Retain `__metadata__` across all sorted shards `0..N` so multi-shard sampling/EOS
@@ -314,11 +329,34 @@ impl ModelMetadata {
         let native_kv_dtype = dtype_from_cfg
             .or(first_weight_dtype)
             .unwrap_or(NativeKvDtype::Bf16);
-        let source_dtype = detect_source_weight_dtype(
+        let mut source_dtypes = detect_source_weight_dtypes(
+            hf_quant_config_val.as_ref(),
             root_cfg,
             first_weight_dtype_raw.as_deref(),
             native_kv_dtype,
         );
+        // For HF-quantized checkpoints, also surface non-scale weight dtypes present in headers (e.g. FP8, BF16).
+        if hf_quant_config_val.is_some() && !has_bitlock_tensors {
+            for (flag, dt) in [
+                (header_weight_dtypes[0], "fp8"),
+                (header_weight_dtypes[1], "bf16"),
+                (header_weight_dtypes[2], "fp16"),
+                (header_weight_dtypes[3], "fp32"),
+            ] {
+                if flag && !source_dtypes.iter().any(|existing| existing == dt) {
+                    source_dtypes.push(dt.to_string());
+                }
+            }
+        }
+        let source_dtype = source_dtypes
+            .first()
+            .cloned()
+            .unwrap_or_else(|| native_kv_dtype.as_str().to_string());
+        let hf_quant_dtypes = if hf_quant_config_val.is_some() && !has_bitlock_tensors {
+            source_dtypes.clone()
+        } else {
+            Vec::new()
+        };
         let supported_kv_dtypes = vec![native_kv_dtype.as_str().to_string()];
         let kv_bytes_per_token = compute_kv_bytes_per_token(
             num_hidden_layers,
@@ -327,8 +365,15 @@ impl ModelMetadata {
             native_kv_dtype,
         );
 
-        let quant = detect_quant_format(&header_meta_list, has_bitlock_tensors, native_kv_dtype);
+        let quant = detect_quant_format(
+            &header_meta_list,
+            has_bitlock_tensors,
+            native_kv_dtype,
+            &hf_quant_dtypes,
+        );
         let multimodal = detect_multimodal_capabilities(root_cfg, &architectures, &model_type);
+        let media_preprocessor =
+            MediaPreprocessorSpec::from_checkpoint_dir(&abs_dir, root_cfg, &multimodal);
         let template = detect_template_capabilities(
             &abs_dir,
             has_chat_template_file,
@@ -369,6 +414,7 @@ impl ModelMetadata {
             tie_word_embeddings,
             native_kv_dtype,
             source_dtype,
+            source_dtypes,
             supported_kv_dtypes,
             kv_bytes_per_token,
             disk_bytes,
@@ -376,6 +422,7 @@ impl ModelMetadata {
             quant,
             defaults,
             multimodal,
+            media_preprocessor,
             template,
             has_tokenizer_json,
         })
@@ -440,8 +487,12 @@ fn dir_has_safetensors(dir: &Path) -> bool {
     fs::read_dir(dir)
         .ok()
         .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .any(|ent| ent.path().extension().and_then(|x| x.to_str()) == Some("safetensors"))
+            rd.filter_map(|e| e.ok()).any(|ent| {
+                ent.path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x.eq_ignore_ascii_case("safetensors"))
+            })
         })
         .unwrap_or(false)
 }
@@ -452,7 +503,11 @@ fn collect_safetensors_shards(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .map_err(|e| format!("failed reading directory '{}': {}", dir.display(), e))?;
     for entry in rd.flatten() {
         let p = entry.path();
-        if p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("safetensors") {
+        if p.is_file()
+            && p.extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("safetensors"))
+        {
             shards.push(p);
         }
     }
@@ -488,7 +543,106 @@ fn get_u64_cfg(
     None
 }
 
+fn classify_quant_algo(raw: &str) -> Option<&'static str> {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() || low == "mixed_precision" || low == "none" {
+        return None;
+    }
+    if low.contains("nvfp4") || low.contains("fp4") {
+        return Some("nvfp4");
+    }
+    if low.contains("gptq") {
+        return Some("gptq_int4");
+    }
+    if low.contains("int4") || low.contains("w4a") {
+        return Some("int4");
+    }
+    if low.contains("fp8") {
+        return Some("fp8");
+    }
+    if low.contains("int8") || low.contains("w8a8") {
+        return Some("int8");
+    }
+    None
+}
+
+fn detect_hf_quant_config_dtypes(hf_quant: &Value) -> Vec<String> {
+    let Some(qobj) = hf_quant
+        .get("quantization")
+        .and_then(Value::as_object)
+        .or_else(|| hf_quant.as_object())
+    else {
+        return Vec::new();
+    };
+    if let Some(top_algo) = qobj.get("quant_algo").and_then(Value::as_str) {
+        if let Some(dt) = classify_quant_algo(top_algo) {
+            return vec![dt.to_string()];
+        }
+    }
+    if let Some(layers) = qobj.get("quantized_layers").and_then(Value::as_object) {
+        let mut counts: [(&'static str, usize); 5] = [
+            ("nvfp4", 0),
+            ("gptq_int4", 0),
+            ("int4", 0),
+            ("fp8", 0),
+            ("int8", 0),
+        ];
+        for entry in layers.values() {
+            let algo = entry
+                .get("quant_algo")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some(dt) = classify_quant_algo(algo) {
+                for slot in &mut counts {
+                    if slot.0 == dt {
+                        slot.1 = slot.1.saturating_add(1);
+                    }
+                }
+            }
+        }
+        // Sort strictly by integer layer count descending (stable order on ties).
+        let mut nonzero: Vec<(&'static str, usize)> =
+            counts.into_iter().filter(|&(_, n)| n > 0).collect();
+        nonzero.sort_by(|a, b| b.1.cmp(&a.1));
+        return nonzero.into_iter().map(|(dt, _)| dt.to_string()).collect();
+    }
+    Vec::new()
+}
+
+fn detect_source_weight_dtypes(
+    hf_quant_config: Option<&Value>,
+    root_cfg: Option<&serde_json::Map<String, Value>>,
+    first_weight_dtype_raw: Option<&str>,
+    native_kv_dtype: NativeKvDtype,
+) -> Vec<String> {
+    // Prefer `hf_quant_config.json` as the primary source of truth when present.
+    if let Some(hf_q) = hf_quant_config {
+        let dts = detect_hf_quant_config_dtypes(hf_q);
+        if !dts.is_empty() {
+            return dts;
+        }
+    }
+    vec![detect_source_weight_dtype_fallback(
+        root_cfg,
+        first_weight_dtype_raw,
+        native_kv_dtype,
+    )]
+}
+
+#[cfg(test)]
 fn detect_source_weight_dtype(
+    hf_quant_config: Option<&Value>,
+    root_cfg: Option<&serde_json::Map<String, Value>>,
+    first_weight_dtype_raw: Option<&str>,
+    native_kv_dtype: NativeKvDtype,
+) -> String {
+    detect_source_weight_dtypes(hf_quant_config, root_cfg, first_weight_dtype_raw, native_kv_dtype)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| native_kv_dtype.as_str().to_string())
+}
+
+fn detect_source_weight_dtype_fallback(
     root_cfg: Option<&serde_json::Map<String, Value>>,
     first_weight_dtype_raw: Option<&str>,
     native_kv_dtype: NativeKvDtype,

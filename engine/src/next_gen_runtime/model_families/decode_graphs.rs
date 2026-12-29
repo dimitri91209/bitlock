@@ -46,16 +46,6 @@ pub enum CachedDecodeGraphs {
 
 
 impl NextGenTransformerRunner {
-    /// Return `true` when the loaded transformer trunk uses `BitNest-1R` weights (`BUF1_FLAG_BITNEST_1R`).
-    #[inline]
-    pub(crate) fn has_bitnest1r_trunk(&self) -> bool {
-        self.resolved
-            .layers
-            .first()
-            .and_then(|layer| layer.o_proj.buf1_header.as_ref())
-            .is_some_and(|h| h.is_bitnest_1r())
-    }
-
     /// Return `true` when the loaded transformer trunk uses strict `3`-pass subtractive weights
     /// (`FormatId::Bf16SubtractiveSevenOctave = 10` or `FormatId::Fp16SubtractiveFourOctave = 11`).
     #[inline]
@@ -67,27 +57,10 @@ impl NextGenTransformerRunner {
             .is_some_and(|h| h.is_subtractive_seven_octave() || h.is_fp16_subtractive_four_octave())
     }
 
-    /// Enable `BitNest-1R` `FlashProve` Ball-and-Box `lm_head` pruning whenever `lm_head` uses
-    /// `BUF1_FLAG_BITNEST_1R` and both `(row_residual_norm_ceil_u16, row_max_anchor_exp_u8)` sidecars
-    /// are resident in VRAM.
-    #[inline]
-    pub(crate) fn use_bitnest1r_flashprove_lm_head(&self) -> bool {
-        self.resolved
-            .lm_head
-            .buf1_header
-            .as_ref()
-            .is_some_and(|h| h.is_bitnest_1r())
-            && self.arena.lm_head_residual_norm_ceil_buf.is_some()
-            && self.arena.lm_head_max_anchor_exp_buf.is_some()
-    }
-
-    /// Enable 4-step `ExactFunnel` (or `BitNest-1R` `FlashProve` pruning) whenever `lm_head` carries
-    /// funnel/FlashProve norms so Phase 2 Verify skips redundant vocab-wide `argmax_f32_rows`.
+    /// Enable 4-step `ExactFunnel` whenever `lm_head` carries funnel norms so Phase 2 Verify skips
+    /// redundant vocab-wide `lmhead_fp32_argmax_rows_core13`.
     #[inline]
     pub(crate) fn use_exact_funnel(&self) -> bool {
-        if self.use_bitnest1r_flashprove_lm_head() {
-            return true;
-        }
         self.resolved.lm_head.buf1_header.as_ref().is_some_and(|h| {
             (h.flags & crate::next_gen_runtime::abi::BUF1_FLAG_HAS_FUNNEL_NORMS) != 0
                 && (self.config.vocab_size >= 8192
@@ -96,7 +69,7 @@ impl NextGenTransformerRunner {
     }
 
     /// Return `true` when Mode-A Draft `lm_head` should emit packed `BF16` logits instead of `FP32`
-    /// (halves `lm_head` output write + `argmax_f32_rows` read bandwidth across all `FormatId 10` tiers
+    /// (halves `lm_head` output write + `lmhead_fp32_argmax_rows_core13` read bandwidth across all `FormatId 10` tiers
     /// while Phase-2 Verify stays 100% `FP32` exact).
     #[inline]
     pub(crate) fn use_bf16_draft_lm_head(&self) -> bool {
@@ -113,7 +86,7 @@ impl NextGenTransformerRunner {
             && self.resolved.lm_head.format_id == FormatId::Fp16SubtractiveFourOctave
     }
 
-    /// Record `argmax_f32_rows.comp` (`Layout D`) over `funnel_scratch.draft_logits_buf` (`[n, vocab]`),
+    /// Record `lmhead_fp32_argmax_rows_core13.comp` (`Layout D`) over `funnel_scratch.draft_logits_buf` (`[n, vocab]`),
     /// writing deterministic `(val, min_idx)` argmax IDs to `out_ids_buf[aux_word_offset + tok]`
     /// (with GPU `lm_head_fiber_perm_u32` remapping when present), optionally running the Spec 04 §4.2
     /// online `MatroidProphet` Twin-Tree Draft fork gate (`matroid_fork_base_node`), and optionally
@@ -134,12 +107,12 @@ impl NextGenTransformerRunner {
             n,
             advance_draft_pos,
             matroid_fork_base_node,
-            false,
+            NextGenDtype::Fp32,
         )
     }
 
-    /// Record `argmax_f32_rows.comp` (`Layout D`) reading either `FP32` (`is_bf16_logits == false`)
-    /// or packed `BF16` (`is_bf16_logits == true`, `ARGMAX_FLAG_BF16_INPUT`) logits.
+    /// Record `lmhead_fp32_argmax_rows_core13.comp` (`Layout D`) reading `FP32`, packed `BF16`
+    /// (`ARGMAX_FLAG_BF16_INPUT`), or packed `FP16` (`ARGMAX_FLAG_FP16_INPUT`) logits.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_argmax_rows_typed(
         &self,
@@ -149,7 +122,7 @@ impl NextGenTransformerRunner {
         n: u32,
         advance_draft_pos: bool,
         matroid_fork_base_node: Option<u32>,
-        is_bf16_logits: bool,
+        input_dtype: NextGenDtype,
     ) -> Result<(), String> {
         let max_workgroup_size = self
             .ctx
@@ -165,7 +138,7 @@ impl NextGenTransformerRunner {
             .min(256)
             .min(max_workgroup_size);
         let pipe = self.ctx.load_pipeline(
-            "argmax_f32_rows",
+            "lmhead_fp32_argmax_rows_core13",
             crate::next_gen_runtime::abi::NextGenLayoutKind::LayoutD,
             Some(argmax_workgroup_size),
         )?;
@@ -174,8 +147,9 @@ impl NextGenTransformerRunner {
             .lm_head_fiber_perm_buf
             .as_deref()
             .map(BufferBinding::whole);
+        const ARGMAX_FLAG_FIBER_PERM: u32 = 1 << 28;
         let fiber_perm_flag = if fiber_perm_binding.is_some() {
-            crate::next_gen_runtime::abi::PC_FLAG_BITNEST_1R
+            ARGMAX_FLAG_FIBER_PERM
         } else {
             0
         };
@@ -185,15 +159,15 @@ impl NextGenTransformerRunner {
         const ARGMAX_FLAG_STAGE1_PARTIAL: u32 = 1 << 1;
         const ARGMAX_FLAG_STAGE2_FINAL: u32 = 1 << 2;
         const ARGMAX_FLAG_BF16_INPUT: u32 = 1 << 3;
-        let bf16_input_flag = if is_bf16_logits {
-            ARGMAX_FLAG_BF16_INPUT
-        } else {
-            0
+        const ARGMAX_FLAG_FP16_INPUT: u32 = 1 << 4;
+        let dtype_input_flag = match input_dtype {
+            NextGenDtype::Bf16 => ARGMAX_FLAG_BF16_INPUT,
+            NextGenDtype::Fp16 => ARGMAX_FLAG_FP16_INPUT,
+            _ => 0,
         };
-        let logit_row_stride_u32 = if is_bf16_logits {
-            self.config.vocab_size.div_ceil(2)
-        } else {
-            self.config.vocab_size
+        let logit_row_stride_u32 = match input_dtype {
+            NextGenDtype::Bf16 | NextGenDtype::Fp16 => self.config.vocab_size.div_ceil(2),
+            _ => self.config.vocab_size,
         };
         let target_stage1_wgs = if self.config.vocab_size >= 65536 {
             self.ctx.estimated_compute_units().saturating_mul(2)
@@ -207,13 +181,15 @@ impl NextGenTransformerRunner {
                 .saturating_mul(16);
             if self.mat_scratch.splitk_partials_buf.byte_len >= partial_bytes {
                 let chunk_stride = self.config.vocab_size.div_ceil(num_chunks);
-                let mut pc_stage1 = crate::next_gen_runtime::abi::MatrixPushConstants::default();
-                pc_stage1.m = self.config.vocab_size;
-                pc_stage1.n = n;
-                pc_stage1.k = chunk_stride;
-                pc_stage1.out_row_stride_u32 = logit_row_stride_u32;
-                pc_stage1.num_experts_or_survivors = num_chunks;
-                pc_stage1.flags = ARGMAX_FLAG_STAGE1_PARTIAL | bf16_input_flag;
+                let pc_stage1 = crate::next_gen_runtime::abi::ArgmaxRowsPushConstants {
+                    vocab_size: self.config.vocab_size,
+                    batch_tokens: n,
+                    chunk_stride,
+                    flags: ARGMAX_FLAG_STAGE1_PARTIAL | dtype_input_flag,
+                    num_chunks_or_slot_stride: num_chunks,
+                    out_row_stride_u32: logit_row_stride_u32,
+                    ..Default::default()
+                };
                 let stage1_bindings = [
                     BufferBinding::whole(&self.funnel_scratch.draft_logits_buf),
                     self.ctx.dummy_binding(),
@@ -221,20 +197,21 @@ impl NextGenTransformerRunner {
                     self.ctx.dummy_binding(),
                     BufferBinding::whole(&self.mat_scratch.splitk_partials_buf),
                 ];
-                rec.dispatch(&pipe, &stage1_bindings, &pc_stage1, n, num_chunks, 1)?;
+                rec.dispatch_raw_pc(&pipe, &stage1_bindings, pc_stage1.as_bytes(), n, num_chunks, 1)?;
                 rec.compute_barrier();
 
-                let mut pc_stage2 = crate::next_gen_runtime::abi::MatrixPushConstants::default();
-                pc_stage2.m = self.config.vocab_size;
-                pc_stage2.n = n;
-                pc_stage2.num_experts_or_survivors = num_chunks;
-                pc_stage2.aux_word_offset = aux_word_offset;
-                pc_stage2.flags =
-                    ARGMAX_FLAG_STAGE2_FINAL | u32::from(advance_draft_pos) | fiber_perm_flag;
+                let mut pc_stage2 = crate::next_gen_runtime::abi::ArgmaxRowsPushConstants {
+                    vocab_size: self.config.vocab_size,
+                    batch_tokens: n,
+                    flags: ARGMAX_FLAG_STAGE2_FINAL | u32::from(advance_draft_pos) | fiber_perm_flag,
+                    num_chunks_or_slot_stride: num_chunks,
+                    out_ids_word_offset: aux_word_offset,
+                    ..Default::default()
+                };
                 if let Some(fork_base_node) = matroid_fork_base_node {
                     pc_stage2.flags |= crate::next_gen_runtime::abi::PC_FLAG_IS_MODE_A_DRAFT;
-                    pc_stage2.reserved_pad = self.spec_bufs.tree_state_word_off;
-                    pc_stage2.token_offset = fork_base_node;
+                    pc_stage2.tree_state_word_off = self.spec_bufs.tree_state_word_off;
+                    pc_stage2.fork_base_node = fork_base_node;
                 }
                 let stage2_bindings = [
                     BufferBinding::whole(&self.mat_scratch.splitk_partials_buf),
@@ -243,21 +220,23 @@ impl NextGenTransformerRunner {
                     BufferBinding::whole(&self.draft_pos_buf),
                     out_ids_buf,
                 ];
-                rec.dispatch(&pipe, &stage2_bindings, &pc_stage2, n, 1, 1)?;
+                rec.dispatch_raw_pc(&pipe, &stage2_bindings, pc_stage2.as_bytes(), n, 1, 1)?;
                 rec.compute_barrier();
                 return Ok(());
             }
         }
-        let mut pc = crate::next_gen_runtime::abi::MatrixPushConstants::default();
-        pc.m = self.config.vocab_size;
-        pc.n = n;
-        pc.out_row_stride_u32 = logit_row_stride_u32;
-        pc.aux_word_offset = aux_word_offset;
-        pc.flags = u32::from(advance_draft_pos) | fiber_perm_flag | bf16_input_flag;
+        let mut pc = crate::next_gen_runtime::abi::ArgmaxRowsPushConstants {
+            vocab_size: self.config.vocab_size,
+            batch_tokens: n,
+            flags: u32::from(advance_draft_pos) | fiber_perm_flag | dtype_input_flag,
+            out_row_stride_u32: logit_row_stride_u32,
+            out_ids_word_offset: aux_word_offset,
+            ..Default::default()
+        };
         if let Some(fork_base_node) = matroid_fork_base_node {
             pc.flags |= crate::next_gen_runtime::abi::PC_FLAG_IS_MODE_A_DRAFT;
-            pc.reserved_pad = self.spec_bufs.tree_state_word_off;
-            pc.token_offset = fork_base_node;
+            pc.tree_state_word_off = self.spec_bufs.tree_state_word_off;
+            pc.fork_base_node = fork_base_node;
         }
         let bindings = [
             BufferBinding::whole(&self.funnel_scratch.draft_logits_buf),
@@ -266,7 +245,7 @@ impl NextGenTransformerRunner {
             BufferBinding::whole(&self.draft_pos_buf),
             out_ids_buf,
         ];
-        rec.dispatch(&pipe, &bindings, &pc, n, 1, 1)?;
+        rec.dispatch_raw_pc(&pipe, &bindings, pc.as_bytes(), n, 1, 1)?;
         rec.compute_barrier();
         Ok(())
     }
@@ -306,11 +285,14 @@ impl NextGenTransformerRunner {
             }
         };
         if self.resolved.supports_mode_a_speculative {
-            // Keep `k31` (`N=32`) gated to pure-greedy FP16 dense models (`#240`); stochastic
-            // bursts cap at `k15` (`N=16`) to avoid 31 serial Draft sampler dispatches.
+            // Keep `k31` (`N=32`) gated to larger (`hidden_size >= 2048`) pure-greedy FP16 dense
+            // models (`#240`); compact FP16 models (e.g. Pythia-410M, `hidden_size = 1024`) lose
+            // throughput at `k31` (`N=32`) compared to `k15` (`N=16`), and stochastic bursts cap
+            // at `k15` (`N=16`) to avoid 31 serial Draft sampler dispatches.
             let enable_k31 = !is_stochastic
                 && self.config.act_dtype == NextGenDtype::Fp16
                 && !has_moe_layers
+                && self.config.hidden_size >= 2048
                 && self.max_batch_n >= 32;
             // `2` ping-pong `k0` passes + `k3` (4) + `k7` (8) + `k15` (16) = 30 passes (+32 for `k31`).
             let ring_passes: u32 = if enable_k31 { 62 } else { 30 };
@@ -320,7 +302,10 @@ impl NextGenTransformerRunner {
                     .saturating_mul(ring_passes)
                     .saturating_add(extra_desc),
             )?;
-            let max_dynamic_draft_k = if has_moe_layers && self.config.num_experts >= 32 {
+            let max_dynamic_draft_k = if (has_moe_layers && self.config.num_experts >= 32)
+                || (self.has_subtractive_seven_octave_trunk()
+                    && self.config.act_dtype == NextGenDtype::Bf16)
+            {
                 7
             } else if enable_k31 {
                 31
@@ -367,6 +352,17 @@ impl NextGenTransformerRunner {
                 cmd_direct_n1,
             })
         }
+    }
+
+    /// Drop all cached greedy and stochastic decode command graphs so live runtime configuration
+    /// changes (such as updating GPU Compute Units) take effect on the very next decode step
+    /// without unloading model weights or clearing KV/conversation state.
+    ///
+    /// Used by: `crate::runtime::model_runner::BitLockModelRunner::invalidate_cached_decode_graphs`.
+    /// Calls: None (drops cached command buffers).
+    pub fn invalidate_cached_decode_graphs(&mut self) {
+        self.cached_graphs = None;
+        self.cached_stochastic_graphs = None;
     }
 
     /// Ensure the startup-cached decode graph bank is built ONCE with a dedicated non-wrapping
@@ -556,7 +552,7 @@ impl NextGenTransformerRunner {
                 LayerFfnWeights::Moe3dSeparate { .. } | LayerFfnWeights::Moe3dFused { .. }
             )
         });
-        if self.has_bitnest1r_trunk() || self.has_subtractive_seven_octave_trunk() {
+        if self.has_subtractive_seven_octave_trunk() {
             if has_moe_layers {
                 // On 3D MoE, Verify cost grows with N as more unique experts activate (`N=16`
                 // activates ~1.3-1.4x more experts than `N=8` on `E >= 32` models). Keep `k7` (`N=8`)
@@ -573,11 +569,16 @@ impl NextGenTransformerRunner {
             } else if self.config.act_dtype == NextGenDtype::Fp16 {
                 // On `FP16` `FormatId 11` dense models, `draft_n1` is ~3-5x faster than `direct_n1`
                 // and `verify_n4` <= `direct_n1`, so `k3`/`k7` remain net-faster well below
-                // the BF16 small-model `q8 = 224` cutoff. Under stochastic sampling, reserve `k15`
-                // (`q8 = 255`) for near-100% streaks so `T >= 0.3` stays in the faster `k7` tier.
+                // the BF16 small-model `q8 = 224` cutoff. Under stochastic sampling (`T=0.7`),
+                // per-step `50K`-vocab Draft/Verify Q30 sampling makes `k3` (`N=4`) decisively
+                // faster than `k7` (`N=8`) across normal acceptance, so reserve `k7`/`k15` for
+                // near-100% streaks (`q8 = 255`) while preserving greedy thresholds (`192 / 240`) verbatim.
                 threshold_cfg.threshold_k3_q8 = threshold_cfg.threshold_k3_q8.min(128);
-                threshold_cfg.threshold_k7_q8 =
-                    threshold_cfg.threshold_k7_q8.min(if is_stochastic { 184 } else { 192 });
+                threshold_cfg.threshold_k7_q8 = if is_stochastic {
+                    threshold_cfg.threshold_k7_q8.max(255)
+                } else {
+                    threshold_cfg.threshold_k7_q8.min(192)
+                };
                 threshold_cfg.threshold_k15_q8 = if is_stochastic {
                     threshold_cfg.threshold_k15_q8.max(255)
                 } else {
@@ -605,12 +606,13 @@ impl NextGenTransformerRunner {
             .first()
             .is_some_and(|l| l.o_proj.format_id == FormatId::GptqInt4SplitThreeBitCore)
         {
-            // On GPTQ INT4 (`FormatId 13`), `draft_n1` (~2.6 ms) is 3.2x faster than `direct_n1`
-            // (~8.5 ms) and `verify_n4` (~10.1 ms) / `verify_n8` (~13.9 ms) stay net-faster down
-            // to ~62% (`q8 = 160`) / ~84% (`q8 = 216`) acceptance.
+            // On GPTQ INT4 (`FormatId 13`) with Split-K CoopMat (`draft_n1 ~2.81 ms`,
+            // `direct_n1 ~8.42 ms`, `verify_n4 ~10.05 ms`, `verify_n8 ~10.61 ms`, `verify_n16 ~19.95 ms`),
+            // exact Fraction Amdahl crossovers are `k0->k3` at `q8=156` (61%), `k3->k7` at `q8=228` (89%),
+            // and `k7` dominates `k15` (`2` 8-token tiles) across all acceptance rates up to `99.6%`.
             threshold_cfg.threshold_k3_q8 = threshold_cfg.threshold_k3_q8.min(160);
-            threshold_cfg.threshold_k7_q8 = threshold_cfg.threshold_k7_q8.min(216);
-            threshold_cfg.threshold_k15_q8 = threshold_cfg.threshold_k15_q8.max(244);
+            threshold_cfg.threshold_k7_q8 = 228;
+            threshold_cfg.threshold_k15_q8 = 255;
             threshold_cfg.cooldown_base = threshold_cfg.cooldown_base.min(2);
         } else if self
             .resolved
@@ -618,28 +620,51 @@ impl NextGenTransformerRunner {
             .first()
             .is_some_and(|l| l.o_proj.format_id == FormatId::Fp8E4M3SevenOctaveSplitDraft)
         {
-            // On FP8 E4M3 (`FormatId 14`), `draft_n1` (~5.18 ms, 193 tok/s) achieves ~96% acceptance
-            // while `verify_n4`/`verify_n8`/`verify_n16` are nearly flat (~35.5 / 35.6 / 37.9 ms),
-            // so `k15`/`k31` dramatically outperform `k3`/`k7` by amortizing Verify across 16-32 tokens.
+            // On FP8 E4M3 (`FormatId 14`) with zero-overflow Split-K CoopMat (`draft_n1 ~3.30 ms`,
+            // `verify_n4/n8/n16 ~17.55 / 22.74 / 34.29 ms`), empirical A/B confirmed keeping rapid
+            // ramp-up (`k3=160, k7=192, k15=216`) outperforms conservative `172/232/250` on real
+            // ~96-99% acceptance prompts (`149.75` vs `148.10 tok/s`; equiv graph `166.35` vs `138.91`).
             threshold_cfg.threshold_k3_q8 = threshold_cfg.threshold_k3_q8.min(160);
             threshold_cfg.threshold_k7_q8 = threshold_cfg.threshold_k7_q8.min(192);
             threshold_cfg.threshold_k15_q8 = threshold_cfg.threshold_k15_q8.min(216);
             threshold_cfg.cooldown_base = threshold_cfg.cooldown_base.min(1);
-        } else if is_stochastic
-            && self
-                .resolved
-                .layers
-                .first()
-                .is_some_and(|l| l.o_proj.format_id == FormatId::Fp32SevenOctaveSplitDraft)
+        } else if self
+            .resolved
+            .layers
+            .first()
+            .is_some_and(|l| l.o_proj.format_id == FormatId::Int8Centered7BitSwarTile)
         {
-            // On FP32 (`FormatId 12`), `from_model_bytes` sets `threshold_k3_q8 == threshold_k7_q8 == 224`
-            // with `cooldown_base = 24`, skipping `k3` (`N = 4`) into slower `k7` (`N = 8`) and
-            // long `N = 1` cooldowns under non-greedy sampling. Keep stochastic bursts in `k3`
-            // across `>= 62.5%` acceptance and reserve `k7`/`k15` for near-100% streaks.
-            threshold_cfg.threshold_k3_q8 = threshold_cfg.threshold_k3_q8.min(160);
-            threshold_cfg.threshold_k7_q8 = threshold_cfg.threshold_k7_q8.max(248);
+            // On W8A8 INT8 (`FormatId 7`), 4-bit Draft (~75% acceptance) peaks strongly at `k = 3`
+            // (`N = 4`: 177 tok/s vs 136 at `k = 7`, 85 at `k = 15`, 123 direct_n1). Keep bursts in
+            // `k = 3` across normal acceptance (`>= 56%`) and reserve `k = 7`/`k = 15` strictly for
+            // near-100% streaks (`cooldown_base <= 1`).
+            threshold_cfg.threshold_k3_q8 = threshold_cfg.threshold_k3_q8.min(144);
+            threshold_cfg.threshold_k7_q8 = threshold_cfg.threshold_k7_q8.max(255);
             threshold_cfg.threshold_k15_q8 = threshold_cfg.threshold_k15_q8.max(255);
-            threshold_cfg.cooldown_base = threshold_cfg.cooldown_base.min(2);
+            threshold_cfg.cooldown_base = threshold_cfg.cooldown_base.min(1);
+        } else if self
+            .resolved
+            .layers
+            .first()
+            .is_some_and(|l| l.o_proj.format_id == FormatId::Fp32SevenOctaveSplitDraft)
+        {
+            if is_stochastic {
+                // Keep stochastic FP32 bursts in `k3` (`N = 4`) across `>= 62.5%` acceptance and
+                // reserve `k7`/`k15` for near-100% streaks (`cooldown_base <= 2`).
+                threshold_cfg.threshold_k3_q8 = threshold_cfg.threshold_k3_q8.min(160);
+                threshold_cfg.threshold_k7_q8 = threshold_cfg.threshold_k7_q8.max(248);
+                threshold_cfg.threshold_k15_q8 = threshold_cfg.threshold_k15_q8.max(255);
+                threshold_cfg.cooldown_base = threshold_cfg.cooldown_base.min(2);
+            } else {
+                // After `n_tokens == 1` + bank-conflict-free `w17_a65` Verify, greedy FP32 Verify
+                // is nearly flat across `N = 4/8/16` (1x weight read), while `draft_n1` is ~3.5x
+                // smaller (`buf1 ~ 1.1 GB` vs `full ~ 3.9 GB`). Promote smoothly `k3 -> k7 -> k15`
+                // on clean streaks and cap cooldown to `2` instead of `16` direct_n1 steps.
+                threshold_cfg.threshold_k3_q8 = threshold_cfg.threshold_k3_q8.min(160);
+                threshold_cfg.threshold_k7_q8 = threshold_cfg.threshold_k7_q8.min(208);
+                threshold_cfg.threshold_k15_q8 = threshold_cfg.threshold_k15_q8.min(236);
+                threshold_cfg.cooldown_base = threshold_cfg.cooldown_base.min(2);
+            }
         }
         threshold_cfg
     }
@@ -655,6 +680,9 @@ impl NextGenTransformerRunner {
         let spec_binding = BufferBinding::whole(&self.spec_bufs.device_buf);
 
         if draft_k > 0 {
+            // Reset all 4 cold-Kulisch lanes (slot 0 groupCountX = 0) piggybacked on the
+            // existing transfer_to_compute_barrier() below (0 extra barriers).
+            self.mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, false);
             // Initialize draft_pos_buf[0] = SpecControlState.kv_len on GPU (0 host syncs).
             rec.copy_buffer(
                 self.spec_bufs.device_buf.raw_buffer(),
@@ -667,7 +695,13 @@ impl NextGenTransformerRunner {
             // Phase 1: Pure-linear Draft steps (`k3 -> 3`, `k7 -> 7`, `k15 -> 15`, user-approved `#1331`)
             // reading `SpecControlState.draft_tokens[step]` (word 7 + step), writing draft argmax into
             // `draft_tokens[step + 1]` (word 8 + step) and advancing `draft_pos_buf[0]` (0 fork slots).
-            let draft_lm_head_bf16 = self.use_bf16_draft_lm_head();
+            let draft_lm_head_dtype = if self.use_bf16_draft_lm_head() {
+                NextGenDtype::Bf16
+            } else if self.use_fp16_stochastic_draft_lm_head() {
+                NextGenDtype::Fp16
+            } else {
+                NextGenDtype::Fp32
+            };
             for draft_step_idx in 0..draft_k {
                 self.record_forward_pass(
                     &mut rec,
@@ -684,9 +718,11 @@ impl NextGenTransformerRunner {
                     1,
                     true,
                     None,
-                    draft_lm_head_bf16,
+                    draft_lm_head_dtype,
                 )?;
             }
+        } else {
+            self.mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, true);
         }
         // Phase 2: Batched Verify at N = K + 1 reading `SpecControlState.draft_tokens[0..K]`.
         self.record_forward_pass(&mut rec, spec_binding, 7, draft_k + 1, false, None)?;
@@ -769,6 +805,7 @@ impl NextGenTransformerRunner {
         let draft_pos_binding = BufferBinding::whole(&self.draft_pos_buf);
 
         if draft_k > 0 {
+            self.mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, false);
             rec.copy_buffer(
                 self.spec_bufs.device_buf.raw_buffer(),
                 self.draft_pos_buf.raw_buffer(),
@@ -821,9 +858,11 @@ impl NextGenTransformerRunner {
                     1,
                 )?;
             }
+        } else {
+            self.mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, true);
         }
 
-        // Phase 2: Batched exact Verify (`N = draft_k + 1`) with unseen-witness ExactFunnel/FlashProve
+        // Phase 2: Batched exact Verify (`N = draft_k + 1`) with unseen-witness ExactFunnel
         // top-K pruning when enabled, followed by `sample_logits_f32` (`VerifyQ30`).
         self.record_forward_pass_for_mode(
             &mut rec,
@@ -888,7 +927,7 @@ impl NextGenTransformerRunner {
         rec.finish()
     }
 
-    /// Build initial post-prefill `SpecControlState`: `BitNest-1R` and `SubtractiveSevenOctave`
+    /// Build initial post-prefill `SpecControlState`: `SubtractiveSevenOctave`
     /// trunks (`~95-98%` acceptance, `#1310`) start at `k7` with `ema_accept_q8 = 238` so one clean
     /// `4/4` burst climbs directly to `k15` (`d = 12 + 3`), while a failing first burst drops safely
     /// to `k3` (`224 < 230`) without triggering an early `k15` Burst-0 cascade.
@@ -897,10 +936,13 @@ impl NextGenTransformerRunner {
         initial_kv_len: u32,
         first_token: u32,
         enable_speculative: bool,
+        is_stochastic: bool,
     ) -> SpecControlState {
         let (initial_draft_k, initial_ema_override_q8) =
             if enable_speculative && self.resolved.supports_mode_a_speculative {
-                if self.has_bitnest1r_trunk() || self.has_subtractive_seven_octave_trunk() {
+                if self.has_subtractive_seven_octave_trunk()
+                    && !(is_stochastic && self.config.act_dtype == NextGenDtype::Fp16)
+                {
                     (7u32, Some(238u32))
                 } else {
                     (3u32, None)

@@ -132,6 +132,7 @@ ZERO_FLOAT_SHADERS = frozenset(
         "conv_nhwc_to_nchw_b32.comp",
         "spec_verify_reject_and_kv_rollback.comp",
         "spec_verify_reject_and_kv_rollback_tree.comp",
+        "elem_residual_add_fp16.comp",
     }
 )
 
@@ -162,6 +163,41 @@ FORBIDDEN_FLOAT_OPS_ZERO_FLOAT_RE = re.compile(
 CORE13_FORBIDDEN_CAPABILITIES_RE = re.compile(
     r"^\s*OpCapability\s+(Int64|Int8|Int16|StorageBuffer8BitAccess|"
     r"StorageBuffer16BitAccess|PhysicalStorageBufferAddresses)\b",
+    re.MULTILINE,
+)
+
+# Zero-LUT Mechanical Gate (Core Rule 1 & gpu_vulkan/AGENTS.md §3):
+# Bans memory/LDS/VRAM/const-array lookup tables in active GPU shaders while explicitly
+# allowing single-instruction pure-ALU in-register u32 constant bit-shifts.
+BANNED_CONST_ARRAY_RE = re.compile(
+    r"\bconst\s+[A-Za-z0-9_]+\s*(?:\[\s*\d*\s*\]\s+[A-Za-z0-9_]+|[A-Za-z0-9_]+\s*\[)"
+)
+BANNED_ARRAY_CTOR_RE = re.compile(
+    r"\b(?:u?int|float|i?vec[234]|uvec[234]|int8_t|uint8_t|int16_t|uint16_t)\s*\[\s*\d*\s*\]\s*\("
+)
+BANNED_BRACE_ARRAY_INIT_RE = re.compile(r"\[\s*\d*\s*\]\s*=\s*\{")
+BANNED_SHARED_LUT_DECL_RE = re.compile(
+    r"\bshared\s+[A-Za-z0-9_]+\s*"
+    r"(?:\[\s*\d+\s*\]\s+[A-Za-z0-9_]*(?:lut|lookup_table|pdep_tbl|pdep_table)[A-Za-z0-9_]*"
+    r"|[A-Za-z0-9_]*(?:lut|lookup_table|pdep_tbl|pdep_table)[A-Za-z0-9_]*\s*\[)",
+    re.IGNORECASE,
+)
+BANNED_LUT_SYMBOL_RE = re.compile(
+    r"\b(?:SHARED_PDEP_LUT_BASE|init_subtractive_pdep4_1bit_lut|"
+    r"decode_subtractive_low_diff_quad_pdep_lut|"
+    r"decode_subtractive_half_tile_quad_swar_to_lds_pdep_lut|"
+    r"use_pdep_lut|pdep_lut_base|pdep4_1bit_lut)\b"
+)
+SPIRV_ARRAY_TYPE_RE = re.compile(r"^\s*(%\S+)\s*=\s*OpTypeArray\b", re.MULTILINE)
+SPIRV_CONST_COMPOSITE_RE = re.compile(
+    r"^\s*(%\S+)\s*=\s*OpConstantComposite\s+(%\S+)\b", re.MULTILINE
+)
+SPIRV_PTR_TYPE_RE = re.compile(
+    r"^\s*(%\S+)\s*=\s*OpTypePointer\s+(Private|UniformConstant)\s+(%\S+)\b",
+    re.MULTILINE,
+)
+SPIRV_GLOBAL_VAR_RE = re.compile(
+    r"^\s*(%\S+)\s*=\s*OpVariable\s+(%\S+)\s+(Private|UniformConstant)\b",
     re.MULTILINE,
 )
 
@@ -196,6 +232,12 @@ SHADER_VARIANTS: Dict[
     "backbone_layernorm.comp": (
         ("backbone_layernorm", (), False, False, None),
     ),
+    "backbone_layernorm_fp16.comp": (
+        ("backbone_layernorm_fp16", (), False, False, None),
+    ),
+    "backbone_add3_layernorm_fp16.comp": (
+        ("backbone_add3_layernorm_fp16", (), False, False, None),
+    ),
     "backbone_add2_rmsnorm_bf16.comp": (
         ("backbone_add2_rmsnorm_bf16", (), False, False, None),
     ),
@@ -215,6 +257,9 @@ SHADER_VARIANTS: Dict[
     "rope_gptneox_interleaved_qkv_cache.comp": (
         ("rope_gptneox_interleaved_qkv_cache", (), False, False, None),
     ),
+    "rope_gptneox_interleaved_qkv_cache_fp16.comp": (
+        ("rope_gptneox_interleaved_qkv_cache_fp16", (), False, False, None),
+    ),
     # - `backbone/gqa/` + `backbone/bidirectional_attn/` (4 files -> 8 `.spv`)
     "attn_decode_n1_gqa.comp": (
         ("attn_decode_n1_gqa", (), False, False, None),
@@ -222,18 +267,27 @@ SHADER_VARIANTS: Dict[
     "attn_decode_n1_gqa_bf16.comp": (
         ("attn_decode_n1_gqa_bf16", (), False, False, None),
     ),
+    "attn_decode_n1_gqa_fp16.comp": (
+        ("attn_decode_n1_gqa_fp16", (), False, False, None),
+    ),
     "attn_batched_gqa_bf16.comp": (
         ("attn_batched_gqa_bf16", (), False, False, None),
+    ),
+    "attn_batched_gqa_fp16.comp": (
+        ("attn_batched_gqa_fp16", (), False, False, None),
     ),
     "attn_batched_gqa_or_bi.comp": (
         ("attn_batched_gqa_or_bi", (), False, False, None),
     ),
-    # - `backbone/elementwise_and_router.comp` (1 file -> 8 `.spv`)
+    # - `backbone/elementwise_and_router.comp` + `backbone/elem_residual_add_fp16.comp` (2 files -> 10 `.spv`)
     "elementwise_and_router.comp": (
         ("elem_swiglu_mul", ("BITLOCK_VK_ELEM_MODE=0",), False, False, None),
         ("elem_gelu", ("BITLOCK_VK_ELEM_MODE=1",), False, False, None),
         ("elem_residual_and_fusion", ("BITLOCK_VK_ELEM_MODE=2",), False, False, None),
         ("moe_topk_router_and_argmax", ("BITLOCK_VK_ELEM_MODE=3",), False, False, None),
+    ),
+    "elem_residual_add_fp16.comp": (
+        ("elem_residual_add_fp16", (), True, False, None),
     ),
     # Qwen4 GDN / HC / PLE / sampling / speculative verify / 2D vision RoPE shaders (10 files -> 20 `.spv`)
     "qwen4_gdn_fused_decode.comp": (
@@ -1223,6 +1277,36 @@ def audit_spirv_disassembly(
     if path_leaks:
         violations.append(f"Local filesystem/quarantined path leak detected: {', '.join(sorted(set(path_leaks)))}.")
 
+    # 10. Zero-LUT policy: 0 const/LDS/VRAM array lookup tables (pure-ALU u32 bit-shifts allowed)
+    lut_viols: List[str] = []
+    for label, pat in (
+        ("banned GLSL const-array LUT declaration", BANNED_CONST_ARRAY_RE),
+        ("banned GLSL array-constructor LUT literal", BANNED_ARRAY_CTOR_RE),
+        ("banned GLSL brace-initialized array LUT", BANNED_BRACE_ARRAY_INIT_RE),
+        ("banned shared-memory LUT array declaration", BANNED_SHARED_LUT_DECL_RE),
+        ("banned PDEP4 LUT symbol", BANNED_LUT_SYMBOL_RE),
+    ):
+        m_lut = pat.search(cleaned_source)
+        if m_lut is not None:
+            lut_viols.append(f"{label}: {m_lut.group(0).strip()!r}")
+    spv_array_types = set(SPIRV_ARRAY_TYPE_RE.findall(disasm))
+    if spv_array_types:
+        for const_id, ty_id in SPIRV_CONST_COMPOSITE_RE.findall(disasm):
+            if ty_id in spv_array_types:
+                lut_viols.append(f"SPIR-V {const_id} = OpConstantComposite of OpTypeArray {ty_id}")
+        ptr_to_arr = {
+            ptr_id: storage_cls
+            for ptr_id, storage_cls, pointee_ty in SPIRV_PTR_TYPE_RE.findall(disasm)
+            if pointee_ty in spv_array_types
+        }
+        for var_id, ptr_id, storage_cls in SPIRV_GLOBAL_VAR_RE.findall(disasm):
+            if ptr_id in ptr_to_arr:
+                lut_viols.append(
+                    f"SPIR-V {var_id} = OpVariable ({storage_cls}) of OpTypeArray via {ptr_id}"
+                )
+    if lut_viols:
+        violations.append("Zero-LUT policy violation: " + "; ".join(lut_viols) + ".")
+
     receipt: Dict[str, object] = {
         "shader": policy.shader_name,
         "rel_path": policy.rel_path,
@@ -1247,6 +1331,7 @@ def audit_spirv_disassembly(
             "zero_float_violations": float_type_or_op_hits if policy.forbid_all_floats else 0,
             "runtime_int_div": runtime_int_div_hits,
             "pp_local_size_branches": len(eff_pp_branches),
+            "zero_lut_violations": len(lut_viols),
         },
         "status": "PASS" if not violations else "FAIL",
         "violations": violations,
@@ -1958,6 +2043,55 @@ void main() {
                 ),
                 (),
                 "Workgroup shared memory exceeded",
+            ),
+            # 20. PASS: pure-ALU in-register u32 constant bit-shift (NOT a LUT)
+            (
+                "clean_in_register_u32_bitshift",
+                """#version 460
+#include "common_types.glsl"
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
+layout(set = 0, binding = 0) readonly buffer InB { uint x[]; } in_b;
+layout(set = 0, binding = 1) writeonly buffer OutB { uint y[]; } out_b;
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint nib = in_b.x[gid] & 0xFu;
+    uint mag2 = (0xC8643210u >> ((nib & 7u) << 2u)) & 0xFu;
+    out_b.y[gid] = mag2;
+}
+""",
+                ShaderAuditPolicy(
+                    "clean_in_register_u32_bitshift.comp",
+                    "conv/clean_in_register_u32_bitshift.comp",
+                    "core13",
+                    forbid_all_floats=True,
+                    enforce_spec_local_size=True,
+                ),
+                (),
+                None,
+            ),
+            # 21. FAIL: GLSL const-array LUT banned by Zero-LUT policy
+            (
+                "fail_const_array_lut",
+                """#version 460
+#include "common_types.glsl"
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
+layout(set = 0, binding = 0) readonly buffer InB { uint x[]; } in_b;
+layout(set = 0, binding = 1) writeonly buffer OutB { uint y[]; } out_b;
+const uint bad_lut[4] = uint[4](0u, 1u, 2u, 3u);
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    out_b.y[gid] = bad_lut[in_b.x[gid] & 3u];
+}
+""",
+                ShaderAuditPolicy(
+                    "fail_const_array_lut.comp",
+                    "conv/fail_const_array_lut.comp",
+                    "core13",
+                    forbid_all_floats=True,
+                    enforce_spec_local_size=True,
+                ),
+                (),
+                "Zero-LUT policy violation",
             ),
         ]
 

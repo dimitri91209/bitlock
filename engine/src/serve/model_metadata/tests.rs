@@ -144,6 +144,12 @@ fn extract_native_effort_levels_reads_config_and_jinja() {
         vec!["low", "medium", "high"]
     );
 
+    let tpl_not_in = "{% if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}err{% endif %}";
+    assert_eq!(
+        extract_native_effort_levels(tpl_not_in, &[], None, None),
+        vec!["xhigh", "medium", "low"]
+    );
+
     let tpl_eq = "{% if reasoning_effort == \"fast\" %}a{% elif reasoning_effort == 'deep' %}b{% endif %}";
     assert_eq!(
         extract_native_effort_levels(tpl_eq, &[], None, None),
@@ -239,7 +245,7 @@ fn parse_canonical_benchmark_json_enforces_rule1_and_staleness() {
                 "format_id": 11,
                 "codec_name": "fp16_subtractive_four_octave",
                 "model": "pythia_410m_fp16",
-                "tok_per_sec": { "bitlock": 239.53, "vk_native": 91.68, "hf_eager": 150.81, "hf_graph": 248.81 },
+                "tok_per_sec": { "bitlock": 258.95, "vk_native": 91.68, "hf_eager": 150.81, "hf_graph": 248.81 },
                 "orig_bytes": 911373632,
                 "quant_bytes": 879972352,
                 "flips": 0,
@@ -275,14 +281,17 @@ fn parse_canonical_benchmark_json_enforces_rule1_and_staleness() {
     assert!(bf16.recommended && !bf16.stale);
     assert_eq!(bf16.shrink_bps, 2750);
     assert_eq!(bf16.bitlock_tok_per_sec_x100, Some(14263));
-    assert!(bf16.reason.contains("2.03x vs VK Native"));
+    assert!(bf16.reason.contains("1.11x vs HF Graph"));
+    assert!(!bf16.reason.contains("VK Native"));
     assert!(bf16.reason.contains("-27.50% smaller"));
 
     // fp16 had recommended:false in JSON, still selected as sole verified winner
     let fp16 = report.recommendations.get("fp16").expect("fp16 rec");
     assert_eq!(fp16.format_id, 11);
     assert!(fp16.recommended && !fp16.stale);
-    assert_eq!(fp16.bitlock_tok_per_sec_x100, Some(23953));
+    assert_eq!(fp16.bitlock_tok_per_sec_x100, Some(25895));
+    assert!(fp16.reason.contains("1.04x vs HF Graph"));
+    assert!(!fp16.reason.contains("VK Native"));
 
     // fp32 is stale -> recommended must be false!
     let fp32 = report.recommendations.get("fp32").expect("fp32 rec");
@@ -311,9 +320,162 @@ fn parse_canonical_benchmark_json_enforces_rule1_and_staleness() {
         }
     });
     assert_eq!(
-        detect_source_weight_dtype(nvfp4_cfg.as_object(), None, NativeKvDtype::Bf16),
+        detect_source_weight_dtype(None, nvfp4_cfg.as_object(), None, NativeKvDtype::Bf16),
         "nvfp4"
     );
+
+    let hf_direct = serde_json::json!({
+        "producer": { "name": "modelopt" },
+        "quantization": { "quant_algo": "NVFP4" }
+    });
+    assert_eq!(
+        detect_source_weight_dtype(Some(&hf_direct), None, Some("BF16"), NativeKvDtype::Bf16),
+        "nvfp4"
+    );
+
+    let hf_mixed = serde_json::json!({
+        "producer": { "name": "modelopt" },
+        "quantization": {
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "layers.0.experts": { "quant_algo": "NVFP4" },
+                "layers.1.experts": { "quant_algo": "NVFP4" },
+                "mtp.0.experts": { "quant_algo": "FP8_BLOCK_SCALES" }
+            }
+        }
+    });
+    assert_eq!(
+        detect_source_weight_dtype(Some(&hf_mixed), None, Some("BF16"), NativeKvDtype::Bf16),
+        "nvfp4"
+    );
+    assert_eq!(
+        detect_source_weight_dtypes(Some(&hf_mixed), None, Some("BF16"), NativeKvDtype::Bf16),
+        vec!["nvfp4".to_string(), "fp8".to_string()]
+    );
+}
+
+#[test]
+fn parse_canonical_benchmark_json_gates_hf_speed_and_na_formats() {
+    let now = parse_iso8601_utc_to_unix_secs("2026-12-29T12:00:00Z").expect("valid iso8601");
+    let raw = r#"{
+        "schema_version": 1,
+        "timestamp": "2026-12-29T08:00:00Z",
+        "bench_tokens": 256,
+        "verify_tokens_min": 192,
+        "results": [
+            {
+                "source_dtype": "fp16",
+                "format_id": 11,
+                "codec_name": "fp16_slower_than_hf_graph",
+                "model": "pythia_410m_fp16",
+                "tok_per_sec": { "bitlock": 192.70, "vk_native": 91.68, "hf_eager": 150.81, "hf_graph": 247.98 },
+                "detail": { "beats_hf_eager": true, "beats_hf_graph": false },
+                "orig_bytes": 911373632,
+                "quant_bytes": 879972352,
+                "flips": 0,
+                "ties": 0,
+                "verify_tokens": 192,
+                "bench_tokens": 256,
+                "verified": true,
+                "recommended": true
+            },
+            {
+                "source_dtype": "fp8",
+                "format_id": 14,
+                "codec_name": "fp8_detail_flag_false",
+                "model": "tinyllama_1_1b_fp8",
+                "tok_per_sec": { "bitlock": 140.00, "vk_native": 80.00, "hf_eager": null, "hf_graph": null },
+                "detail": { "beats_hf_eager": false, "beats_hf_graph": null },
+                "orig_bytes": 10000,
+                "quant_bytes": 8692,
+                "flips": 0,
+                "ties": 0,
+                "verify_tokens": 192,
+                "bench_tokens": 256,
+                "verified": true,
+                "recommended": true
+            },
+            {
+                "source_dtype": "bf16",
+                "format_id": 10,
+                "codec_name": "bf16_hf_eager_only",
+                "model": "olmoe_1b_7b",
+                "tok_per_sec": { "bitlock": 120.68, "vk_native": 60.00, "hf_eager": 63.79, "hf_graph": null },
+                "detail": { "beats_hf_eager": true, "beats_hf_graph": null },
+                "orig_bytes": 10000,
+                "quant_bytes": 7188,
+                "flips": 0,
+                "ties": 0,
+                "verify_tokens": 192,
+                "bench_tokens": 256,
+                "verified": true,
+                "recommended": true
+            },
+            {
+                "source_dtype": "nvfp4",
+                "format_id": 9,
+                "codec_name": "nvfp4_dual_plane_sparse",
+                "model": "tinyllama_1_1b_nvfp4",
+                "tok_per_sec": { "bitlock": 210.78, "vk_native": 90.00, "hf_eager": null, "hf_graph": null },
+                "detail": { "beats_hf_eager": null, "beats_hf_graph": null },
+                "orig_bytes": 10000,
+                "quant_bytes": 9009,
+                "flips": 0,
+                "ties": 0,
+                "verify_tokens": 192,
+                "bench_tokens": 256,
+                "verified": true,
+                "recommended": true
+            },
+            {
+                "source_dtype": "gptq_int4",
+                "format_id": 13,
+                "codec_name": "gptq_int4_exact",
+                "model": "tinyllama_1_1b_gptq_int4",
+                "tok_per_sec": { "bitlock": 138.70, "vk_native": 85.00, "hf_eager": null, "hf_graph": null },
+                "detail": { "beats_hf_eager": null, "beats_hf_graph": null },
+                "orig_bytes": 10000,
+                "quant_bytes": 8825,
+                "flips": 0,
+                "ties": 0,
+                "verify_tokens": 192,
+                "bench_tokens": 256,
+                "verified": true,
+                "recommended": true
+            }
+        ]
+    }"#;
+    let report = parse_canonical_benchmark_json(
+        raw,
+        now,
+        Some("benchmarks/canonical_benchmark_results.json"),
+    );
+    assert_eq!(report.status, "verified");
+
+    // Stale pythia (192.70 < hf_graph 247.98) and detail.beats_hf_eager=false MUST be rejected.
+    assert!(report.recommendations.get("fp16").is_none());
+    assert!(report.recommendations.get("fp8").is_none());
+
+    // HF Eager-only model (hf_graph = null) passes and formats vs HF Eager.
+    let bf16 = report.recommendations.get("bf16").expect("bf16 rec");
+    assert!(bf16.recommended && !bf16.stale);
+    assert!(bf16.reason.contains("120.68 tok/s (1.89x vs HF Eager)"));
+    assert!(!bf16.reason.contains("VK Native"));
+
+    // HF N/A formats (nvfp4 & gptq_int4) pass and format bare tok/s without VK Native ratio.
+    let nvfp4 = report.recommendations.get("nvfp4").expect("nvfp4 rec");
+    assert_eq!(nvfp4.format_id, 9);
+    assert!(nvfp4.recommended && !nvfp4.stale);
+    assert!(nvfp4.reason.contains("210.78 tok/s, -9.91% smaller"));
+    assert!(!nvfp4.reason.contains("VK Native"));
+    assert!(!nvfp4.reason.contains("x vs"));
+
+    let gptq = report.recommendations.get("gptq_int4").expect("gptq_int4 rec");
+    assert_eq!(gptq.format_id, 13);
+    assert!(gptq.recommended && !gptq.stale);
+    assert!(gptq.reason.contains("138.70 tok/s, -11.75% smaller"));
+    assert!(!gptq.reason.contains("VK Native"));
+    assert!(!gptq.reason.contains("x vs"));
 }
 
 #[test]
@@ -334,4 +496,101 @@ fn detect_source_weight_dtype_reads_quant_configs() {
             assert_eq!(m.source_dtype, expected, "mismatch for {}", dir_name);
         }
     }
+}
+
+#[test]
+fn media_preprocessor_parses_qwen3_vl_and_fallbacks() {
+    let mm_vis = MultimodalCapabilities {
+        text: true,
+        vision: true,
+        audio: false,
+        display_only_multimodal: true,
+        detected_markers: vec!["vision_config".to_string()],
+    };
+    let preproc = serde_json::json!({
+        "size": { "longest_edge": 16777216, "shortest_edge": 65536 },
+        "patch_size": 16,
+        "temporal_patch_size": 2,
+        "merge_size": 2,
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5],
+        "processor_class": "Qwen3VLProcessor"
+    });
+    let video_preproc = serde_json::json!({
+        "size": { "longest_edge": 25165824, "shortest_edge": 4096 },
+        "patch_size": 16,
+        "temporal_patch_size": 2,
+        "merge_size": 2,
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5]
+    });
+    let proc_cfg = serde_json::json!({
+        "image_processor": { "rescale_factor": 0.003921569, "do_rescale": true, "do_normalize": true },
+        "video_processor": { "min_frames": 4, "max_frames": 768, "fps": 2 }
+    });
+    let spec = MediaPreprocessorSpec::from_json_values(
+        Some(&preproc),
+        Some(&video_preproc),
+        Some(&proc_cfg),
+        None,
+        &mm_vis,
+    );
+    let v = spec.vision.expect("vision spec");
+    assert_eq!(v.patch_size, 16);
+    assert_eq!(v.temporal_patch_size, 2);
+    assert_eq!(v.merge_size, 2);
+    assert_eq!(v.image_mean, [0.5, 0.5, 0.5]);
+    assert_eq!(v.image_std, [0.5, 0.5, 0.5]);
+    assert_eq!(v.shortest_edge, Some(65_536));
+    assert_eq!(v.longest_edge, Some(16_777_216));
+    assert_eq!(v.video_shortest_edge, Some(4_096));
+    assert_eq!(v.video_longest_edge, Some(25_165_824));
+    assert_eq!(v.video_min_frames, Some(4));
+    assert_eq!(v.video_max_frames, Some(768));
+    assert_eq!(v.processor_class.as_deref(), Some("Qwen3VLProcessor"));
+    assert_eq!(v.source, "preprocessor_config.json");
+    assert!(spec.audio.is_none());
+
+    // Fallback to config.json when preprocessor files are absent.
+    let cfg_fallback = serde_json::json!({
+        "vision_patch_size": 14,
+        "video_temporal_patch_size": 2,
+        "vision_image_size": 56,
+        "num_mel_bins": 80,
+        "audio_input_frames": 70
+    });
+    let mm_both = MultimodalCapabilities {
+        text: true,
+        vision: true,
+        audio: true,
+        display_only_multimodal: true,
+        detected_markers: vec![],
+    };
+    let fb = MediaPreprocessorSpec::from_json_values(
+        None,
+        None,
+        None,
+        cfg_fallback.as_object(),
+        &mm_both,
+    );
+    let fv = fb.vision.expect("fallback vision");
+    assert_eq!(fv.patch_size, 14);
+    assert_eq!(fv.fixed_height, Some(56));
+    assert_eq!(fv.fixed_width, Some(56));
+    assert_eq!(fv.source, "config.json");
+    let fa = fb.audio.expect("fallback audio");
+    assert_eq!(fa.n_mels, 80);
+    assert_eq!(fa.audio_input_frames, Some(70));
+    assert_eq!(fa.source, "config.json");
+
+    // Text-only checkpoint without preprocessor files emits empty spec.
+    let mm_text = MultimodalCapabilities {
+        text: true,
+        vision: false,
+        audio: false,
+        display_only_multimodal: false,
+        detected_markers: vec![],
+    };
+    let empty = MediaPreprocessorSpec::from_json_values(None, None, None, None, &mm_text);
+    assert!(empty.vision.is_none() && empty.audio.is_none());
 }

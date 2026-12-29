@@ -54,19 +54,59 @@ void accumulate_deep_norm_entry_lane(
     }
 }
 
-// Pack finite StickyAccI64 metadata (signed 14-bit exp2 in [-8192..8191], 2-bit flags in {0, 2, 3})
-// into 16 bits (`0u` == exact sticky_i64_zero()). Covers all BF16 x BF16 + col_shift + 39-band + 32-pair sums.
+#ifdef NEXTGEN_STICKY_I64_UVEC2_GLSL
+// Pack finite StickyAccI64 metadata (bit 15: DIRTY, bits 14..2: signed 13-bit exp2 in [-4096..4095],
+// bits 1..0: low flags in {0, 2, 3}) into 16 bits. Guards `NONZERO == 0u` so clean -0.0 never
+// aliases tag=1 (`SIGNED_EXACT`) and dirty zero encodes as `META16_FLAG_DIRTY` (`0x8000u`).
+// Backed by Lean theorem `meta16_13_dirty_and_nvfp4_meta16_dirty_sound`.
+// Used by: subtractive_seven_octave_tile_decode.glsl, BF16/INT8 Split-K shaders.
+const uint META16_FLAG_DIRTY = 0x8000u;
+
 uint pack_finite_sticky_meta16(int exp2_val, uint flags_val) {
-    return ((uint(exp2_val) & 0x3FFFu) << 2u) | (flags_val & 3u);
+    uint dirty_bit = ((flags_val & STICKY64_FLAG_DIRTY) != 0u) ? META16_FLAG_DIRTY : 0u;
+    if ((flags_val & STICKY64_FLAG_NONZERO) == 0u) {
+        return dirty_bit;
+    }
+    return dirty_bit | ((uint(exp2_val) & 0x1FFFu) << 2u) | (flags_val & 3u);
+}
+
+// Pack a fast-path SignedExactI64 (tag=1) or clean finite StickyAccI64 (tag in {0, 2, 3})
+// from `sticky_i64_try_merge_signed_fast`'s canonical 15+17 `packed_meta` word into 16-bit meta16.
+uint pack_signed_exact_meta16(uint packed_meta, uint next_tag) {
+    return (next_tag == 0u) ? 0u : (((packed_meta & 0x1FFFu) << 2u) | next_tag);
 }
 
 int unpack_finite_sticky_meta16_exp2(uint meta16) {
-    return bitfieldExtract(int(meta16), 2, 14);
+    return bitfieldExtract(int(meta16), 2, 13);
 }
 
 uint unpack_finite_sticky_meta16_flags(uint meta16) {
-    return meta16 & 3u;
+    uint base_flags = meta16 & 3u;
+    return ((meta16 & META16_FLAG_DIRTY) != 0u) ? (base_flags | STICKY64_FORCE_COLD_FLAGS) : base_flags;
 }
+
+// Pack finite StickyAccI64 metadata into 16 bits while tracking the monotonic upper-bound
+// 10-bit `err_enc` in `tracked_max_err_enc` (0 = no dirty slot observed yet).
+// Backed by Lean theorems `err_enc_upper_bound_interval_rne_sound` and
+// `tracked_meta16_err_enc_upper_bound_sound`.
+// Used by: subtractive_seven_octave_tile_decode.glsl, BF16/FP16/INT8 meta16 shaders.
+uint pack_finite_sticky_meta16_tracked(int exp2_val, uint flags_val, inout uint tracked_max_err_enc) {
+    if ((flags_val & STICKY64_FLAG_DIRTY) != 0u) {
+        uint err_enc = (flags_val >> STICKY64_ERR_EXP_SHIFT) & STICKY64_EXP_MASK;
+        tracked_max_err_enc = max(tracked_max_err_enc, (err_enc != 0u) ? err_enc : 1023u);
+    }
+    return pack_finite_sticky_meta16(exp2_val, flags_val);
+}
+
+uint unpack_finite_sticky_meta16_flags_tracked(uint meta16, uint tracked_max_err_enc) {
+    uint base_flags = meta16 & 3u;
+    if ((meta16 & META16_FLAG_DIRTY) == 0u) {
+        return base_flags;
+    }
+    uint safe_err_enc = (tracked_max_err_enc != 0u) ? tracked_max_err_enc : 1023u;
+    return base_flags | STICKY64_FLAG_DIRTY | (safe_err_enc << STICKY64_ERR_EXP_SHIFT);
+}
+#endif // NEXTGEN_STICKY_I64_UVEC2_GLSL
 
 // UB-free unaligned 5-bit extraction across two consecutive u32 words (bit_shift in [0..31]).
 uint extract_5bit_from_word_pair(uint word_low, uint word_high, uint bit_shift) {

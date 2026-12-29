@@ -82,6 +82,7 @@ fn run_next_gen_vulkan_gpu_verify() -> Result<serde_json::Value, String> {
     let t0 = Instant::now();
     let ctx = NextGenVulkanContext::new()?;
     let device_name = ctx.caps.device_name.clone();
+    let estimated_compute_units = ctx.estimated_compute_units();
     let subgroup_size = ctx.base_spec.subgroup_size;
     let coop_shape = ctx
         .profile
@@ -161,6 +162,7 @@ fn run_next_gen_vulkan_gpu_verify() -> Result<serde_json::Value, String> {
     record_nvfp4_passthrough(
         &ctx,
         &mut rec,
+        &mut scratch,
         &nv_pass_w,
         BufferBinding::whole(&x_gpu),
         None,
@@ -267,6 +269,7 @@ fn run_next_gen_vulkan_gpu_verify() -> Result<serde_json::Value, String> {
     record_gptq_int4_passthrough(
         &ctx,
         &mut rec2,
+        &mut scratch,
         &gptq_pass_w,
         BufferBinding::whole(&x_gpu),
         BufferBinding::whole(&out_a),
@@ -280,7 +283,7 @@ fn run_next_gen_vulkan_gpu_verify() -> Result<serde_json::Value, String> {
         &gptq_quant_w,
         BufferBinding::whole(&x_gpu),
         BufferBinding::whole(&out_b),
-        &scratch,
+        &mut scratch,
         1,
         NextGenDtype::Bf16,
         NextGenDtype::Bf16,
@@ -351,6 +354,7 @@ fn run_next_gen_vulkan_gpu_verify() -> Result<serde_json::Value, String> {
         "backend": "vulkan",
         "version": crate::serve::BITLOCK_VERSION,
         "device_name": device_name,
+        "estimated_compute_units": estimated_compute_units,
         "subgroup_size": subgroup_size,
         "coop_int8_shape": coop_shape,
         "pure_integer_u32": true,
@@ -493,6 +497,7 @@ pub fn run_model_bench(rest: &[String]) -> Result<(), String> {
         && crate::next_gen_codec::safetensors_io::is_next_gen_quantized_checkpoint(model_path)
     {
         let ctx = crate::next_gen_runtime::vulkan_context::NextGenVulkanContext::new()?;
+        let estimated_compute_units = ctx.estimated_compute_units();
         let mut runner = crate::next_gen_runtime::transformer_runner::NextGenTransformerRunner::load(
             ctx,
             model_path,
@@ -520,6 +525,7 @@ pub fn run_model_bench(rest: &[String]) -> Result<(), String> {
             &json!({
                 "model": model_dir,
                 "backend": backend,
+                "estimated_compute_units": estimated_compute_units,
                 "codec_family": "lossless_dyadic_integer_v1",
                 "is_bitlock_checkpoint": true,
                 "supports_mode_a_speculative": runner.resolved.supports_mode_a_speculative,

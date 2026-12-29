@@ -278,7 +278,7 @@ pub const fn nvfp4_slice_bf16_b0_b1(
     }
 }
 
-/// Lossless exact `BF16` block-64 sliced activation matching `moe_gemv_3d_nvfp4_exact_n1.comp`
+/// Lossless exact `BF16` block-64 sliced activation matching `moe_nvfp4_gemv_3d_exact_n1_sdot.comp`
 /// bit-for-bit (`0` rounding loss on CPU cold MoE, identical integer math to GPU hot MoE).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bf16SlicedActivation {

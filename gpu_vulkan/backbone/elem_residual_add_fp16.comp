@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#if BITLOCK_VK_USE_INT64 == 1
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+// gpu_vulkan/backbone/elem_residual_add_fp16.comp — Single-Purpose Pure-Integer FP16
+// Residual Add2 (`a + b`) and Add3 (`a + b + c`) Shader (0 OpTypeFloat, < 16 KB ISA,
+// 0 double-rounding, Core Rules 2, 4, 14 & 16).
+//
+// Push-constant & binding ABI matches `elem_residual_and_fusion` (`op_kind == 0` -> add2,
+// `op_kind == 1` -> add3) so host dispatchers can drop-in route FP16 add2/add3 with 0 ABI churn.
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py ->
+//       gpu_vulkan/bin/elem_residual_add_fp16_{full,core13}.spv
+//   - Dispatched by engine/src/next_gen_runtime/backbone_ops/elementwise_and_router.rs
+//
+// Calls:
+//   - gpu_vulkan/common/storage_accessors.glsl
+//   - gpu_vulkan/include/splitk_epilogue_common.glsl
+//   - gpu_vulkan/backbone/fp16_backbone_common.glsl
+
+#include "storage_accessors.glsl"
+#include "splitk_epilogue_common.glsl"
+#include "fp16_backbone_common.glsl"
+
+BITLOCK_VK_DECLARE_LOCAL_SIZE_1D()
+
+layout(set = 0, binding = 0, std430) readonly buffer ABuf { uint data[]; } a_buf;
+layout(set = 0, binding = 1, std430) readonly buffer BBuf { uint data[]; } b_buf;
+layout(set = 0, binding = 2, std430) readonly buffer CBuf { uint data[]; } c_buf;
+layout(set = 0, binding = 3, std430) buffer OutBuf { uint data[]; } out_buf;
+
+layout(push_constant) uniform ElemResidualAddFp16Push {
+    uint op_kind;       // 0 = add2 (a + b), 1 = add3 (a + b + c)
+    uint count;         // total FP16 elements
+    uint dim0;
+    uint dim1;
+    uint dim2;
+    uint dtypes_packed; // all FP16
+    uint flags;
+    uint param0;
+    uint param1;
+    uint alpha_bits;
+    uint beta_bits;
+} push_consts;
+
+void main() {
+    uint global_idx = gl_GlobalInvocationID.x;
+    bool is_add3 = (push_consts.op_kind == 1u);
+    if ((push_consts.count & 1u) == 0u) {
+        uint pair_count = push_consts.count >> 1u;
+        if (global_idx >= pair_count) {
+            return;
+        }
+        uint packed_a = a_buf.data[global_idx];
+        uint packed_b = b_buf.data[global_idx];
+        uint packed_c = is_add3 ? c_buf.data[global_idx] : 0u;
+        uint encoded_lo = backbone_fp16_add_exact(
+            packed_a & 0xFFFFu,
+            packed_b & 0xFFFFu,
+            packed_c & 0xFFFFu,
+            is_add3
+        );
+        uint encoded_hi = backbone_fp16_add_exact(
+            packed_a >> 16u,
+            packed_b >> 16u,
+            packed_c >> 16u,
+            is_add3
+        );
+        out_buf.data[global_idx] = (encoded_lo & 0xFFFFu) | ((encoded_hi & 0xFFFFu) << 16u);
+    } else {
+        if (global_idx >= push_consts.count) {
+            return;
+        }
+        uint elem_a = BITLOCK_LOAD_U16_ELEM(a_buf.data, global_idx);
+        uint elem_b = BITLOCK_LOAD_U16_ELEM(b_buf.data, global_idx);
+        uint elem_c = is_add3 ? BITLOCK_LOAD_U16_ELEM(c_buf.data, global_idx) : 0u;
+        uint encoded_f16 = backbone_fp16_add_exact(elem_a, elem_b, elem_c, is_add3);
+        BITLOCK_ATOMIC_STORE_U16_SLOT(out_buf.data, global_idx, encoded_f16);
+    }
+}

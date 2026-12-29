@@ -21,27 +21,40 @@ BF16_INC_DIR = os.path.join(NEXT_GEN_ROOT, "bf16", "include")
 NVFP4_INC_DIR = os.path.join(NVFP4_ROOT, "include")
 NVFP4_BIN_DIR = os.path.join(NVFP4_ROOT, "bin")
 PARENT_AUDIT = os.path.join(NEXT_GEN_ROOT, "build_and_audit.py")
+if NEXT_GEN_ROOT not in sys.path:
+    sys.path.insert(0, NEXT_GEN_ROOT)
+from tier_and_naming_gate import (
+    check_no_stale_spv_in_bin,
+    scan_banned_preprocessor_branching,
+    validate_layout_a_path_and_name,
+    validate_spirv_tier_capabilities,
+    validate_universal_subgroup_audit_sizes,
+)
 
-LAYOUT_BINDINGS = {"A": 4, "B": 6, "C": 3, "D": 5}
+LAYOUT_BINDINGS = {"A": 4, "B": 6, "C": 3, "D": 5, "E": 7}
 
 NVFP4_SHADERS = [
-    ("gemv/gemv_nvfp4_draft_e2m1_delta4.comp",        "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_nvfp4_draft_e2m1_delta4_sdot.comp",   "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_nvfp4_draft_e2m1_delta4_swar.comp",   "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_nvfp4_direct_e2m1_delta4.comp",       "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_nvfp4_direct_e2m1_delta4_swar.comp",  "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_nvfp4_passthrough.comp",              "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemm/gemm_nvfp4_verify_e2m1_delta4_coop.comp",  "B", 256, (16, 32, 64),    True,  False, 72, 24576),
-    ("gemm/gemm_nvfp4_verify_e2m1_delta4_sdot.comp",  "B", 128, (8, 16, 32, 64), False, False, 64, 24576),
-    ("gemm/gemm_nvfp4_verify_e2m1_delta4_swar.comp",  "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
-    ("epilogue/epilogue_nvfp4_splitk_scale_rne.comp",       "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("epilogue/epilogue_nvfp4_nonfinite_ieee754.comp",      "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_gemm_3d_nvfp4_e2m1_delta4_coop.comp",         "B", 256, (16, 32, 64),    True,  False, 72, 24576),
-    ("moe/moe_gemm_3d_nvfp4_e2m1_delta4_direct_sdot.comp",  "B", 128, (8, 16, 32, 64), False, False, 64, 24576),
-    ("moe/moe_gemm_3d_nvfp4_e2m1_delta4_direct_swar.comp",  "B", 128, (8, 16, 32, 64), False, False, 64, 24576),
-    ("moe/moe_gemv_3d_nvfp4_exact_n1.comp",                 "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_gemv_3d_nvfp4_draft_n1.comp",                 "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_gemm_3d_nvfp4_passthrough.comp",              "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/gemv/gemv_nvfp4_draft_inline_bf16_e2m1_delta4_sdot.comp",         "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/gemv/gemv_nvfp4_draft_stage_a_e2m1_delta4_sdot.comp",             "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemv/gemv_nvfp4_draft_e2m1_delta4_core13.comp",                 "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/gemv/gemv_nvfp4_direct_e2m1_delta4_sdot.comp",                    "E", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemv/gemv_nvfp4_direct_e2m1_delta4_core13.comp",                "E", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemv/gemv_nvfp4_passthrough_core13.comp",                       "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_a_coopmat/gemm/gemm_nvfp4_verify_e2m1_delta4_coop.comp",                 "B", 128, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_b_sdot/gemm/gemm_nvfp4_verify_e2m1_delta4_sdot.comp",                    "E", 128, (8, 16, 32, 64), False, False, 64, 24576),
+    ("tier_c_core13/gemm/gemm_nvfp4_verify_e2m1_delta4_core13.comp",                "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_nvfp4_splitk_scale_rne_core13.comp",          "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_nvfp4_nonfinite_ieee754_core13.comp",         "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_nvfp4_kulisch_cold_passthrough_core13.comp",  "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_nvfp4_kulisch_cold_e2m1_delta4_core13.comp",  "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_nvfp4_kulisch_cold_moe_e2m1_delta4_core13.comp", "E", 64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_a_coopmat/moe/moe_nvfp4_gemm_3d_e2m1_delta4_coop.comp",                  "B", 128, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_b_sdot/moe/moe_nvfp4_gemm_3d_e2m1_delta4_direct_sdot.comp",              "E", 128, (8, 16, 32, 64), False, False, 64, 24576),
+    ("tier_c_core13/moe/moe_nvfp4_gemm_3d_e2m1_delta4_direct_core13.comp",          "E", 128, (8, 16, 32, 64), False, False, 64, 24576),
+    ("tier_b_sdot/moe/moe_nvfp4_gemv_3d_exact_n1_sdot.comp",                        "E", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/moe/moe_nvfp4_gemv_3d_draft_n1_sdot.comp",                        "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/moe/moe_nvfp4_gemm_3d_passthrough_core13.comp",                 "E", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_nvfp4_kulisch_cold_moe_passthrough_core13.comp", "E", 64, (8, 16, 32, 64), False, False, 48, 24576),
 ]
 
 BANNED_TOKEN_RE = re.compile(
@@ -51,6 +64,10 @@ BANNED_TOKEN_RE = re.compile(
 
 
 def check_orphans_and_naming():
+    scan_banned_preprocessor_branching(NVFP4_ROOT)
+    for entry in NVFP4_SHADERS:
+        validate_layout_a_path_and_name("nvfp4", entry[0], entry[4])
+        validate_universal_subgroup_audit_sizes("nvfp4", entry[0], entry[3], entry[4])
     registered = {e[0] for e in NVFP4_SHADERS}
     on_disk = set()
     for dirpath, _, filenames in os.walk(NVFP4_ROOT):
@@ -86,6 +103,7 @@ def audit_one(entry):
     assert len(re.findall(r"\bOpExtInst\b.*\bFma\b", asm)) == 0, f"{stem}: Fma"
     assert len(re.findall(r"\bOpCapability\s+Int64\b", asm)) == 0, f"{stem}: Int64"
     assert len(re.findall(r"\bLocalSizeId\b", asm)) >= 1, f"{stem}: LocalSizeId missing"
+    validate_spirv_tier_capabilities("nvfp4", rel, asm, use_coop)
 
     worst_vgprs = worst_pre = worst_lds = worst_isa = 0
     for sg in sg_sizes:
@@ -127,7 +145,8 @@ def audit_one(entry):
 def main():
     check_orphans_and_naming()
     targets = NVFP4_SHADERS
-    if len(sys.argv) >= 3 and sys.argv[1] == "--single":
+    is_single = len(sys.argv) >= 3 and sys.argv[1] == "--single"
+    if is_single:
         stem = sys.argv[2]
         targets = [e for e in NVFP4_SHADERS if os.path.splitext(os.path.basename(e[0]))[0] == stem]
         assert targets, f"Unknown NVFP4 shader stem: {stem}"
@@ -140,6 +159,11 @@ def main():
         lines = [audit_one(entry) for entry in targets]
     for line in lines:
         print(line)
+    if not is_single:
+        check_no_stale_spv_in_bin(
+            NVFP4_BIN_DIR,
+            [os.path.splitext(os.path.basename(e[0]))[0] for e in NVFP4_SHADERS],
+        )
     print(f"ALL {len(targets)} NVFP4 NEXT-GEN SHADERS PASSED L0 SPIR-V + RADV GFX1201 AUDIT!")
 
 

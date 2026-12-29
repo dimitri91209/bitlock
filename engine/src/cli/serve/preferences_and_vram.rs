@@ -121,6 +121,9 @@ pub struct PersistedDiskCachePrefs {
     pub last_model_dir: String,
     #[serde(default)]
     pub default_output_dir: String,
+    /// Optional user-configured Vulkan GPU Compute Unit count (`None` = auto).
+    #[serde(default)]
+    pub compute_units: Option<u32>,
 }
 
 impl Default for PersistedDiskCachePrefs {
@@ -132,6 +135,7 @@ impl Default for PersistedDiskCachePrefs {
             model_dirs: Vec::new(),
             last_model_dir: String::new(),
             default_output_dir: String::new(),
+            compute_units: None,
         }
     }
 }
@@ -150,7 +154,7 @@ impl PersistedDiskCachePrefs {
 
     /// Atomically write preferences as pretty JSON via a sibling `.json.tmp` file rename.
     ///
-    /// Used by: `crate::cli::serve::engine::BitLockServeEngine::{update_ckpt_config, update_model_dirs}`.
+    /// Used by: `crate::cli::serve::engine::BitLockServeEngine::{update_ckpt_config, update_model_dirs, update_runtime_config}`.
     /// Calls: `std::fs::{create_dir_all, write, rename}`, `serde_json::to_vec_pretty`.
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
@@ -245,6 +249,7 @@ mod tests {
             tie_word_embeddings: false,
             native_kv_dtype: NativeKvDtype::Bf16,
             source_dtype: "bf16".to_string(),
+            source_dtypes: vec!["bf16".to_string()],
             supported_kv_dtypes: vec!["bf16".to_string()],
             kv_bytes_per_token: 147456, // 144 KiB/tok
             disk_bytes: 12 * 1024 * 1024 * 1024,
@@ -255,6 +260,7 @@ mod tests {
                 ..Default::default()
             },
             multimodal: Default::default(),
+            media_preprocessor: Default::default(),
             template: Default::default(),
             has_tokenizer_json: true,
         };
@@ -288,6 +294,7 @@ mod tests {
             model_dirs: vec!["/data/models".to_string()],
             last_model_dir: "/data/models".to_string(),
             default_output_dir: "/data/quantized".to_string(),
+            compute_units: Some(84),
         };
         custom.save_to(&tmp_path).expect("save prefs");
         let loaded = PersistedDiskCachePrefs::load_from(&tmp_path);
@@ -295,6 +302,14 @@ mod tests {
         assert!(loaded.default_enabled);
         assert_eq!(loaded.max_slots, 12);
         assert_eq!(loaded.ckpt_dir, "/data/nvme/bitlock-kv");
+        assert_eq!(loaded.compute_units, Some(84));
+
+        // Legacy JSON without `compute_units` must default cleanly to `None` (auto).
+        let legacy: PersistedDiskCachePrefs = serde_json::from_str(
+            r#"{"default_enabled":false,"max_slots":8,"ckpt_dir":"/tmp/kv"}"#,
+        )
+        .expect("deserialize legacy prefs");
+        assert_eq!(legacy.compute_units, None);
     }
 
     #[test]

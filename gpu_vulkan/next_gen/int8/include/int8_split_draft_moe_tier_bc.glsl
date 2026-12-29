@@ -16,13 +16,14 @@
 
 NEXTGEN_DECLARE_LOCAL_SIZE_1D();
 
-// Layout B (MatrixComputeLayout, 6 SSBOs)
+// Layout E (7 SSBOs: binding 6 = kulisch_buf cold-failover worklist)
 layout(std430, binding = 0) readonly  buffer PrimaryWeightBuffer    { uint data[]; } primary_weight_buf;
 layout(std430, binding = 1) readonly  buffer SecondaryWeightBuffer  { uint data[]; } secondary_weight_buf;
 layout(std430, binding = 2) readonly  buffer SlicedActivationBuffer { uint data[]; } activation_buf;
 layout(std430, binding = 3) readonly  buffer RowScaleBuffer         { uint data[]; } row_scale_buf;
 layout(std430, binding = 4) writeonly buffer OutputBuffer           { uint data[]; } out_buf;
 layout(std430, binding = 5) readonly  buffer AuxRoutesBuffer        { uint data[]; } aux_routes_buf;
+layout(std430, binding = 6)           buffer KulischColdBuffer      { uint data[]; } kulisch_buf;
 
 // 1,616 B LDS (<= 16,384 B): [0..127] A_high/A_low, [128..255] decoded [16 x 32] int8 weight half-tile,
 // smem_sg_esc[4] for SG in {8, 16}, smem_out_bf16[16] for packed BF16 pair stores.
@@ -37,10 +38,16 @@ void main() {
     uint assign_idx   = gl_WorkGroupID.y;
     if (row_tile_idx >= pc.num_m_tiles || assign_idx >= pc.N) return;
 
+    uint slot_idx   = ((pc.flags & PC_FLAG_KULISCH_SLOT_1) != 0u) ? 1u : 0u;
     uint route_base = pc.aux_word_offset + (assign_idx << 1u);
     uint act_tok    = aux_routes_buf.data[route_base + 0u];
     uint expert_id  = aux_routes_buf.data[route_base + 1u];
-    if (expert_id >= pc.num_experts_or_survivors) return;
+    if (expert_id >= pc.num_experts_or_survivors) {
+        if (row_tile_idx == 0u && assign_idx == 0u && gl_LocalInvocationIndex == 0u) {
+            kulisch_buf.data[(slot_idx ^ 1u) * 64u] = 0u;
+        }
+        return;
+    }
 
     uint tid              = gl_LocalInvocationIndex;
     uint row_limit        = min(16u, pc.M - (row_tile_idx << 4u));
@@ -266,6 +273,16 @@ void main() {
         } else {
             enc = sticky_i64_to_bf16_rne(row_acc);
         }
+        uint out_dtype_id = out_f32 ? 2u : 0u;
+        uint k_log2_ceil  = (pc.K <= 1u) ? 0u : uint(findMSB(pc.K - 1u) + 1);
+        if (sticky64_interval_needs_cold(row_acc, k_log2_ceil, out_dtype_id)) {
+            uint worklist_idx      = atomicAdd(kulisch_buf.data[slot_idx * 64u], 1u);
+            uint worklist_word_off = 128u + (worklist_idx << 2u);
+            kulisch_buf.data[worklist_word_off + 0u] = row_global;
+            kulisch_buf.data[worklist_word_off + 1u] = assign_idx;
+            kulisch_buf.data[worklist_word_off + 2u] = 1023u;
+            kulisch_buf.data[worklist_word_off + 3u] = (row_acc.flags >> STICKY64_ERR_EXP_SHIFT) & STICKY64_EXP_MASK;
+        }
     }
     if (!out_f32) {
         if (tid < 16u) {
@@ -280,6 +297,10 @@ void main() {
                 out_buf.data[assign_idx * pc.out_row_stride_u32 + (row_even >> 1u)] = lo16 | (hi16 << 16u);
             }
         }
+    }
+
+    if (row_tile_idx == 0u && assign_idx == 0u && tid == 0u) {
+        kulisch_buf.data[(slot_idx ^ 1u) * 64u] = 0u;
     }
 }
 

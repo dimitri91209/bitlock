@@ -10,7 +10,6 @@
 
 pub mod anchor_and_pack;
 pub mod binary_format;
-pub mod bitnest_1r;
 pub mod channel_copermute;
 pub mod column_shift;
 pub mod conv_lowering;
@@ -115,13 +114,10 @@ mod tests {
     fn l1_ragged_adversarial_bf16_all_formats_roundtrip_exact() {
         let shapes = [(1usize, 13usize), (17, 70), (33, 130)];
         let configs = [
-            (FormatId::Bf16ChainedPopcount12OctSplitDraft, false, false),
-            (FormatId::Bf16ChainedPopcount12OctSplitDraft, true, false),
             (FormatId::Bf16ChainedPopcount12OctDirect, false, false),
             (FormatId::Bf16ChainedPopcount12OctDirect, true, false),
             (FormatId::Bf16ChainedPopcount12OctDirect, true, true), // 8+2 lm_head
-            (FormatId::Bf16ChainedPopcount20OctDirect, false, false),
-            (FormatId::Bf16ChainedPopcount20OctDirect, true, false),
+            (FormatId::Bf16SubtractiveSevenOctave, false, false),
         ];
 
         for &(m, k) in &shapes {
@@ -264,7 +260,7 @@ mod tests {
         let orig = LoadedSafetensors::from_bytes(orig_bytes).expect("parse original");
 
         let cfg = QuantizeConfig {
-            speculative_mode: SpeculativeMode::ModeASplitDraft,
+            speculative_mode: SpeculativeMode::SubtractiveSevenOctave,
             enable_paired_copermute: true,
             enable_column_shift: true,
             enable_moe_3d_fusion: true,
@@ -609,16 +605,16 @@ mod tests {
         // (`min_compressible_bytes` set strictly between the smaller and larger tensor sizes!),
         // verifying atomic rollback (`0` duplicate keys, `0` half-permuted weights, `100%` lossless).
         let mut tensors = Vec::new();
-        let hidden = 128usize;
-        let inter = 192usize;
+        let hidden = 256usize;
+        let inter = 384usize;
 
         // Dense MLP: gate/up are [192, 128] (49,152 B), down is [128, 192] (49,152 B).
-        // Make down_proj incompressible by filling it with high-entropy random exponents across 0..254
-        // so down_proj fails roofline while gate_proj & up_proj pass!
+        // Make down_proj genuinely incompressible under SubtractiveSevenOctave (nonfinite exception
+        // entries cost > 2 B/weight so down_proj fails roofline while gate_proj & up_proj pass!).
         let g_w = make_adversarial_bf16(inter, hidden, 1001);
         let u_w = make_adversarial_bf16(inter, hidden, 1002);
         let d_incomp: Vec<u16> = (0..hidden * inter)
-            .map(|i| bf16_pack((i & 1) as u16, ((i * 73) % 253 + 1) as u16, (i & 0x7F) as u16))
+            .map(|i| 0x7FC0u16 | ((i & 0x3F) as u16))
             .collect();
         tensors.push(OutputTensor {
             name: "model.layers.0.mlp.gate_proj.weight".into(),
@@ -642,13 +638,13 @@ mod tests {
         // GQA Attn: v_proj compresses, o_proj is incompressible -> atomic rollback for (v, o)!
         for (role, m, k, seed, incomp) in [
             ("q_proj", hidden, hidden, 2001u64, false),
-            ("k_proj", 64, hidden, 2002, false),
-            ("v_proj", 64, hidden, 2003, false),
+            ("k_proj", 128, hidden, 2002, false),
+            ("v_proj", 128, hidden, 2003, false),
             ("o_proj", hidden, hidden, 2004, true),
         ] {
             let w: Vec<u16> = if incomp {
                 (0..m * k)
-                    .map(|i| bf16_pack((i & 1) as u16, ((i * 89) % 253 + 1) as u16, (i & 0x7F) as u16))
+                    .map(|i| 0x7FC0u16 | (((i + 7) & 0x3F) as u16))
                     .collect()
             } else {
                 make_adversarial_bf16(m, k, seed)
@@ -666,7 +662,7 @@ mod tests {
             let mg = make_adversarial_bf16(inter, hidden, 3000 + e as u64);
             let mu = make_adversarial_bf16(inter, hidden, 3100 + e as u64);
             let md: Vec<u16> = (0..hidden * inter)
-                .map(|i| bf16_pack((i & 1) as u16, ((i * 97 + e * 13) % 253 + 1) as u16, (i & 0x7F) as u16))
+                .map(|i| 0x7FC0u16 | (((i + e * 13) & 0x3F) as u16))
                 .collect();
             for (role, m, k, w) in [
                 ("gate_proj", inter, hidden, mg),
@@ -687,7 +683,7 @@ mod tests {
         )
         .unwrap();
         let cfg = QuantizeConfig {
-            speculative_mode: SpeculativeMode::ModeASplitDraft,
+            speculative_mode: SpeculativeMode::SubtractiveSevenOctave,
             enable_paired_copermute: true,
             enable_column_shift: true,
             enable_moe_3d_fusion: true,
@@ -695,7 +691,7 @@ mod tests {
                 tie_word_embeddings: false,
                 num_attention_heads: Some(4),
                 num_key_value_heads: Some(2),
-                head_dim: Some(32),
+                head_dim: Some(64),
             },
             roofline: l1_fixture_roofline(),
         };
@@ -878,7 +874,7 @@ mod tests {
         let inter = 192usize;
         let vocab = 256usize;
         let cfg = QuantizeConfig {
-            speculative_mode: SpeculativeMode::ModeASplitDraft,
+            speculative_mode: SpeculativeMode::SubtractiveSevenOctave,
             enable_paired_copermute: true,
             enable_column_shift: true,
             enable_moe_3d_fusion: true,
@@ -1269,7 +1265,7 @@ mod tests {
             )
             .unwrap();
             let mut cfg = QuantizeConfig::default();
-            cfg.speculative_mode = SpeculativeMode::ModeBDirect;
+            cfg.speculative_mode = SpeculativeMode::SubtractiveSevenOctave;
             cfg.roofline.stage_a_launch_10fs = 0; // Tiny synthetic tensor (32 KB)
             let (qb, _sum) = quantize_loaded_safetensors(&orig, &cfg).unwrap();
             let quant = LoadedSafetensors::from_bytes(qb).unwrap();
@@ -1279,8 +1275,8 @@ mod tests {
                 serde_json::from_str(&quant.metadata["tensor_descriptors_json"]).unwrap();
             assert_eq!(
                 desc_map["model.wide_span.weight"].format_id,
-                FormatId::Bf16ChainedPopcount20OctDirect.as_u32(),
-                "D-17: wide-exponent-span tensor should auto-select Format 3 (20-octave)"
+                FormatId::Bf16SubtractiveSevenOctave.as_u32(),
+                "wide-exponent-span tensor should encode with Format 10 (SubtractiveSevenOctave)"
             );
         }
 
@@ -1303,256 +1299,17 @@ mod tests {
                     encode_aligned_safetensors_bytes(&BTreeMap::new(), &tensors).unwrap(),
                 )
                 .unwrap();
-                for mode in [SpeculativeMode::ModeASplitDraft, SpeculativeMode::ModeBDirect] {
-                    let mut cfg = QuantizeConfig::default();
-                    cfg.speculative_mode = mode;
-                    let (qb, _sum) = quantize_loaded_safetensors(&orig, &cfg).unwrap();
-                    let quant = LoadedSafetensors::from_bytes(qb).unwrap();
-                    let rep = verify_loaded_pair(&orig, &quant).unwrap();
-                    assert!(
-                        rep.outcome_lossless_match && rep.quantized_bytes < rep.original_bytes,
-                        "D-25 real TinyLlama q_proj failed for {:?}: {:?}",
-                        mode,
-                        rep.mismatches
-                    );
-                    if mode == SpeculativeMode::ModeBDirect {
-                        let desc_map: TensorDescriptorMap =
-                            serde_json::from_str(&quant.metadata["tensor_descriptors_json"])
-                                .unwrap();
-                        assert_eq!(
-                            desc_map[key].format_id,
-                            FormatId::Bf16Swar4Lane12OctDirect.as_u32(),
-                            "D-17: Mode-B dense projection must select Format 4 (4-lane SWAR)"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn l1_format4_swar_4lane_roundtrip_ragged_shifts_and_3d_moe() {
-        use crate::next_gen_codec::binary_format::BUF1_FLAG_USE_SWAR_4LANE;
-
-        // 1. Ragged shapes + adversarial IEEE corners (+0.0, -0.0, subnormals, e=254+sh=-2, Inf, NaN)
-        for &(m, k) in &[(1usize, 13usize), (17, 70), (33, 130), (32, 128)] {
-            let w = make_adversarial_bf16(m, k, (m * 97 + k * 31) as u64);
-            let mut sh = vec![0i8; k];
-            for (c, v) in sh.iter_mut().enumerate() {
-                *v = match c % 5 {
-                    0 => -2,
-                    1 => -1,
-                    2 => 0,
-                    3 => 2,
-                    _ => 5,
-                };
-            }
-            for use_sh in [false, true] {
-                let opts = Bf16EncodeOptions {
-                    format_id: FormatId::Bf16Swar4Lane12OctDirect,
-                    has_o1_row_offsets: false,
-                    plane_a_is_8bit: false,
-                    emit_funnel_norms: false,
-                    has_column_shift: use_sh,
-                };
-                let shifts: &[i8] = if use_sh { &sh } else { &[] };
-                let enc = encode_bf16_tensor(&w, 1, m, k, shifts, opts).unwrap();
-                assert_eq!(enc.header1.format_id, FormatId::Bf16Swar4Lane12OctDirect.as_u32());
-                assert_ne!(enc.header1.flags & BUF1_FLAG_USE_SWAR_4LANE, 0);
-                assert!(enc.buf2_u32.is_none());
-                let dec = decode_bf16_tensor(&enc.buf1_u32, None, shifts).unwrap();
-                assert_eq!(
-                    dec, w,
-                    "Format 4 round-trip mismatch on {}x{} (shift={})",
-                    m, k, use_sh
+                let mut cfg = QuantizeConfig::default();
+                cfg.speculative_mode = SpeculativeMode::SubtractiveSevenOctave;
+                let (qb, _sum) = quantize_loaded_safetensors(&orig, &cfg).unwrap();
+                let quant = LoadedSafetensors::from_bytes(qb).unwrap();
+                let rep = verify_loaded_pair(&orig, &quant).unwrap();
+                assert!(
+                    rep.outcome_lossless_match && rep.quantized_bytes < rep.original_bytes,
+                    "D-25 real TinyLlama q_proj failed: {:?}",
+                    rep.mismatches
                 );
             }
         }
-
-        // 2. 3D [E=4, M=19, K=130] MoE slab with shared 1D column_shift_i8[K]
-        let (e_cnt, m, k) = (4usize, 19usize, 130usize);
-        let w3d = make_adversarial_bf16(e_cnt * m, k, 4242);
-        let sh1d: Vec<i8> = (0..k).map(|c| ((c % 7) as i8) - 2).collect();
-        let opts = Bf16EncodeOptions {
-            format_id: FormatId::Bf16Swar4Lane12OctDirect,
-            has_o1_row_offsets: false,
-            plane_a_is_8bit: false,
-            emit_funnel_norms: false,
-            has_column_shift: true,
-        };
-        let enc = encode_bf16_tensor(&w3d, e_cnt, m, k, &sh1d, opts).unwrap();
-        let mut sh_expanded = Vec::with_capacity(e_cnt * k);
-        for _ in 0..e_cnt {
-            sh_expanded.extend_from_slice(&sh1d);
-        }
-        let dec = decode_bf16_tensor(&enc.buf1_u32, None, &sh_expanded).unwrap();
-        assert_eq!(dec, w3d, "Format 4 3D MoE round-trip mismatch");
-    }
-
-    #[test]
-    fn l1_format1_swar_4lane_roundtrip_ragged_shifts_and_zero_extra_bytes() {
-        use crate::next_gen_codec::binary_format::{
-            BUF1_FLAG_FITS_STICKY_I32, BUF1_FLAG_USE_SWAR_4LANE,
-        };
-
-        for &(m, k) in &[(1usize, 13usize), (17, 70), (33, 130), (32, 128), (16, 64)] {
-            let w = make_adversarial_bf16(m, k, (m * 131 + k * 53) as u64);
-            let mut sh = vec![0i8; k];
-            for (c, v) in sh.iter_mut().enumerate() {
-                *v = match c % 5 {
-                    0 => -2,
-                    1 => -1,
-                    2 => 0,
-                    3 => 2,
-                    _ => 5,
-                };
-            }
-            for use_sh in [false, true] {
-                let opts = Bf16EncodeOptions {
-                    format_id: FormatId::Bf16ChainedPopcount12OctSplitDraft,
-                    has_o1_row_offsets: false,
-                    plane_a_is_8bit: false,
-                    emit_funnel_norms: false,
-                    has_column_shift: use_sh,
-                };
-                let shifts: &[i8] = if use_sh { &sh } else { &[] };
-                let enc = encode_bf16_tensor(&w, 1, m, k, shifts, opts).unwrap();
-                assert_eq!(
-                    enc.header1.format_id,
-                    FormatId::Bf16ChainedPopcount12OctSplitDraft.as_u32()
-                );
-                assert_ne!(
-                    enc.header1.flags & BUF1_FLAG_USE_SWAR_4LANE,
-                    0,
-                    "Format 1 compact (!O1, 6+4) must set BUF1_FLAG_USE_SWAR_4LANE"
-                );
-                let b2 = enc.buf2_u32.as_deref().expect("Format 1 requires buf2");
-                let dec = decode_bf16_tensor(&enc.buf1_u32, Some(b2), shifts).unwrap();
-                assert_eq!(
-                    dec, w,
-                    "Format 1 SWAR round-trip mismatch on {}x{} (shift={})",
-                    m, k, use_sh
-                );
-            }
-        }
-
-        // Narrow k <= 64, 0 CSR Format 1 SWAR tensor must also set BUF1_FLAG_FITS_STICKY_I32.
-        let narrow = vec![0x3F80u16; 16 * 64]; // all +1.0
-        let enc_narrow = encode_bf16_tensor(
-            &narrow,
-            1,
-            16,
-            64,
-            &[],
-            Bf16EncodeOptions {
-                format_id: FormatId::Bf16ChainedPopcount12OctSplitDraft,
-                has_o1_row_offsets: false,
-                plane_a_is_8bit: false,
-                emit_funnel_norms: false,
-                has_column_shift: false,
-            },
-        )
-        .unwrap();
-        assert_ne!(enc_narrow.header1.flags & BUF1_FLAG_USE_SWAR_4LANE, 0);
-        assert_ne!(enc_narrow.header1.flags & BUF1_FLAG_FITS_STICKY_I32, 0);
-        assert_ne!(
-            enc_narrow.header1.flags & crate::next_gen_codec::binary_format::BUF1_FLAG_BUF2_HAS_TAIL_CSR,
-            0
-        );
-        // 0 extra bytes on 16x64 all-1.0 tile: Buf1 tile = 7 hdr + 64 sh + 128 pa + 0 submask = 199 words;
-        // Buf2 tile = 128 pb + 0 ext3 = 128 words (exact match to bit-planar Format 1!).
-        let t1_words = enc_narrow.buf1_u32[enc_narrow.header1.tile_off_word_off as usize + 1]
-            - enc_narrow.buf1_u32[enc_narrow.header1.tile_off_word_off as usize];
-        assert_eq!(t1_words, 199, "Format 1 SWAR Buf1 tile must use 0 extra words (199 u32)");
-        let buf2_narrow = enc_narrow.buf2_u32.as_ref().unwrap();
-        let header2_narrow =
-            crate::next_gen_codec::binary_format::Buffer2Header::from_words(buf2_narrow).unwrap();
-        let tile_off2_base = header2_narrow.tile_off_word_off as usize;
-        assert_eq!(tile_off2_base, crate::next_gen_codec::binary_format::Buffer2Header::WORD_COUNT);
-        assert_eq!(
-            header2_narrow.tail_csr_rowptr_word_off,
-            crate::next_gen_codec::binary_format::ABSENT_WORD_OFF
-        );
-        assert_eq!(
-            header2_narrow.tail_csr_entries_word_off,
-            crate::next_gen_codec::binary_format::ABSENT_WORD_OFF
-        );
-        let tile2_words = buf2_narrow[tile_off2_base + 1] - buf2_narrow[tile_off2_base];
-        assert_eq!(tile2_words, 128, "Format 1 SWAR Buf2 tile must use 0 extra words (128 u32)");
-        let dec_narrow = decode_bf16_tensor(&enc_narrow.buf1_u32, Some(buf2_narrow), &[]).unwrap();
-        assert_eq!(dec_narrow, narrow);
-    }
-
-    #[test]
-    fn l1_mode_a_swar_buf2_tail_csr_partition_and_roundtrip_exact() {
-        use crate::next_gen_codec::binary_format::{
-            bf16_pack, Buffer2Header, ABSENT_WORD_OFF, BUF1_FLAG_BUF2_HAS_TAIL_CSR,
-        };
-        let rows = 16usize;
-        let cols = 64usize;
-        let anchor_exp = 130u16;
-        let mut weights = vec![bf16_pack(0, anchor_exp - 1, 0x35); rows * cols];
-        // Row 0: pin optimal anchor to `anchor_exp` (`delta = 1` for background `anchor_exp - 1`),
-        // then inject `delta = 8` (col 3), `delta = 9` (col 19), `delta = 10` (col 47) -> Buffer 2 Tail-CSR,
-        // and `delta = 12` (col 55) -> Buffer 1 Row-CSR (strictly disjoint).
-        let tail_weight_delta8 = bf16_pack(0, anchor_exp - 8, 0x11);
-        let tail_weight_delta9 = bf16_pack(1, anchor_exp - 9, 0x22);
-        let tail_weight_delta10 = bf16_pack(0, anchor_exp - 10, 0x7F);
-        let row_csr_weight_delta12 = bf16_pack(1, anchor_exp - 12, 0x44);
-        weights[3] = tail_weight_delta8;
-        weights[19] = tail_weight_delta9;
-        weights[47] = tail_weight_delta10;
-        weights[55] = row_csr_weight_delta12;
-
-        let encoded = encode_bf16_tensor(
-            &weights,
-            1,
-            rows,
-            cols,
-            &[],
-            Bf16EncodeOptions {
-                format_id: FormatId::Bf16ChainedPopcount12OctSplitDraft,
-                has_o1_row_offsets: false,
-                plane_a_is_8bit: false,
-                emit_funnel_norms: false,
-                has_column_shift: false,
-            },
-        )
-        .unwrap();
-        assert_ne!(encoded.header1.flags & BUF1_FLAG_BUF2_HAS_TAIL_CSR, 0);
-        assert_eq!(encoded.n_csr_entries, 1);
-
-        let buf2_words = encoded.buf2_u32.as_ref().unwrap();
-        let header2 = Buffer2Header::from_words(buf2_words).unwrap();
-        assert_ne!(header2.tail_csr_rowptr_word_off, ABSENT_WORD_OFF);
-        assert_ne!(header2.tail_csr_entries_word_off, ABSENT_WORD_OFF);
-
-        let rowptr_base = header2.tail_csr_rowptr_word_off as usize;
-        let entries_base = header2.tail_csr_entries_word_off as usize;
-        let row0_start = buf2_words[rowptr_base] as usize;
-        let row0_end = buf2_words[rowptr_base + 1] as usize;
-        let total_tail_entries = buf2_words[rowptr_base + rows] as usize;
-        assert_eq!(row0_end - row0_start, 3);
-        assert_eq!(total_tail_entries, 3);
-
-        let mut decoded_tail_pairs: Vec<(u32, u16)> = (row0_start..row0_end)
-            .map(|entry_idx| {
-                let packed_entry = buf2_words[entries_base + entry_idx];
-                (packed_entry & 0xFFFF, (packed_entry >> 16) as u16)
-            })
-            .collect();
-        decoded_tail_pairs.sort_by_key(|&(col_idx, _)| col_idx);
-        assert_eq!(
-            decoded_tail_pairs,
-            vec![
-                (3, tail_weight_delta8),
-                (19, tail_weight_delta9),
-                (47, tail_weight_delta10),
-            ]
-        );
-
-        let decoded_weights =
-            decode_bf16_tensor(&encoded.buf1_u32, Some(buf2_words), &[]).unwrap();
-        assert_eq!(decoded_weights, weights);
     }
 }

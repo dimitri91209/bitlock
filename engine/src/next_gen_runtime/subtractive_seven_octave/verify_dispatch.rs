@@ -6,10 +6,10 @@
 //! Plans group-aligned Split-K slices (`primary_slices` + power-of-two `deep_slices`), launches
 //! `Pass 1A` (`gemm_subtractive_seven_octave_{dual_window,n16}_verify_coop` for aligned
 //! Mode-0 tensors and `gemm_subtractive_seven_octave_multimode_ragged_{dual_window,n16}_verify_coop`
-//! for multimode or ragged tensors) and `Pass 1B` (`gemm_subtractive_seven_octave_deep_bands_coop`)
+//! for multimode or ragged tensors) and `Pass 1B` (`gemm_bf16_subtractive_seven_octave_deep_bands_core13`)
 //! together in a single pure concurrent `33`-pair (`pair = 0..=32`) direct dispatch wave
 //! over pre-sliced Stage-A `B`-tiles and `act_meta_buf` (`462` octaves, `0` indirect launches,
-//! `0` internal barriers), and finalizes with `Pass 2` (`epilogue_subtractive_splitk_rne`,
+//! `0` internal barriers), and finalizes with `Pass 2` (`epilogue_bf16_subtractive_splitk_rne_core13`,
 //! `StickySplitKPartI64` -> single final `RNE`).
 //!
 //! Used by: `crate::next_gen_runtime::{dispatch_matrix, subtractive_seven_octave}`.
@@ -55,8 +55,10 @@ pub(crate) fn plan_subtractive_seven_octave_split_k(
     original_cols: u32,
     token_count: u32,
     subgroups_per_workgroup: u32,
+    deep_subgroups_per_workgroup: u32,
     num_compute_units: u32,
     concurrent_workgroups_x: u32,
+    concurrent_deep_workgroups_x: u32,
     group_k_blocks: u32,
     has_deep_bands: bool,
     max_partials_bytes: usize,
@@ -72,8 +74,9 @@ pub(crate) fn plan_subtractive_seven_octave_split_k(
         return None;
     }
     let active_subgroups = subgroups_per_workgroup.clamp(1, 8);
-    let rows_per_workgroup = 16u32.saturating_mul(active_subgroups);
-    let workgroups_x = original_rows.div_ceil(rows_per_workgroup).max(1);
+    let deep_active_subgroups = deep_subgroups_per_workgroup.clamp(1, 8);
+    let deep_rows_per_workgroup = 16u32.saturating_mul(deep_active_subgroups);
+    let deep_workgroups_x = original_rows.div_ceil(deep_rows_per_workgroup).max(1);
     let num_blk64 = original_cols.div_ceil(64).max(1);
     let effective_group_k = if num_blk64 >= group_k_blocks.max(1) {
         group_k_blocks.max(1)
@@ -88,8 +91,8 @@ pub(crate) fn plan_subtractive_seven_octave_split_k(
     } else {
         token_count.div_ceil(8).max(1)
     };
-    let base_deep_workgroups = concurrent_workgroups_x
-        .max(workgroups_x)
+    let base_deep_workgroups = concurrent_deep_workgroups_x
+        .max(deep_workgroups_x)
         .saturating_mul(deep_token_tiles)
         .max(1);
 
@@ -115,13 +118,14 @@ pub(crate) fn plan_subtractive_seven_octave_split_k(
         (1u32, num_groups.saturating_mul(effective_group_k))
     };
     // Lever 1 (`lx = 256` preserved for full B-tile sharing): for short-K (`num_blk64 == 16`,
-    // `gk == 2`, `num_groups == 8`) low-WG Verify pairs (`concurrent_workgroups_x <= 64`, e.g.
-    // `o_proj`/`qkv`/`up` on `M <= 4096`), allow `primary_slices = 8` (`2` blk64 = `1` superblock
-    // per slice) when it fits in `max_primary_bytes`, doubling active WGs across all 64 CUs.
+    // `gk == 2`, `num_groups == 8`) low-WG Verify pairs (`concurrent_workgroups_x <= CUs`, e.g.
+    // `o_proj`/`qkv`/`up` on `M <= 4096` at 64 CUs), allow `primary_slices = 8` (`2` blk64 = `1`
+    // superblock per slice) when it fits in `max_primary_bytes`, doubling active WGs across all CUs.
+    let effective_cus = num_compute_units.max(1);
     if token_count <= 16
         && num_blk64 == 16
         && effective_group_k == 2
-        && concurrent_workgroups_x <= 64
+        && concurrent_workgroups_x <= effective_cus
         && primary_slices < 8
         && (8usize).saturating_mul(one_slice_bytes) <= max_primary_bytes
     {
@@ -131,17 +135,17 @@ pub(crate) fn plan_subtractive_seven_octave_split_k(
 
     // Size concurrent-aware power-of-two `deep_slices in {0, 1, 2, 4}` (`target_deep = 8 * CUs`)
     // within remaining `max_partials_bytes`: `Pass 1B` (`1.9%` of weights) executes concurrently
-    // alongside `Pass 1A` (`98.1%`), so capping `max_deep_slices` avoids serial `0..group_begin`
-    // header pointer-chasing and excessive `Pass 2` partial reads/writes without taking any
-    // Split-K slices away from `Pass 1A`.
-    let max_deep_slices: u32 = if base_deep_workgroups >= 384 {
+    // alongside `Pass 1A` (`98.1%`), so capping `max_deep_slices` (`>= 6 * CUs` -> `1`,
+    // `>= 2 * CUs` -> `2`, else `4`; preserving `384`/`128` at `64` CUs) avoids serial header
+    // pointer-chasing and excessive `Pass 2` partial reads/writes without taking slices from `Pass 1A`.
+    let max_deep_slices: u32 = if base_deep_workgroups >= effective_cus.saturating_mul(6) {
         1
-    } else if base_deep_workgroups >= 128 {
+    } else if base_deep_workgroups >= effective_cus.saturating_mul(2) {
         2
     } else {
         4
     };
-    let target_deep_workgroups = num_compute_units.max(1).saturating_mul(8);
+    let target_deep_workgroups = effective_cus.saturating_mul(8);
     let mut deep_slices: u32 = if !has_deep_bands {
         0
     } else {
@@ -342,12 +346,12 @@ pub(crate) fn record_subtractive_seven_octave_verify_jobs(
                     if ctx_has_int_dot(ctx) {
                         "gemm_fp16_subtractive_four_octave_verify_sdot"
                     } else {
-                        "gemm_fp16_subtractive_four_octave_verify_swar"
+                        "gemm_fp16_subtractive_four_octave_verify_core13"
                     }
                 } else if ctx_has_int_dot(ctx) {
-                    "gemm_subtractive_seven_octave_verify_sdot"
+                    "gemm_bf16_subtractive_seven_octave_verify_sdot"
                 } else {
-                    "gemm_subtractive_seven_octave_verify_swar"
+                    "gemm_bf16_subtractive_seven_octave_verify_core13"
                 };
                 let tier_bc_pipe = ctx.load_pipeline(
                     tier_bc_shader,
@@ -426,12 +430,12 @@ pub(crate) fn record_subtractive_seven_octave_verify_jobs(
                 }
             } else {
                 match (use_multimode_ragged, is_single_window_n16) {
-                    (false, false) => "gemm_subtractive_seven_octave_dual_window_verify_coop",
-                    (false, true) => "gemm_subtractive_seven_octave_n16_verify_coop",
+                    (false, false) => "gemm_bf16_subtractive_seven_octave_dual_window_verify_coop",
+                    (false, true) => "gemm_bf16_subtractive_seven_octave_n16_verify_coop",
                     (true, false) => {
-                        "gemm_subtractive_seven_octave_multimode_ragged_dual_window_verify_coop"
+                        "gemm_bf16_subtractive_seven_octave_multimode_ragged_dual_window_verify_coop"
                     }
-                    (true, true) => "gemm_subtractive_seven_octave_multimode_ragged_n16_verify_coop",
+                    (true, true) => "gemm_bf16_subtractive_seven_octave_multimode_ragged_n16_verify_coop",
                 }
             };
             let primary_pipe = ctx.load_pipeline(
@@ -466,7 +470,7 @@ pub(crate) fn record_subtractive_seven_octave_verify_jobs(
             let deep_shader = if is_fp16_sub {
                 "gemm_fp16_subtractive_four_octave_deep_bands_coop"
             } else {
-                "gemm_subtractive_seven_octave_deep_bands_coop"
+                "gemm_bf16_subtractive_seven_octave_deep_bands_core13"
             };
             // BF16 `deep_bands_coop` V6c uses dynamic `SpecId 3/5` LDS (`6 KB` @ lx=128) and 48 VGPRs
             // with 0 workgroup barriers: `lx = 128` (`4` waves/WG) hits the RDNA 4 `8` WGs/CU cap at
@@ -513,7 +517,7 @@ pub(crate) fn record_subtractive_seven_octave_verify_jobs(
     Ok(())
 }
 
-/// Dispatch pure `Pass 2` (`epilogue_fp16_splitk_rne` for `FP16`, `epilogue_subtractive_splitk_rne`
+/// Dispatch pure `Pass 2` (`epilogue_fp16_splitk_rne_core13` for `FP16`, `epilogue_bf16_subtractive_splitk_rne_core13`
 /// otherwise, `Layout C`, `lx = 128`): `splitk_reduce + bias + RNE` ONLY (`0` weight, CSR, or cold reads).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_subtractive_seven_octave_epilogue(
@@ -527,22 +531,18 @@ pub(crate) fn record_subtractive_seven_octave_epilogue(
     out_dtype: NextGenDtype,
 ) -> Result<(), String> {
     let epilogue_wg = clamp_subtractive_wg_size(ctx, 128);
-    let epilogue_shader = if out_dtype == NextGenDtype::Fp16 {
-        "epilogue_fp16_splitk_rne"
-    } else {
-        "epilogue_subtractive_splitk_rne"
-    };
-    let epilogue_pipe = ctx.load_pipeline(
-        epilogue_shader,
-        NextGenLayoutKind::LayoutC,
-        Some(epilogue_wg),
-    )?;
-    let epilogue_bindings = [
-        partials_binding,
-        bias_binding.unwrap_or_else(|| ctx.dummy_binding()),
-        out_binding,
-    ];
     if out_dtype == NextGenDtype::Fp16 {
+        let epilogue_pipe = ctx.load_pipeline(
+            "epilogue_fp16_splitk_rne_core13",
+            NextGenLayoutKind::LayoutA,
+            Some(epilogue_wg),
+        )?;
+        let epilogue_bindings = [
+            partials_binding,
+            bias_binding.unwrap_or_else(|| ctx.dummy_binding()),
+            out_binding,
+            ctx.dummy_binding(),
+        ];
         let items = push_constants.m.div_ceil(2);
         recorder.dispatch(
             &epilogue_pipe,
@@ -553,6 +553,16 @@ pub(crate) fn record_subtractive_seven_octave_epilogue(
             1,
         )
     } else {
+        let epilogue_pipe = ctx.load_pipeline(
+            "epilogue_bf16_subtractive_splitk_rne_core13",
+            NextGenLayoutKind::LayoutC,
+            Some(epilogue_wg),
+        )?;
+        let epilogue_bindings = [
+            partials_binding,
+            bias_binding.unwrap_or_else(|| ctx.dummy_binding()),
+            out_binding,
+        ];
         let token_tile_shift: u32 = if token_count <= 1 {
             0
         } else if token_count <= 2 {
@@ -577,8 +587,201 @@ pub(crate) fn record_subtractive_seven_octave_epilogue(
     }
 }
 
+/// Deferred cold-Kulisch indirect dispatch descriptor for `SubtractiveSevenOctave` / `Fp16SubtractiveFourOctave`.
+pub(crate) struct PendingSubtractiveCold {
+    cold_shader: &'static str,
+    weight_buf1: BufferBinding,
+    weight_buf2: BufferBinding,
+    sliced_act_binding: BufferBinding,
+    bias_binding: BufferBinding,
+    out_binding: BufferBinding,
+    push_constants: MatrixPushConstants,
+    lease: crate::next_gen_runtime::dispatch_matrix::KulischLaneLease,
+}
+
+/// Dispatch `Pass 2` epilogue producer on `lane_index` and return a deferred cold-Kulisch descriptor
+/// for batched `vkCmdDispatchIndirect` (`record_subtractive_seven_octave_cold_indirect`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_subtractive_seven_octave_epilogue_producer(
+    ctx: &NextGenVulkanContext,
+    recorder: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut MatrixDispatchScratch,
+    weight: &LoadedNextGenWeight,
+    sliced_act_binding: BufferBinding,
+    bias_binding: Option<BufferBinding>,
+    out_binding: BufferBinding,
+    partials_binding: BufferBinding,
+    sub_pc: &SubtractiveSevenOctavePushConstants,
+    token_count: u32,
+    out_dtype: NextGenDtype,
+    lane_index: usize,
+) -> Result<Option<PendingSubtractiveCold>, String> {
+    let is_fp16_subtractive =
+        weight.format_id == crate::next_gen_runtime::abi::FormatId::Fp16SubtractiveFourOctave;
+    if weight.format_id != crate::next_gen_runtime::abi::FormatId::Bf16SubtractiveSevenOctave
+        && !is_fp16_subtractive
+    {
+        let mpc: MatrixPushConstants = bytemuck::cast(*sub_pc);
+        record_subtractive_seven_octave_epilogue(
+            ctx,
+            recorder,
+            bias_binding,
+            out_binding,
+            partials_binding,
+            &mpc,
+            token_count,
+            out_dtype,
+        )?;
+        return Ok(None);
+    }
+    let epilogue_wg = clamp_subtractive_wg_size(ctx, 128);
+    let lease = scratch.lease_kulisch_lane(lane_index);
+    let mut k_pc = *sub_pc;
+    k_pc.flags &= !crate::next_gen_runtime::abi::PC_FLAG_SUBTRACTIVE_KULISCH_SLOT_1;
+    k_pc.flags |= lease.slot_flag(crate::next_gen_runtime::abi::PC_FLAG_SUBTRACTIVE_KULISCH_SLOT_1);
+    let k_mpc: MatrixPushConstants = bytemuck::cast(k_pc);
+    let use_fp16_epilogue = out_dtype == NextGenDtype::Fp16;
+    let epilogue_pipe = ctx.load_pipeline(
+        if use_fp16_epilogue {
+            "epilogue_fp16_splitk_rne_core13"
+        } else {
+            "epilogue_bf16_subtractive_splitk_kulisch_rne_core13"
+        },
+        NextGenLayoutKind::LayoutA,
+        Some(epilogue_wg),
+    )?;
+    let bias_or_dummy = bias_binding.unwrap_or_else(|| ctx.dummy_binding());
+    let epilogue_bindings = [
+        partials_binding,
+        bias_or_dummy,
+        out_binding,
+        lease.producer_binding,
+    ];
+    if use_fp16_epilogue {
+        let items = k_pc.m.div_ceil(2);
+        recorder.dispatch(
+            &epilogue_pipe,
+            &epilogue_bindings,
+            &k_mpc,
+            items.div_ceil(epilogue_wg).max(1),
+            token_count,
+            1,
+        )?;
+    } else {
+        let token_tile_shift: u32 = if token_count <= 1 {
+            0
+        } else if token_count <= 2 {
+            1
+        } else if token_count <= 4 {
+            2
+        } else if token_count <= 8 {
+            3
+        } else {
+            4
+        };
+        let token_tile_size = 1u32 << token_tile_shift;
+        let rows_per_workgroup = (epilogue_wg >> token_tile_shift).max(1);
+        recorder.dispatch(
+            &epilogue_pipe,
+            &epilogue_bindings,
+            &k_mpc,
+            k_pc.m.div_ceil(rows_per_workgroup).max(1),
+            token_count.div_ceil(token_tile_size).max(1),
+            1,
+        )?;
+    }
+    let w2_binding = weight
+        .weight_buf2
+        .as_deref()
+        .map(BufferBinding::whole)
+        .unwrap_or_else(|| ctx.dummy_binding());
+    Ok(Some(PendingSubtractiveCold {
+        cold_shader: if is_fp16_subtractive {
+            "epilogue_fp16_kulisch_cold_subtractive_core13"
+        } else {
+            "epilogue_bf16_kulisch_cold_subtractive_core13"
+        },
+        weight_buf1: BufferBinding::whole(&weight.weight_buf1),
+        weight_buf2: w2_binding,
+        sliced_act_binding,
+        bias_binding: bias_or_dummy,
+        out_binding,
+        push_constants: k_mpc,
+        lease,
+    }))
+}
+
+/// Record one deferred cold-Kulisch indirect dispatch for `SubtractiveSevenOctave` / `Fp16SubtractiveFourOctave`.
+pub(crate) fn record_subtractive_seven_octave_cold_indirect(
+    ctx: &NextGenVulkanContext,
+    recorder: &mut NextGenCommandRecorder<'_>,
+    pending: &PendingSubtractiveCold,
+) -> Result<(), String> {
+    let cold_pipe = ctx.load_pipeline(
+        pending.cold_shader,
+        NextGenLayoutKind::LayoutB,
+        Some(clamp_subtractive_wg_size(ctx, 64)),
+    )?;
+    let cold_bindings = [
+        pending.weight_buf1,
+        pending.weight_buf2,
+        pending.sliced_act_binding,
+        pending.bias_binding,
+        pending.out_binding,
+        pending.lease.worklist_binding,
+    ];
+    recorder.dispatch_indirect(
+        &cold_pipe,
+        &cold_bindings,
+        &pending.push_constants,
+        pending.lease.indirect_buffer,
+        pending.lease.indirect_offset,
+    )
+}
+
+/// Dispatch `Pass 2` (`epilogue_bf16_subtractive_splitk_kulisch_rne_core13` / `epilogue_fp16_splitk_rne_core13`)
+/// + GPU-resident ping-pong `vkCmdDispatchIndirect` -> `epilogue_{bf16,fp16}_kulisch_cold_subtractive_core13`
+/// (`0` D2H sync) on lane `0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_subtractive_seven_octave_epilogue_with_cold(
+    ctx: &NextGenVulkanContext,
+    recorder: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut MatrixDispatchScratch,
+    weight: &LoadedNextGenWeight,
+    sliced_act_binding: BufferBinding,
+    bias_binding: Option<BufferBinding>,
+    out_binding: BufferBinding,
+    partials_binding: BufferBinding,
+    sub_pc: &SubtractiveSevenOctavePushConstants,
+    token_count: u32,
+    out_dtype: NextGenDtype,
+) -> Result<(), String> {
+    if let Some(pending_cold) = record_subtractive_seven_octave_epilogue_producer(
+        ctx,
+        recorder,
+        scratch,
+        weight,
+        sliced_act_binding,
+        bias_binding,
+        out_binding,
+        partials_binding,
+        sub_pc,
+        token_count,
+        out_dtype,
+        0,
+    )? {
+        crate::next_gen_runtime::dispatch_matrix::record_batched_kulisch_indirects(
+            recorder,
+            &[pending_cold],
+            true,
+            |rec, pending| record_subtractive_seven_octave_cold_indirect(ctx, rec, pending),
+        )?;
+    }
+    Ok(())
+}
+
 /// Dispatch standalone zero-cost pure-integer IEEE-754 non-finite (`±Inf`/`NaN`) fixup pass
-/// (`epilogue_subtractive_nonfinite_ieee754`, `Layout B`, `lx = 64`, `0 OpTypeFloat`):
+/// (`epilogue_bf16_subtractive_nonfinite_ieee754_core13`, `Layout B`, `lx = 64`, `0 OpTypeFloat`):
 /// - When `b1.has_nonfinite_exceptions()` is `true`: direct `vkCmdDispatch(64, 1, 1)`.
 /// - Otherwise (`99.9999%` of weights): `vkCmdDispatchIndirect` against
 ///   `scratch.subtractive_nonfinite_indirect_buf[indirect_slot]` (`0` waves launched on finite
@@ -604,9 +807,9 @@ pub(crate) fn record_subtractive_seven_octave_nonfinite_fixup(
         .ok_or_else(|| format!("missing Buffer1Header for {}", weight.logical_name))?;
     let fixup_wg = clamp_subtractive_wg_size(ctx, 64);
     let fixup_shader = if b1.is_fp16_subtractive_four_octave() {
-        "epilogue_fp16_subtractive_nonfinite_ieee754"
+        "epilogue_fp16_subtractive_nonfinite_ieee754_core13"
     } else {
-        "epilogue_subtractive_nonfinite_ieee754"
+        "epilogue_bf16_subtractive_nonfinite_ieee754_core13"
     };
     let fixup_pipe = ctx.load_pipeline(
         fixup_shader,
@@ -680,7 +883,7 @@ pub(crate) fn record_subtractive_verify_independent_pair(
     act_dtype: NextGenDtype,
     out_dtype: NextGenDtype,
 ) -> Result<bool, String> {
-    if token_count <= 1
+    if token_count == 0
         || scratch.verify_stage_filter != VerifyStageFilter::All
         || !is_subtractive_seven_octave_coop_eligible(ctx, w0)
         || !is_subtractive_seven_octave_coop_eligible(ctx, w1)
@@ -724,6 +927,44 @@ pub(crate) fn record_subtractive_verify_independent_pair(
     let grid_x0 = b0.orig_m.div_ceil(wg_rows).max(1);
     let grid_x1 = b1.orig_m.div_ceil(wg_rows).max(1);
     let concurrent_wgs_x = grid_x0.saturating_add(grid_x1);
+    let deep_wg0 = if b0.is_fp16_subtractive_four_octave() {
+        coop_wg
+    } else {
+        clamp_subtractive_wg_size(ctx, 128).min(coop_wg)
+    };
+    let deep_wg1 = if b1.is_fp16_subtractive_four_octave() {
+        coop_wg
+    } else {
+        clamp_subtractive_wg_size(ctx, 128).min(coop_wg)
+    };
+    let deep_sg0 = subtractive_coop_active_subgroups(ctx, deep_wg0);
+    let deep_sg1 = subtractive_coop_active_subgroups(ctx, deep_wg1);
+    let deep_grid_x0 = b0.orig_m.div_ceil(16u32.saturating_mul(deep_sg0)).max(1);
+    let deep_grid_x1 = b1.orig_m.div_ceil(16u32.saturating_mul(deep_sg1)).max(1);
+    let concurrent_deep_wgs_x = deep_grid_x0.saturating_add(deep_grid_x1);
+    // Asymmetric-K Split-K occupancy: when one projection has >= 2x the K depth of its
+    // concurrent partner (e.g. `down_proj` vs `o_proj`), the shorter-K partner drains first,
+    // so let the deeper-K projection size its Split-K slices against its own `grid_x`.
+    let wgs_for_0 = if b0.orig_k >= b1.orig_k.saturating_mul(2) {
+        grid_x0
+    } else {
+        concurrent_wgs_x
+    };
+    let wgs_for_1 = if b1.orig_k >= b0.orig_k.saturating_mul(2) {
+        grid_x1
+    } else {
+        concurrent_wgs_x
+    };
+    let deep_wgs_for_0 = if b0.orig_k >= b1.orig_k.saturating_mul(2) {
+        deep_grid_x0
+    } else {
+        concurrent_deep_wgs_x
+    };
+    let deep_wgs_for_1 = if b1.orig_k >= b0.orig_k.saturating_mul(2) {
+        deep_grid_x1
+    } else {
+        concurrent_deep_wgs_x
+    };
     let num_cus = ctx.estimated_compute_units().max(1);
 
     let gk0 = resolve_effective_group_k_blocks(b0.group_k_blocks(), k_blk0);
@@ -739,8 +980,10 @@ pub(crate) fn record_subtractive_verify_independent_pair(
         b0.orig_k,
         token_count,
         active_sg,
+        deep_sg0,
         num_cus,
-        concurrent_wgs_x,
+        wgs_for_0,
+        deep_wgs_for_0,
         gk0,
         deep0,
         b0_part_cap,
@@ -754,8 +997,10 @@ pub(crate) fn record_subtractive_verify_independent_pair(
         b1.orig_k,
         token_count,
         active_sg,
+        deep_sg1,
         num_cus,
-        concurrent_wgs_x,
+        wgs_for_1,
+        deep_wgs_for_1,
         gk1,
         deep1,
         rem_part_cap,
@@ -872,10 +1117,33 @@ pub(crate) fn record_subtractive_verify_independent_pair(
     record_subtractive_seven_octave_verify_jobs(ctx, rec, scratch, &jobs, token_count, coop_wg)?;
     rec.compute_barrier();
 
-    // 3. Concurrent `Pass 2` epilogues + indirect non-finite fixups.
-    record_subtractive_seven_octave_epilogue(ctx, rec, bias0, out0, part_slice0, &pc0, token_count, out_dtype)?;
-    record_subtractive_seven_octave_epilogue(ctx, rec, bias1, out1, part_slice1, &pc1, token_count, out_dtype)?;
+    // 3. `Pass 2` epilogues batched on lanes `0, 1` -> `B_c2i` -> concurrent cold Kulisch +
+    // non-finite fixups (coalesced when both weights are finite because `cold_kulisch` skips
+    // `ACT_FLAG_HAS_COLD` tokens; serialized by `B_ci2c` when either weight has non-finite
+    // exceptions) -> trailing `B_ci2c`.
+    let mut sub_pc0_epi = sub_pc0;
+    sub_pc0_epi.flags |= (act_layout_mode & 0x3) << PC_FLAG_ACT_LAYOUT_MODE_SHIFT;
+    let mut sub_pc1_epi = sub_pc1;
+    sub_pc1_epi.flags |= (act_layout_mode & 0x3) << PC_FLAG_ACT_LAYOUT_MODE_SHIFT;
+    let mut pending_cold = Vec::with_capacity(2);
+    if let Some(pending) = record_subtractive_seven_octave_epilogue_producer(
+        ctx, rec, scratch, w0, act_slice0, bias0, out0, part_slice0, &sub_pc0_epi, token_count, out_dtype, 0,
+    )? {
+        pending_cold.push(pending);
+    }
+    if let Some(pending) = record_subtractive_seven_octave_epilogue_producer(
+        ctx, rec, scratch, w1, act_slice1, bias1, out1, part_slice1, &sub_pc1_epi, token_count, out_dtype, 1,
+    )? {
+        pending_cold.push(pending);
+    }
+    let both_weights_finite = !b0.has_nonfinite_exceptions() && !b1.has_nonfinite_exceptions();
     rec.compute_to_indirect_barrier();
+    for pending in &pending_cold {
+        record_subtractive_seven_octave_cold_indirect(ctx, rec, pending)?;
+    }
+    if !pending_cold.is_empty() && !both_weights_finite {
+        rec.compute_and_indirect_read_to_compute_barrier();
+    }
     record_subtractive_seven_octave_nonfinite_fixup(ctx, rec, scratch, w0, in0, act_slice0, out0, &sub_pc0, 0, 1)?;
     record_subtractive_seven_octave_nonfinite_fixup(ctx, rec, scratch, w1, in1, act_slice1, out1, &sub_pc1, 1, 1)?;
     rec.compute_and_indirect_read_to_compute_barrier();
@@ -1050,7 +1318,7 @@ mod tests {
         assert_eq!(out_fin[0], 0x4280_0000, "follow-up finite row 0 expected 64.0");
 
         // 3. Mixed `[Subtractive_0, Subtractive_1, Passthrough]` siblings on non-finite input:
-        //    verifies shared Stage-A skips redundant `act_preslice_bf16`, sequential `splitk_partials_buf`
+        //    verifies shared Stage-A skips redundant `stage_a_bf16_funnel_activation_preslice_core13`, sequential `splitk_partials_buf`
         //    consumers emit trailing barriers, and `last_subtractive_idx` self-resets slot 0 to `[0, 1, 1, 0]`
         //    despite the trailing `Passthrough` sibling, leaving a follow-up finite call exact.
         let mut w_pt = vec![0u16; rows * in_stride_u16];
@@ -1165,23 +1433,26 @@ mod tests {
     fn test_plan_subtractive_seven_octave_split_k() {
         const CAP_128_MIB: usize = 128 * 1024 * 1024;
 
-        // 1. Qwen3-8B stacked `gate_up` `[24576, 4096]` on 64-CU R9700 (`base = 192 >= 75%` of 256):
+        // 1. Qwen3-8B stacked `gate_up` `[24576, 4096]` on 64-CU R9700 (`base = 192 >= 75%` of 256,
+        //    BF16 deep pass `deep_sg = 4` -> `deep_base = 384 >= 6 * 64`):
         //    delegates cleanly to `plan_mode_a_swar_coop_split_k` (`primary_slices = 1`, 64 blk/slice)
-        //    and sets `deep_slices = 2` (`512 / 192 = 2`, 18 MiB <= 128 MiB) without inflating
+        //    and sets `deep_slices = 1` (12 MiB <= 128 MiB) without inflating
         //    `verify_pass2` Split-K partial traffic.
         let gate_up_n16 = plan_subtractive_seven_octave_split_k(
             24_576,
             4_096,
             16,
             8,
+            4,
             64,
             192,
+            384,
             2,
             true,
             CAP_128_MIB,
         )
         .expect("gate_up N=16 plan");
-        assert_eq!(gate_up_n16, (1, 2, 3, 64, 18_874_368));
+        assert_eq!(gate_up_n16, (1, 1, 2, 64, 12_582_912));
 
         // Same split at `N = 8` (dual-window `K = 7` Verify).
         let gate_up_n8 = plan_subtractive_seven_octave_split_k(
@@ -1189,14 +1460,16 @@ mod tests {
             4_096,
             8,
             8,
+            4,
             64,
             192,
+            384,
             2,
             true,
             CAP_128_MIB,
         )
         .expect("gate_up N=8 plan");
-        assert_eq!(gate_up_n8, (1, 2, 3, 64, 9_437_184));
+        assert_eq!(gate_up_n8, (1, 1, 2, 64, 6_291_456));
 
         // Without deep bands, `primary_slices == 1` and `deep_slices == 0`.
         let gate_up_no_deep = plan_subtractive_seven_octave_split_k(
@@ -1204,8 +1477,10 @@ mod tests {
             4_096,
             16,
             8,
+            4,
             64,
             192,
+            384,
             2,
             false,
             CAP_128_MIB,
@@ -1213,15 +1488,17 @@ mod tests {
         .expect("gate_up no-deep plan");
         assert_eq!(gate_up_no_deep, (1, 0, 1, 64, 6_291_456));
 
-        // 2. Qwen3-8B `down_proj` `[4096, 12288]` on 64-CU R9700 (`base = 32 < 128`):
+        // 2. Qwen3-8B `down_proj` `[4096, 12288]` on 64-CU R9700 (`base = 32`, `deep_base = 64 < 128`):
         //    `primary_slices == 8` (`8 * 32 = 256`), `deep_slices == 4` (concurrent-aware cap `4`).
         let down_proj = plan_subtractive_seven_octave_split_k(
             4_096,
             12_288,
             16,
             8,
+            4,
             64,
             32,
+            64,
             2,
             true,
             CAP_128_MIB,
@@ -1229,14 +1506,17 @@ mod tests {
         .expect("down_proj N=16 plan");
         assert_eq!(down_proj, (8, 4, 12, 24, 12_582_912));
 
-        // Qwen3-8B `o_proj` `[4096, 4096]` (`base = 32 < 128`) & `{Q,K,V}` (`concurrent_wg_x = 48 < 128`).
+        // Qwen3-8B `o_proj` `[4096, 4096]` (`base = 32`, `deep_base = 64 < 128`) &
+        // `{Q,K,V}` (`concurrent_wg_x = 48`, `concurrent_deep_wg_x = 96 < 128`).
         let o_proj = plan_subtractive_seven_octave_split_k(
             4_096,
             4_096,
             16,
             8,
+            4,
             64,
             32,
+            64,
             2,
             true,
             CAP_128_MIB,
@@ -1249,8 +1529,10 @@ mod tests {
             4_096,
             16,
             8,
+            4,
             64,
             48,
+            96,
             2,
             true,
             CAP_128_MIB,
@@ -1258,15 +1540,17 @@ mod tests {
         .expect("qkv Q N=16 plan");
         assert_eq!(qkv_q, (4, 4, 8, 16, 8_388_608));
 
-        // Large-batch `gate_up` (`N = 32`, `base_deep_workgroups = 192 * 2 = 384 >= 384`):
+        // Large-batch `gate_up` (`N = 32`, `base_deep_workgroups = 384 * 2 = 768 >= 384`):
         // concurrent-aware cap clamps `deep_slices = 1`.
         let gate_up_n32 = plan_subtractive_seven_octave_split_k(
             24_576,
             4_096,
             32,
             8,
+            4,
             64,
             192,
+            384,
             2,
             true,
             CAP_128_MIB,
@@ -1275,21 +1559,24 @@ mod tests {
         assert_eq!(gate_up_n32, (1, 1, 2, 64, 25_165_824));
 
         // 3. No multi-wave `primary_slices == 1` override when `plan_mode_a_swar_coop_split_k`
-        //    keeps `primary_slices == 1` (`base = 160` on 64-CU, `base = 128` on 48-CU).
+        //    keeps `primary_slices == 1` (`base = 160` / `deep_base = 320` on 64-CU,
+        //    `base = 128` / `deep_base = 256` on 48-CU).
         let no_override_64cu = plan_subtractive_seven_octave_split_k(
             20_480,
             3_072,
             16,
             8,
+            4,
             64,
             160,
+            320,
             2,
             true,
             CAP_128_MIB,
         )
         .expect("base=160 64-CU plan");
         assert_eq!(no_override_64cu.0, 1);
-        assert_eq!(no_override_64cu.1, 2);
+        assert_eq!(no_override_64cu.1, 1);
         assert_eq!(no_override_64cu.3, 48);
 
         let no_override_48cu = plan_subtractive_seven_octave_split_k(
@@ -1297,16 +1584,119 @@ mod tests {
             3_072,
             16,
             8,
+            4,
             48,
             128,
+            256,
             2,
             true,
             CAP_128_MIB,
         )
         .expect("base=128 48-CU plan");
         assert_eq!(no_override_48cu.0, 1);
-        assert_eq!(no_override_48cu.1, 2);
+        assert_eq!(no_override_48cu.1, 1);
         assert_eq!(no_override_48cu.3, 48);
+
+        // 3b. Dynamic CU scaling across 16 / 64 / 128 CUs on identical [4096, 4096] shape
+        // (`base_deep_workgroups = 64` at BF16 `deep_sg = 4`):
+        // - 16 CUs: target_primary = 64 -> primary = 2; max_deep (64 >= 2*16) = 2, target_deep = 128 -> deep = 2.
+        // - 64 CUs: target_primary = 256 -> primary = 8; max_deep (64 < 2*64) = 4, target_deep = 512 -> deep = 4.
+        // - 128 CUs: target_primary = 512 -> primary = 16; max_deep (64 < 2*128) = 4, target_deep = 1024 -> deep = 4.
+        let scale_16cu = plan_subtractive_seven_octave_split_k(
+            4_096,
+            4_096,
+            16,
+            8,
+            4,
+            16,
+            32,
+            64,
+            2,
+            true,
+            CAP_128_MIB,
+        )
+        .expect("16-CU scaling plan");
+        let scale_64cu = plan_subtractive_seven_octave_split_k(
+            4_096,
+            4_096,
+            16,
+            8,
+            4,
+            64,
+            32,
+            64,
+            2,
+            true,
+            CAP_128_MIB,
+        )
+        .expect("64-CU scaling plan");
+        let scale_128cu = plan_subtractive_seven_octave_split_k(
+            4_096,
+            4_096,
+            16,
+            8,
+            4,
+            128,
+            32,
+            64,
+            2,
+            true,
+            CAP_128_MIB,
+        )
+        .expect("128-CU scaling plan");
+        assert_eq!((scale_16cu.0, scale_16cu.1), (2, 2));
+        assert_eq!((scale_64cu.0, scale_64cu.1), (8, 4));
+        assert_eq!((scale_128cu.0, scale_128cu.1), (16, 4));
+        // On base_deep_workgroups = 384 (BF16 `deep_sg = 4`): 16 CUs (>= 6*16=96 -> max_deep=1),
+        // 128 CUs (>= 2*128=256 -> max_deep=2).
+        let deep_16cu = plan_subtractive_seven_octave_split_k(
+            24_576,
+            4_096,
+            16,
+            8,
+            4,
+            16,
+            192,
+            384,
+            2,
+            true,
+            CAP_128_MIB,
+        )
+        .expect("16-CU deep plan");
+        let deep_128cu = plan_subtractive_seven_octave_split_k(
+            24_576,
+            4_096,
+            16,
+            8,
+            4,
+            128,
+            192,
+            384,
+            2,
+            true,
+            CAP_128_MIB,
+        )
+        .expect("128-CU deep plan");
+        assert_eq!(deep_16cu.1, 1);
+        assert_eq!(deep_128cu.1, 2);
+
+        // 3c. FP16 (`deep_sg = 8`, 128 rows/WG) preserves full 128-row/WG deep occupancy
+        //     (e.g. Pythia-410M `up_proj` `[4096, 1024]`, `N = 8`, 64 CUs -> `deep_base = 32`).
+        let pythia_fp16_up = plan_subtractive_seven_octave_split_k(
+            4_096,
+            1_024,
+            8,
+            8,
+            8,
+            64,
+            32,
+            32,
+            2,
+            true,
+            CAP_128_MIB,
+        )
+        .expect("FP16 Pythia up_proj plan");
+        assert_eq!(pythia_fp16_up, (8, 4, 12, 2, 6_291_456));
 
         // 4. Ragged dimensions safety (`M = 17, K = 65` tiny ragged & `K = 3969` ragged-K with 63 blk64).
         let tiny_ragged = plan_subtractive_seven_octave_split_k(
@@ -1314,7 +1704,9 @@ mod tests {
             65,
             2,
             8,
+            4,
             64,
+            1,
             1,
             2,
             true,
@@ -1331,16 +1723,18 @@ mod tests {
             3_969,
             16,
             8,
+            4,
             64,
             192,
+            384,
             2,
             true,
             CAP_128_MIB,
         )
         .expect("ragged K=3969 plan");
         assert_eq!(ragged_k.0, 1);
-        assert_eq!(ragged_k.1, 2);
-        assert_eq!(ragged_k.2, 3);
+        assert_eq!(ragged_k.1, 1);
+        assert_eq!(ragged_k.2, 2);
         assert_eq!(ragged_k.3, 64);
         assert_eq!(ragged_k.3 % 2, 0);
         assert!((ragged_k.0 - 1) * ragged_k.3 < 63);
@@ -1354,8 +1748,10 @@ mod tests {
             4_096,
             16,
             8,
+            4,
             64,
             192,
+            384,
             2,
             true,
             one_slice_bytes,
@@ -1367,8 +1763,10 @@ mod tests {
             4_096,
             16,
             8,
+            4,
             64,
             192,
+            384,
             2,
             true,
             2 * one_slice_bytes,
@@ -1381,14 +1779,16 @@ mod tests {
             4_096,
             16,
             8,
+            4,
             64,
             192,
+            384,
             2,
             true,
             3 * one_slice_bytes,
         )
         .expect("3-slice cap plan");
-        assert_eq!(cap_3_slices, (1, 2, 3, 64, 3 * one_slice_bytes));
+        assert_eq!(cap_3_slices, (1, 1, 2, 64, 2 * one_slice_bytes));
 
         let o_proj_one_slice = 16usize * 4_096 * 16;
         let o_proj_cap_10 = plan_subtractive_seven_octave_split_k(
@@ -1396,8 +1796,10 @@ mod tests {
             4_096,
             16,
             8,
+            4,
             64,
             32,
+            64,
             2,
             true,
             10 * o_proj_one_slice,

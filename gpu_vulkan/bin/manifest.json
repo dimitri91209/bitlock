@@ -10,10 +10,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "backbone/gqa/attn_batched_gqa_bf16.comp",
-      "sha256": "3dafef9cf5e47a131b975bf4e097c5c7b7f44fc3957e26ab7f112e15ee9f192e",
+      "sha256": "5dc576d0e8cc36b90ed523ed4eebb3f55de0d5a1ca2ce1f0367709539f751856",
       "shared_memory_bytes": 5776,
       "spv": "attn_batched_gqa_bf16_core13.spv",
-      "spv_bytes": 111476,
+      "spv_bytes": 109916,
       "storage_profile": "core13"
     },
     "attn_batched_gqa_bf16_full": {
@@ -26,10 +26,42 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "backbone/gqa/attn_batched_gqa_bf16.comp",
-      "sha256": "9ca8b264117c75c6e9d8cfc138b8a271692a45836226adf50a07bff83ff910ba",
+      "sha256": "2b51001a40010baf7b1a768bb631770a1c1cde4308e9dcb3701510aa8752882f",
       "shared_memory_bytes": 7952,
       "spv": "attn_batched_gqa_bf16_full.spv",
-      "spv_bytes": 117376,
+      "spv_bytes": 118332,
+      "storage_profile": "full"
+    },
+    "attn_batched_gqa_fp16_core13": {
+      "entrypoint": "attn_batched_gqa_fp16",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "backbone/gqa/attn_batched_gqa_fp16.comp",
+      "sha256": "e714934c8c07ae200d8b0da8d402596e1e7107d7894fb477316180d84f684a19",
+      "shared_memory_bytes": 5776,
+      "spv": "attn_batched_gqa_fp16_core13.spv",
+      "spv_bytes": 116052,
+      "storage_profile": "core13"
+    },
+    "attn_batched_gqa_fp16_full": {
+      "entrypoint": "attn_batched_gqa_fp16",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "backbone/gqa/attn_batched_gqa_fp16.comp",
+      "sha256": "c8829ddae89c18404f787abdc395250da1164313c42fbb13fc708c13ed293efb",
+      "shared_memory_bytes": 7952,
+      "spv": "attn_batched_gqa_fp16_full.spv",
+      "spv_bytes": 114688,
       "storage_profile": "full"
     },
     "attn_batched_gqa_or_bi_core13": {
@@ -42,10 +74,10 @@
       "profile": "core13",
       "push_constant_bytes": 40,
       "rel_source": "backbone/bidirectional_attn/attn_batched_gqa_or_bi.comp",
-      "sha256": "1e71765eebe5f40540af484ac8d67a531f648e375bfed17352f6d28a06428477",
+      "sha256": "01a5071059efee1c0930d37c70d993f0b78640a20b786b12cd512f6d944e99df",
       "shared_memory_bytes": 5248,
       "spv": "attn_batched_gqa_or_bi_core13.spv",
-      "spv_bytes": 116908,
+      "spv_bytes": 117128,
       "storage_profile": "core13"
     },
     "attn_batched_gqa_or_bi_full": {
@@ -58,10 +90,10 @@
       "profile": "desktop",
       "push_constant_bytes": 40,
       "rel_source": "backbone/bidirectional_attn/attn_batched_gqa_or_bi.comp",
-      "sha256": "cb17ae812b208a8de5d9824ec646896a7c90ae82afe79c469a6a052d02d617c4",
+      "sha256": "dd453874188e5f339db24bf6814be1abbfcbe564c2724fa111a2857ea0526f67",
       "shared_memory_bytes": 6416,
       "spv": "attn_batched_gqa_or_bi_full.spv",
-      "spv_bytes": 181388,
+      "spv_bytes": 183104,
       "storage_profile": "full"
     },
     "attn_decode_n1_gqa_bf16_core13": {
@@ -74,10 +106,10 @@
       "profile": "core13",
       "push_constant_bytes": 32,
       "rel_source": "backbone/gqa/attn_decode_n1_gqa_bf16.comp",
-      "sha256": "8eafadc84289bc400343f49a14b97c5c779e6547725d20fe1f26767cd13ec7cb",
+      "sha256": "0c593e7040271f98157464d1f2c268d1cdda3e60e8497469aeaf57ab9b9db810",
       "shared_memory_bytes": 5776,
       "spv": "attn_decode_n1_gqa_bf16_core13.spv",
-      "spv_bytes": 110136,
+      "spv_bytes": 110032,
       "storage_profile": "core13"
     },
     "attn_decode_n1_gqa_bf16_full": {
@@ -90,10 +122,10 @@
       "profile": "desktop",
       "push_constant_bytes": 32,
       "rel_source": "backbone/gqa/attn_decode_n1_gqa_bf16.comp",
-      "sha256": "bb0e084f8cd3cff5ea073dbdd63d38ef5d80b930fa627b998ef7fcb7540a118c",
+      "sha256": "f5263f3d5a5c13da77e0c3867d822f8465231b6ec6de5c0c6ad65661f638c900",
       "shared_memory_bytes": 7952,
       "spv": "attn_decode_n1_gqa_bf16_full.spv",
-      "spv_bytes": 116024,
+      "spv_bytes": 118436,
       "storage_profile": "full"
     },
     "attn_decode_n1_gqa_core13": {
@@ -106,11 +138,43 @@
       "profile": "core13",
       "push_constant_bytes": 32,
       "rel_source": "backbone/gqa/attn_decode_n1_gqa.comp",
-      "sha256": "c74d46a5a9d085f9deeeba731033f55e0ffba03b49e44e4d007a40ef9f6d2b9c",
+      "sha256": "e326e4532b7c6570fd449ba9d79df3cde8411bd53e14315f8ba4654a7f09919d",
       "shared_memory_bytes": 5248,
       "spv": "attn_decode_n1_gqa_core13.spv",
-      "spv_bytes": 115020,
+      "spv_bytes": 115240,
       "storage_profile": "core13"
+    },
+    "attn_decode_n1_gqa_fp16_core13": {
+      "entrypoint": "attn_decode_n1_gqa_fp16",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 32,
+      "rel_source": "backbone/gqa/attn_decode_n1_gqa_fp16.comp",
+      "sha256": "18dd0ef7baea3436f17d43f15fd75bc1a48a7d5d0d5725c0973f4c3cf208b37b",
+      "shared_memory_bytes": 5776,
+      "spv": "attn_decode_n1_gqa_fp16_core13.spv",
+      "spv_bytes": 114448,
+      "storage_profile": "core13"
+    },
+    "attn_decode_n1_gqa_fp16_full": {
+      "entrypoint": "attn_decode_n1_gqa_fp16",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 32,
+      "rel_source": "backbone/gqa/attn_decode_n1_gqa_fp16.comp",
+      "sha256": "0e8c93d8d642d8f452d10ad2079b6c17d25c1ae9c8ddfdef9159af9c1e2871a1",
+      "shared_memory_bytes": 7952,
+      "spv": "attn_decode_n1_gqa_fp16_full.spv",
+      "spv_bytes": 112988,
+      "storage_profile": "full"
     },
     "attn_decode_n1_gqa_full": {
       "entrypoint": "attn_decode_n1_gqa",
@@ -122,10 +186,10 @@
       "profile": "desktop",
       "push_constant_bytes": 32,
       "rel_source": "backbone/gqa/attn_decode_n1_gqa.comp",
-      "sha256": "3f9499fb3fa6013ced89dec9fe37bc447c524be153a1dc37b68c1b8ddc57ddbf",
+      "sha256": "ecb741deca65a91e019134e8d548c635e4322f54bbb02125be6ab8e529d45d57",
       "shared_memory_bytes": 6416,
       "spv": "attn_decode_n1_gqa_full.spv",
-      "spv_bytes": 178924,
+      "spv_bytes": 180640,
       "storage_profile": "full"
     },
     "backbone_add2_rmsnorm_bf16_core13": {
@@ -192,6 +256,38 @@
       "spv_bytes": 129056,
       "storage_profile": "full"
     },
+    "backbone_add3_layernorm_fp16_core13": {
+      "entrypoint": "backbone_add3_layernorm_fp16",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "backbone/norm/backbone_add3_layernorm_fp16.comp",
+      "sha256": "c5d79d624a95c6621de1c5d62c9516f8f24dcf82658a4ff0079a3c7e79f935cb",
+      "shared_memory_bytes": 512,
+      "spv": "backbone_add3_layernorm_fp16_core13.spv",
+      "spv_bytes": 108100,
+      "storage_profile": "core13"
+    },
+    "backbone_add3_layernorm_fp16_full": {
+      "entrypoint": "backbone_add3_layernorm_fp16",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "backbone/norm/backbone_add3_layernorm_fp16.comp",
+      "sha256": "befc61f5ae71e7fa42c10a9d17e6a6905f6f3902bb57674967e9fefd8a03a6c7",
+      "shared_memory_bytes": 1024,
+      "spv": "backbone_add3_layernorm_fp16_full.spv",
+      "spv_bytes": 113384,
+      "storage_profile": "full"
+    },
     "backbone_layernorm_core13": {
       "entrypoint": "backbone_layernorm",
       "local_size": [
@@ -207,6 +303,38 @@
       "spv": "backbone_layernorm_core13.spv",
       "spv_bytes": 102368,
       "storage_profile": "core13"
+    },
+    "backbone_layernorm_fp16_core13": {
+      "entrypoint": "backbone_layernorm_fp16",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 24,
+      "rel_source": "backbone/norm/backbone_layernorm_fp16.comp",
+      "sha256": "298e4b5fb72c03d4eceacfeac43e718149a9539bcf6009c9fa1be8eb6d268aba",
+      "shared_memory_bytes": 512,
+      "spv": "backbone_layernorm_fp16_core13.spv",
+      "spv_bytes": 77988,
+      "storage_profile": "core13"
+    },
+    "backbone_layernorm_fp16_full": {
+      "entrypoint": "backbone_layernorm_fp16",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 24,
+      "rel_source": "backbone/norm/backbone_layernorm_fp16.comp",
+      "sha256": "886cb5e54068bc56d58c6cc02296267b52c3649f951665b1ac49a25560294d50",
+      "shared_memory_bytes": 1024,
+      "spv": "backbone_layernorm_fp16_full.spv",
+      "spv_bytes": 102040,
+      "storage_profile": "full"
     },
     "backbone_layernorm_full": {
       "entrypoint": "backbone_layernorm",
@@ -448,6 +576,38 @@
       "spv_bytes": 15264,
       "storage_profile": "full"
     },
+    "elem_residual_add_fp16_core13": {
+      "entrypoint": "elem_residual_add_fp16",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 44,
+      "rel_source": "backbone/elem_residual_add_fp16.comp",
+      "sha256": "6d43ce5994f9776f8fb27514fb73cd8583d8b544cecfe851011a4a73d768221d",
+      "shared_memory_bytes": 0,
+      "spv": "elem_residual_add_fp16_core13.spv",
+      "spv_bytes": 80716,
+      "storage_profile": "core13"
+    },
+    "elem_residual_add_fp16_full": {
+      "entrypoint": "elem_residual_add_fp16",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 44,
+      "rel_source": "backbone/elem_residual_add_fp16.comp",
+      "sha256": "6f88f77a7af16bd18f11c7018653da0be39df93b417b8de4bac70cd884e539e3",
+      "shared_memory_bytes": 0,
+      "spv": "elem_residual_add_fp16_full.spv",
+      "spv_bytes": 31744,
+      "storage_profile": "full"
+    },
     "elem_residual_and_fusion_core13": {
       "entrypoint": "elem_residual_and_fusion",
       "local_size": [
@@ -522,10 +682,10 @@
       "profile": "core13",
       "push_constant_bytes": 48,
       "rel_source": "backbone/elementwise_and_router.comp",
-      "sha256": "fd5e4ddce61813a91ba051bba46359405ee87dc2e93bd6b309650b8797e27696",
-      "shared_memory_bytes": 4992,
+      "sha256": "dbaa6973e33adc339a630e21d9631e0d6d09ac9f9fdfcb84c5103f40852cde9d",
+      "shared_memory_bytes": 5376,
       "spv": "moe_topk_router_and_argmax_core13.spv",
-      "spv_bytes": 223048,
+      "spv_bytes": 146840,
       "storage_profile": "core13"
     },
     "moe_topk_router_and_argmax_full": {
@@ -538,10 +698,10 @@
       "profile": "desktop",
       "push_constant_bytes": 48,
       "rel_source": "backbone/elementwise_and_router.comp",
-      "sha256": "6b90b7731ce4cb3c048de1b370f028c47265d8440d35aa39abc2da47591fc1e8",
-      "shared_memory_bytes": 4992,
+      "sha256": "53c92694346a81bd096a8dff4b1337c65eff1b78d89d7309202b91f0a5150e68",
+      "shared_memory_bytes": 5376,
       "spv": "moe_topk_router_and_argmax_full.spv",
-      "spv_bytes": 199528,
+      "spv_bytes": 117308,
       "storage_profile": "full"
     },
     "qsa_attn_g12_nvfp4_core13": {
@@ -911,6 +1071,38 @@
       "spv": "rope_gptneox_interleaved_qkv_cache_core13.spv",
       "spv_bytes": 161056,
       "storage_profile": "core13"
+    },
+    "rope_gptneox_interleaved_qkv_cache_fp16_core13": {
+      "entrypoint": "rope_gptneox_interleaved_qkv_cache_fp16",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 40,
+      "rel_source": "backbone/rope/rope_gptneox_interleaved_qkv_cache_fp16.comp",
+      "sha256": "f524ed4b1b06a34f8073937c8fc3d59ff552ac6b7be651c75312d1a268eb8788",
+      "shared_memory_bytes": 0,
+      "spv": "rope_gptneox_interleaved_qkv_cache_fp16_core13.spv",
+      "spv_bytes": 53576,
+      "storage_profile": "core13"
+    },
+    "rope_gptneox_interleaved_qkv_cache_fp16_full": {
+      "entrypoint": "rope_gptneox_interleaved_qkv_cache_fp16",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 40,
+      "rel_source": "backbone/rope/rope_gptneox_interleaved_qkv_cache_fp16.comp",
+      "sha256": "b8c94872a83399838759e741f65addab1879e96d1b471c8c70536a43db2ceb95",
+      "shared_memory_bytes": 0,
+      "spv": "rope_gptneox_interleaved_qkv_cache_fp16_full.spv",
+      "spv_bytes": 61624,
+      "storage_profile": "full"
     },
     "rope_gptneox_interleaved_qkv_cache_full": {
       "entrypoint": "rope_gptneox_interleaved_qkv_cache",

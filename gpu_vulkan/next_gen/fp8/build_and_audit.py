@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """L0 Build & Audit Gate for gpu_vulkan/next_gen/fp8/ (Vulkan 1.3+ / SPIR-V 1.6 / RADV gfx1201).
 
-Compiles all next-gen FP8 E4M3 Format 12 shaders into gpu_vulkan/next_gen/fp8/bin/*.spv,
+Compiles all next-gen FP8 E4M3 Format 14 shaders into gpu_vulkan/next_gen/fp8/bin/*.spv,
 validates with spirv-val, audits SPIR-V disassembly (0 OpTypeFloat, 0 OpUDiv/OpUMod/OpFDiv/Fma,
 0 OpCapability Int64, LocalSizeId present, 0 banned shorthand/ABI tokens), and verifies Mesa RADV
 gfx1201 pipeline creation via gpu_vulkan/next_gen/build_and_audit.py --child (0 spills, LDS <= 16,384 B,
@@ -21,28 +21,44 @@ BF16_INC_DIR = os.path.join(NEXT_GEN_ROOT, "bf16", "include")
 FP8_INC_DIR = os.path.join(FP8_ROOT, "include")
 FP8_BIN_DIR = os.path.join(FP8_ROOT, "bin")
 PARENT_AUDIT = os.path.join(NEXT_GEN_ROOT, "build_and_audit.py")
+if NEXT_GEN_ROOT not in sys.path:
+    sys.path.insert(0, NEXT_GEN_ROOT)
+from tier_and_naming_gate import (
+    check_no_stale_spv_in_bin,
+    scan_banned_preprocessor_branching,
+    validate_layout_a_path_and_name,
+    validate_spirv_tier_capabilities,
+    validate_universal_subgroup_audit_sizes,
+)
 
-LAYOUT_BINDINGS = {"A": 4, "B": 6, "C": 3, "D": 5}
+LAYOUT_BINDINGS = {"A": 4, "B": 6, "C": 3, "D": 5, "E": 7}
 
 FP8_SHADERS = [
-    ("stage_a/act_preslice_fp8_bf16_verify.comp",    "A",  64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_fp8_draft_seven_octave.comp",        "B", 128, (32,),           False, False, 48, 24576),
-    ("gemv/gemv_fp8_exact_n1.comp",                  "B", 256, (32,),           False, False, 48, 24576),
-    ("gemv/gemv_fp8_draft_seven_octave_sdot.comp",   "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_fp8_draft_seven_octave_swar.comp",   "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemm/gemm_fp8_seven_octave_verify_coop.comp",  "B", 256, (16, 32, 64),    True,  False, 72, 24576),
-    ("gemm/gemm_fp8_seven_octave_verify_sdot.comp",  "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemm/gemm_fp8_seven_octave_verify_swar.comp",  "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
-    ("epilogue/epilogue_fp8_splitk_rne.comp",        "C", 256, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_gemm_3d_fp8_seven_octave_coop.comp",   "B", 256, (16, 32, 64),    True,  False, 72, 24576),
-    ("moe/moe_gemm_3d_fp8_seven_octave_sdot.comp",   "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_gemm_3d_fp8_seven_octave_swar.comp",   "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_gemv_3d_fp8_draft_n1.comp",            "B", 128, (32,),           False, False, 48, 24576),
-    ("moe/moe_gemv_3d_fp8_exact_n1.comp",            "B", 256, (32,),           False, False, 48, 24576),
-    ("gemv/gemv_fp8_passthrough.comp",               "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_fp8_e5m2_passthrough.comp",          "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemm/gemm_fp8_passthrough_coop.comp",          "B", 256, (16, 32, 64),    True,  False, 72, 24576),
-    ("moe/moe_gemm_3d_fp8_passthrough.comp",         "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/stage_a/stage_a_fp8_activation_preslice_bf16_verify_core13.comp", "A",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/gemv/gemv_fp8_exact_n1_sdot.comp",                                  "E", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/gemv/gemv_fp8_draft_seven_octave_sdot.comp",                        "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemv/gemv_fp8_draft_seven_octave_core13.comp",                    "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_a_coopmat/gemm/gemm_fp8_seven_octave_verify_coop.comp",                    "E", 128, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_a_coopmat/gemm/gemm_fp8_seven_octave_verify_splitk_n4_coop.comp",          "E", 128, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_a_coopmat/gemm/gemm_fp8_seven_octave_verify_splitk_n8_coop.comp",          "E", 128, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_a_coopmat/gemm/gemm_fp8_seven_octave_verify_splitk_n16_coop.comp",         "E", 128, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_b_sdot/gemm/gemm_fp8_seven_octave_verify_sdot.comp",                       "E", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemm/gemm_fp8_seven_octave_verify_core13.comp",                   "E", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_fp8_splitk_rne_core13.comp",                    "A", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_a_coopmat/moe/moe_fp8_gemm_3d_seven_octave_coop.comp",                     "E", 128, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_b_sdot/moe/moe_fp8_gemm_3d_seven_octave_sdot.comp",                        "E", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/moe/moe_fp8_gemm_3d_seven_octave_core13.comp",                    "E", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/moe/moe_fp8_gemv_3d_draft_n1_sdot.comp",                            "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/moe/moe_fp8_gemv_3d_exact_n1_sdot.comp",                            "E", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemv/gemv_fp8_passthrough_core13.comp",                           "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemv/gemv_fp8_e5m2_passthrough_core13.comp",                      "B", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_a_coopmat/gemm/gemm_fp8_passthrough_coop.comp",                            "B", 256, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_c_core13/moe/moe_fp8_gemm_3d_passthrough_core13.comp",                     "E", 256, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_fp8_kulisch_cold_moe_passthrough_core13.comp",  "E",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_fp8_kulisch_cold_passthrough_core13.comp",      "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_fp8_kulisch_cold_e5m2_passthrough_core13.comp", "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_fp8_kulisch_cold_seven_octave_core13.comp",     "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_fp8_kulisch_cold_seven_octave_moe_core13.comp", "E",  64, (8, 16, 32, 64), False, False, 48, 24576),
 ]
 
 BANNED_TOKEN_RE = re.compile(
@@ -52,6 +68,10 @@ BANNED_TOKEN_RE = re.compile(
 
 
 def check_orphans_and_naming():
+    scan_banned_preprocessor_branching(FP8_ROOT)
+    for entry in FP8_SHADERS:
+        validate_layout_a_path_and_name("fp8", entry[0], entry[4])
+        validate_universal_subgroup_audit_sizes("fp8", entry[0], entry[3], entry[4])
     registered = {e[0] for e in FP8_SHADERS}
     on_disk = set()
     for dirpath, _, filenames in os.walk(FP8_ROOT):
@@ -87,6 +107,7 @@ def audit_one(entry):
     assert len(re.findall(r"\bOpExtInst\b.*\bFma\b", asm)) == 0, f"{stem}: Fma"
     assert len(re.findall(r"\bOpCapability\s+Int64\b", asm)) == 0, f"{stem}: Int64"
     assert len(re.findall(r"\bLocalSizeId\b", asm)) >= 1, f"{stem}: LocalSizeId missing"
+    validate_spirv_tier_capabilities("fp8", rel, asm, use_coop)
 
     worst_vgprs = worst_pre = worst_lds = worst_isa = 0
     for sg in sg_sizes:
@@ -128,7 +149,8 @@ def audit_one(entry):
 def main():
     check_orphans_and_naming()
     targets = FP8_SHADERS
-    if len(sys.argv) >= 3 and sys.argv[1] == "--single":
+    is_single = len(sys.argv) >= 3 and sys.argv[1] == "--single"
+    if is_single:
         stem = sys.argv[2]
         targets = [e for e in FP8_SHADERS if os.path.splitext(os.path.basename(e[0]))[0] == stem]
         assert targets, f"Unknown FP8 shader stem: {stem}"
@@ -141,6 +163,11 @@ def main():
         lines = [audit_one(entry) for entry in targets]
     for line in lines:
         print(line)
+    if not is_single:
+        check_no_stale_spv_in_bin(
+            FP8_BIN_DIR,
+            [os.path.splitext(os.path.basename(e[0]))[0] for e in FP8_SHADERS],
+        )
     print(f"ALL {len(targets)} FP8 NEXT-GEN SHADERS PASSED L0 SPIR-V + RADV GFX1201 AUDIT!")
 
 

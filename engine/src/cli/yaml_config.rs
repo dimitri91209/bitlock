@@ -40,6 +40,7 @@ pub struct BitLockYamlConfig {
     pub max_memory: Option<String>,
     pub vram_max: Option<String>,
     pub threads: Option<usize>,
+    pub compute_units: Option<String>,
     pub target_arch: Option<String>,
     pub mode: Option<String>,
     pub bitwise_strict: Option<bool>,
@@ -309,6 +310,15 @@ pub fn parse_yaml_str(content: &str) -> Result<BitLockYamlConfig, String> {
                     cfg.threads = None;
                 }
             }
+            "compute_units" | "vulkan_compute_units" | "gpu_compute_units" => {
+                if let Some(s) = unquote_scalar(val_raw) {
+                    crate::common::hardware_specs::parse_compute_units_spec(&s)
+                        .map_err(|e| format!("line {}: {}", line_no + 1, e))?;
+                    cfg.compute_units = Some(s);
+                } else {
+                    cfg.compute_units = None;
+                }
+            }
             "target_arch" | "arch" => cfg.target_arch = unquote_scalar(val_raw),
             "mode" | "accuracy_mode" => {
                 if let Some(s) = unquote_scalar(val_raw) {
@@ -438,5 +448,14 @@ serve:
         let threads_auto = parse_yaml_str("threads: auto\n").expect("parse threads: auto");
         assert_eq!(threads_auto.threads, None);
         assert!(parse_yaml_str("threads: 0\n").is_err());
+
+        let cu_cfg = parse_yaml_str("compute_units: 84\n").expect("parse compute_units: 84");
+        assert_eq!(cu_cfg.compute_units.as_deref(), Some("84"));
+        let cu_auto = parse_yaml_str("compute_units: auto\n").expect("parse compute_units: auto");
+        assert_eq!(cu_auto.compute_units.as_deref(), Some("auto"));
+        let cu_zero = parse_yaml_str("compute_units: 0\n").expect("parse compute_units: 0");
+        assert_eq!(cu_zero.compute_units.as_deref(), Some("0"));
+        assert!(parse_yaml_str("compute_units: 99999\n").is_err());
+        assert!(parse_yaml_str("compute_units: invalid\n").is_err());
     }
 }

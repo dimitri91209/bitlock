@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tier C (Core-1.3 SWAR) Subgroup-Agnostic N = 1 Draft GEMV for Format 14 (FP8 Seven-Octave).
+// Used by: engine/src/next_gen_runtime/fp8_seven_octave/mod.rs.
+// Calls:   fp8_seven_octave_draft_tier_bc.glsl.
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#include "fp8_seven_octave_draft_tier_bc.glsl"
+
+void main() {
+    run_fp8_draft_seven_octave_tier_bc();
+}

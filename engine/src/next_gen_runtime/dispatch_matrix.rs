@@ -33,7 +33,8 @@ pub use linear_single::{record_linear_bf16, record_linear_with_dtype};
 pub use moe_dispatch::{
     record_moe_3d_bf16, record_moe_3d_bf16_mode, record_moe_3d_bf16_pair,
     record_moe_3d_bf16_pair_mode, record_moe_combine_sticky_i64,
-    record_moe_combine_sticky_i64_typed, record_moe_pack_routes_bf16,
+    record_moe_combine_sticky_i64_typed, record_moe_combine_sticky_i64_with_cold,
+    record_moe_pack_routes_bf16,
     record_moe_pack_routes_typed,
 };
 pub(crate) use moe_dispatch::{
@@ -45,8 +46,9 @@ pub(crate) use planning::{
 };
 pub(crate) use stage_a::resolve_effective_group_k_blocks;
 pub use stage_a::{
-    record_moe_3d_stage_a_prefetch_no_barrier, record_stage_a_bf16, MatrixDispatchScratch,
-    StageACacheKey, VerifyStageFilter, BF16_KARATSUBA_CROSSOVER_N, STAGE_A_B0_STRIDE_WORDS,
+    record_batched_kulisch_indirects, record_moe_3d_stage_a_prefetch_no_barrier,
+    record_stage_a_bf16, KulischLaneLease, MatrixDispatchScratch, StageACacheKey,
+    VerifyStageFilter, BF16_KARATSUBA_CROSSOVER_N, KULISCH_COLD_LANES, STAGE_A_B0_STRIDE_WORDS,
     STAGE_A_B1_STRIDE_WORDS, STAGE_A_BLK_STRIDE_BYTES, STAGE_A_BLK_STRIDE_WORDS,
     STAGE_A_COLPACK_BTILE_STRIDE_BYTES, STAGE_A_COLPACK_BTILE_STRIDE_WORDS,
     STAGE_A_KARATSUBA_TOTAL_STRIDE_BYTES, STAGE_A_TRANSPOSED_XT_STRIDE_WORDS,
@@ -67,7 +69,7 @@ use crate::next_gen_runtime::vulkan_context::{
 };
 
 /// True when a `3D [E, M, K]` MoE slab should execute on batched `N > 1` `CoopMat`
-/// (`moe_group_routes_bf16` + `moe_gemm_3d_bf16_coop`) per `§4.3.1 L154`.
+/// (`moe_bf16_group_routes_core13` + active format-specific MoE CoopMat) per `§4.3.1 L154`.
 fn can_use_batched_moe_coop(
     ctx: &NextGenVulkanContext,
     scratch: &MatrixDispatchScratch,
@@ -119,30 +121,9 @@ fn can_use_batched_moe_coop(
             n_assignments,
         );
     }
-    // Only batch when multiple tokens share experts (`gate`/`up`: `n_input_tokens > 1 && n_input_tokens < n_assignments`,
-    // `down`: `n_assignments >= 16` so `N = 1` `top_k = 8` stays on fast `moe_gemm_3d_bf16` GEMV!).
-    let is_batched = n_input_tokens > 1 && (n_input_tokens < n_assignments || n_assignments >= 16);
-    if !is_batched
-        || !ctx_has_coop_mat(ctx)
-        || !ctx_has_int_dot(ctx)
-        || ctx.base_spec.cm_m != 16
-        || ctx.base_spec.cm_n != 16
-        || ctx.base_spec.cm_k < 16
-    {
-        return false;
-    }
-    if b1.num_experts == 0 {
-        return false;
-    }
-    let is_supported_fmt = weight_slab.format_id == FormatId::Bf16Swar4Lane12OctDirect
-        || (weight_slab.format_id == FormatId::Bf16ChainedPopcount12OctDirect
-            && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_HAS_O1_ROW_OFFSETS) == 0
-            && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_PLANE_A_IS_8BIT) == 0);
-    if !is_supported_fmt {
-        return false;
-    }
-    let req_bytes = required_moe_route_words(b1.num_experts, n_assignments, 4).saturating_mul(4);
-    req_bytes <= scratch.moe_grouped_routes_buf.byte_len
+    // Active 3D MoE formats are handled above; legacy Format 2/4 3D MoE CoopMat is retired.
+    let _ = (ctx, scratch, weight_slab, b1, n_input_tokens, n_assignments);
+    false
 }
 
 
@@ -232,6 +213,7 @@ fn record_moe_3d_bf16_impl(
             return crate::next_gen_runtime::gptq_int4_split_three_bit_core::record_gptq_int4_moe_3d_passthrough(
                 ctx,
                 rec,
+                scratch,
                 weight_slab,
                 input_bf16,
                 aux_routing_buf,
@@ -247,6 +229,7 @@ fn record_moe_3d_bf16_impl(
             return crate::next_gen_runtime::nvfp4_e2m1_delta4_scales::record_nvfp4_moe_3d_passthrough(
                 ctx,
                 rec,
+                scratch,
                 weight_slab,
                 input_bf16,
                 aux_routing_buf,
@@ -258,69 +241,26 @@ fn record_moe_3d_bf16_impl(
                 emit_trailing_barrier,
             );
         }
-        let m = weight_slab
-            .orig_shape
-            .get(1)
-            .copied()
-            .ok_or_else(|| {
-                format!(
-                    "passthrough 3D MoE slab {} must have shape [E, M, K], got {:?}",
-                    weight_slab.logical_name, weight_slab.orig_shape
-                )
-            })? as u32;
-        let k = weight_slab
-            .orig_shape
-            .get(2)
-            .copied()
-            .ok_or_else(|| {
-                format!(
-                    "passthrough 3D MoE slab {} must have shape [E, M, K], got {:?}",
-                    weight_slab.logical_name, weight_slab.orig_shape
-                )
-            })? as u32;
-        let is_fp32_out = out_dtype == NextGenDtype::Fp32;
-        let (moe_pass_shader, pass_act_dtype, scale_binding) =
-            match weight_slab.orig_dtype.as_str() {
-                "F8_E4M3" => (
-                    "moe_gemm_3d_fp8_passthrough",
-                    NextGenDtype::Bf16,
-                    weight_slab.column_shift_buf.as_deref().map(BufferBinding::whole),
-                ),
-                "I8" => (
-                    "moe_gemm_3d_int8_passthrough",
-                    NextGenDtype::Bf16,
-                    weight_slab.column_shift_buf.as_deref().map(BufferBinding::whole),
-                ),
-                "F16" => ("moe_gemm_3d_fp16_passthrough", NextGenDtype::Fp16, None),
-                _ => ("moe_gemm_3d_bf16_passthrough", NextGenDtype::Bf16, None),
-            };
-        let pipe = ctx.load_pipeline(
-            moe_pass_shader,
-            NextGenLayoutKind::LayoutB,
-            Some(clamp_wg_override(ctx, 256)),
-        )?;
-        let mut pc = MatrixPushConstants::default();
-        pc.m = m;
-        pc.n = n_assignments;
-        pc.k = k;
-        pc.num_blk64 = k.div_ceil(64);
-        pc.num_m_tiles = m.div_ceil(16);
-        pc.aux_word_offset = aux_word_offset;
-        pc.out_row_stride_u32 = if is_fp32_out { m } else { m.div_ceil(2) };
-        pc.flags = out_dtype.as_u32()
-            | (pass_act_dtype.as_u32() << 4)
-            | if scale_binding.is_some() { PC_FLAG_HAS_ROW_SCALE } else { 0 }
-            | PC_FLAG_IS_MOE_3D;
-        let bindings = [
-            BufferBinding::whole(&weight_slab.weight_buf1),
-            scale_binding.unwrap_or_else(|| ctx.dummy_binding()),
+        if let Some(pending_cold) = record_moe_3d_passthrough_producer(
+            ctx,
+            rec,
+            scratch,
+            weight_slab,
             input_bf16,
-            ctx.dummy_binding(),
-            out_bf16,
             aux_routing_buf,
-        ];
-        rec.dispatch(&pipe, &bindings, &pc, pc.num_m_tiles, 1, n_assignments)?;
-        if emit_trailing_barrier {
+            aux_word_offset,
+            out_bf16,
+            n_assignments,
+            out_dtype,
+            0,
+        )? {
+            record_batched_kulisch_indirects(
+                rec,
+                &[pending_cold],
+                emit_trailing_barrier,
+                |rec, pending| record_moe_3d_passthrough_cold_indirect(ctx, rec, pending),
+            )?;
+        } else if emit_trailing_barrier {
             rec.compute_barrier();
         }
         return Ok(());
@@ -419,76 +359,238 @@ fn record_moe_3d_bf16_impl(
     pc.aux_word_offset = aux_word_offset;
     pc.flags |= PC_FLAG_IS_MOE_3D;
 
-    // Batched `N > 1` 3D MoE `CoopMat` (`§4.3.1 L154`): expert-group tokens via `moe_group_routes_bf16`
-    // and dispatch `moe_gemm_3d_bf16_coop` (`1x` expert weight read per <= 16 tokens!).
-    let coop_max_groups = if let Some(mg) = pre_grouped_max_groups {
-        Some(mg)
-    } else if can_use_batched_moe_coop(ctx, scratch, weight_slab, b1, n_input_tokens, n_assignments) {
-        Some(record_moe_group_routes_bf16(
-            ctx,
-            rec,
-            scratch,
-            aux_routing_buf,
-            aux_word_offset,
-            b1.num_experts,
-            n_assignments,
-        )?)
-    } else {
-        None
-    };
-    if let Some(max_groups) = coop_max_groups {
-        pc.num_experts_or_survivors = max_groups;
-        pc.aux_word_offset = 0;
-        let pipe = ctx.load_pipeline("moe_gemm_3d_bf16_coop", NextGenLayoutKind::LayoutB, Some(128))?;
-        let bindings = [
-            BufferBinding::whole(&weight_slab.weight_buf1),
-            ctx.dummy_binding(),
-            BufferBinding::whole(&scratch.sliced_act_buf),
-            ctx.dummy_binding(),
-            out_bf16,
-            BufferBinding::whole(&scratch.moe_grouped_routes_buf),
-        ];
-        let gx = b1.orig_m.div_ceil(16);
-        rec.dispatch(&pipe, &bindings, &pc, gx, 1, max_groups)?;
-        if emit_trailing_barrier {
-            rec.compute_barrier();
-        }
-        return Ok(());
-    }
-
-    // Single-token `N = 1` 3D MoE dispatch: Format 4 (`gemv_bf16_format4_swar`),
-    // Format 2 (`moe_gemm_3d_bf16`) on Wave32 (`WG=256` when `num_blk64 >= 8`), or subgroup-agnostic fallback.
-    let moe_wg = clamp_wg_override(ctx, if b1.orig_k.div_ceil(64) >= 16 { 256 } else { 128 });
-    let has_int_dot = ctx_has_int_dot(ctx);
-    let use_fast_moe_fmt4 = has_int_dot
-        && ctx.base_spec.subgroup_size == 32
-        && weight_slab.format_id == FormatId::Bf16Swar4Lane12OctDirect;
-    let use_fast_moe_6p4 = has_int_dot
-        && ctx.base_spec.subgroup_size == 32
-        && weight_slab.format_id == FormatId::Bf16ChainedPopcount12OctDirect
-        && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_HAS_O1_ROW_OFFSETS) == 0
-        && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_PLANE_A_IS_8BIT) == 0;
-    let (shader, wg_override) = if use_fast_moe_fmt4 {
-        ("gemv_bf16_format4_swar", Some(moe_wg))
-    } else if use_fast_moe_6p4 {
-        ("moe_gemm_3d_bf16", Some(moe_wg))
-    } else {
-        ("gemv_bf16_full", None)
-    };
-    let pipe = ctx.load_pipeline(shader, NextGenLayoutKind::LayoutB, wg_override)?;
-    let bindings = [
-        BufferBinding::whole(&weight_slab.weight_buf1),
-        ctx.dummy_binding(),
-        BufferBinding::whole(&scratch.sliced_act_buf),
-        ctx.dummy_binding(),
-        out_bf16,
+    let _ = (
+        ctx,
+        rec,
+        scratch,
         aux_routing_buf,
-    ];
-    // Grid: (num_m_tiles, split_k_slices=1, num_assignments).
-    let gx = b1.orig_m.div_ceil(16);
-    rec.dispatch(&pipe, &bindings, &pc, gx, 1, n_assignments)?;
-    if emit_trailing_barrier {
-        rec.compute_barrier();
+        out_bf16,
+        n_input_tokens,
+        n_assignments,
+        pre_grouped_max_groups,
+        emit_trailing_barrier,
+        pc,
+    );
+    Err(format!(
+        "record_moe_3d_bf16_impl: unsupported legacy MoE format {:?}",
+        weight_slab.format_id
+    ))
+}
+
+/// Deferred cold-Kulisch indirect dispatch descriptor for a `Passthrough` 3D MoE slab.
+pub(super) struct PendingPassthroughMoeCold {
+    cold_shader: &'static str,
+    layout_kind: NextGenLayoutKind,
+    use_layout_e: bool,
+    weight_binding: BufferBinding,
+    scale_binding: BufferBinding,
+    input_binding: BufferBinding,
+    out_binding: BufferBinding,
+    aux_routing_binding: BufferBinding,
+    push_constants: MatrixPushConstants,
+    lease: KulischLaneLease,
+}
+
+/// Record the producer pass for a `Passthrough` 3D MoE slab on `lane_index`, returning a
+/// deferred cold-Kulisch descriptor when the slab dtype requires cold failover (`BF16`, `FP8`, `INT8`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_moe_3d_passthrough_producer(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut MatrixDispatchScratch,
+    weight_slab: &LoadedNextGenWeight,
+    input_binding: BufferBinding,
+    aux_routing_binding: BufferBinding,
+    aux_word_offset: u32,
+    out_binding: BufferBinding,
+    n_assignments: u32,
+    out_dtype: NextGenDtype,
+    lane_index: usize,
+) -> Result<Option<PendingPassthroughMoeCold>, String> {
+    let orig_m = weight_slab
+        .orig_shape
+        .get(1)
+        .copied()
+        .ok_or_else(|| {
+            format!(
+                "passthrough 3D MoE slab {} must have shape [E, M, K], got {:?}",
+                weight_slab.logical_name, weight_slab.orig_shape
+            )
+        })? as u32;
+    let orig_k = weight_slab
+        .orig_shape
+        .get(2)
+        .copied()
+        .ok_or_else(|| {
+            format!(
+                "passthrough 3D MoE slab {} must have shape [E, M, K], got {:?}",
+                weight_slab.logical_name, weight_slab.orig_shape
+            )
+        })? as u32;
+    let is_fp32_out = out_dtype == NextGenDtype::Fp32;
+    let (moe_pass_shader, pass_act_dtype, scale_opt, cold_shader_opt, use_layout_e) =
+        match weight_slab.orig_dtype.as_str() {
+            "F8_E4M3" => (
+                "moe_fp8_gemm_3d_passthrough_core13",
+                NextGenDtype::Bf16,
+                weight_slab.column_shift_buf.as_deref().map(BufferBinding::whole),
+                Some("epilogue_fp8_kulisch_cold_moe_passthrough_core13"),
+                true,
+            ),
+            "I8" => (
+                "moe_int8_gemm_3d_passthrough_core13",
+                NextGenDtype::Bf16,
+                weight_slab.column_shift_buf.as_deref().map(BufferBinding::whole),
+                Some("epilogue_int8_kulisch_cold_moe_passthrough_core13"),
+                true,
+            ),
+            "F16" => (
+                "moe_fp16_gemm_3d_passthrough_core13",
+                NextGenDtype::Fp16,
+                None,
+                None,
+                false,
+            ),
+            _ => (
+                "moe_bf16_gemm_3d_passthrough_core13",
+                NextGenDtype::Bf16,
+                None,
+                Some("epilogue_bf16_kulisch_cold_moe_passthrough_core13"),
+                false,
+            ),
+        };
+    let lease_opt = cold_shader_opt.map(|_| scratch.lease_kulisch_lane(lane_index));
+    let layout_kind = if use_layout_e {
+        NextGenLayoutKind::LayoutE
+    } else {
+        NextGenLayoutKind::LayoutB
+    };
+    let pipe = ctx.load_pipeline(
+        moe_pass_shader,
+        layout_kind,
+        Some(clamp_wg_override(ctx, 256)),
+    )?;
+    let mut push_constants = MatrixPushConstants::default();
+    push_constants.m = orig_m;
+    push_constants.n = n_assignments;
+    push_constants.k = orig_k;
+    push_constants.num_blk64 = orig_k.div_ceil(64);
+    push_constants.num_m_tiles = orig_m.div_ceil(16);
+    push_constants.aux_word_offset = aux_word_offset;
+    push_constants.out_row_stride_u32 = if is_fp32_out { orig_m } else { orig_m.div_ceil(2) };
+    push_constants.flags = out_dtype.as_u32()
+        | (pass_act_dtype.as_u32() << 4)
+        | if scale_opt.is_some() {
+            PC_FLAG_HAS_ROW_SCALE
+        } else {
+            0
+        }
+        | PC_FLAG_IS_MOE_3D
+        | lease_opt.map_or(0, |lease| {
+            lease.slot_flag(crate::next_gen_runtime::abi::PC_FLAG_KULISCH_SLOT_1)
+        });
+    let weight_binding = BufferBinding::whole(&weight_slab.weight_buf1);
+    let scale_binding = scale_opt.unwrap_or_else(|| ctx.dummy_binding());
+    if use_layout_e {
+        let kulisch_binding =
+            lease_opt.map_or_else(|| ctx.dummy_binding(), |lease| lease.producer_binding);
+        let bindings = [
+            weight_binding,
+            scale_binding,
+            input_binding,
+            ctx.dummy_binding(),
+            out_binding,
+            aux_routing_binding,
+            kulisch_binding,
+        ];
+        rec.dispatch(
+            &pipe,
+            &bindings,
+            &push_constants,
+            push_constants.num_m_tiles,
+            1,
+            n_assignments,
+        )?;
+    } else {
+        let binding_slot_1 =
+            lease_opt.map_or(scale_binding, |lease| lease.producer_binding);
+        let bindings = [
+            weight_binding,
+            binding_slot_1,
+            input_binding,
+            ctx.dummy_binding(),
+            out_binding,
+            aux_routing_binding,
+        ];
+        rec.dispatch(
+            &pipe,
+            &bindings,
+            &push_constants,
+            push_constants.num_m_tiles,
+            1,
+            n_assignments,
+        )?;
     }
-    Ok(())
+    Ok(match (cold_shader_opt, lease_opt) {
+        (Some(cold_shader), Some(lease)) => Some(PendingPassthroughMoeCold {
+            cold_shader,
+            layout_kind,
+            use_layout_e,
+            weight_binding,
+            scale_binding,
+            input_binding,
+            out_binding,
+            aux_routing_binding,
+            push_constants,
+            lease,
+        }),
+        _ => None,
+    })
+}
+
+/// Record one deferred cold-Kulisch indirect dispatch for a `Passthrough` 3D MoE slab.
+pub(super) fn record_moe_3d_passthrough_cold_indirect(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    pending: &PendingPassthroughMoeCold,
+) -> Result<(), String> {
+    let cold_pipe = ctx.load_pipeline(
+        pending.cold_shader,
+        pending.layout_kind,
+        Some(clamp_wg_override(ctx, 64)),
+    )?;
+    if pending.use_layout_e {
+        let cold_bindings = [
+            pending.weight_binding,
+            pending.scale_binding,
+            pending.input_binding,
+            ctx.dummy_binding(),
+            pending.out_binding,
+            pending.aux_routing_binding,
+            pending.lease.worklist_binding,
+        ];
+        rec.dispatch_indirect(
+            &cold_pipe,
+            &cold_bindings,
+            &pending.push_constants,
+            pending.lease.indirect_buffer,
+            pending.lease.indirect_offset,
+        )
+    } else {
+        let cold_bindings = [
+            pending.weight_binding,
+            pending.lease.worklist_binding,
+            pending.input_binding,
+            ctx.dummy_binding(),
+            pending.out_binding,
+            pending.aux_routing_binding,
+        ];
+        rec.dispatch_indirect(
+            &cold_pipe,
+            &cold_bindings,
+            &pending.push_constants,
+            pending.lease.indirect_buffer,
+            pending.lease.indirect_offset,
+        )
+    }
 }

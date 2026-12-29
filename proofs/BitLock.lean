@@ -52,6 +52,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
     - `BitLock.Qwen4Nvfp4KvAndYarnSpec`
     - `BitLock.UniversalStochasticSamplingSpec`
     - `BitLock.Qwen4VisionPosEmbedQ30`
+    - `BitLock.NextGenExactKulischFallback`
     - `BitLock.AxiomAudit`
 -/
 
@@ -91,4 +92,5 @@ import BitLock.Qwen4QsaSpec
 import BitLock.Qwen4Nvfp4KvAndYarnSpec
 import BitLock.UniversalStochasticSamplingSpec
 import BitLock.Qwen4VisionPosEmbedQ30
+import BitLock.NextGenExactKulischFallback
 import BitLock.AxiomAudit

@@ -92,7 +92,7 @@ pub struct StochasticTreeVerifyPushConstants {
 const _: () = assert!(core::mem::size_of::<StochasticTreeVerifyPushConstants>() == 32);
 
 /// `32 B` (`<= 128 B`) static push-constant block shared by
-/// `gpu_vulkan/next_gen/bf16/embed_funnel/funnel_{,bitnest1r_}pass2_topk_lb.comp`.
+/// `gpu_vulkan/next_gen/bf16/tier_c_core13/lmhead/lmhead_bf16_funnel_pass2_topk_lower_bound_core13.comp`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct FunnelTopkPushConstants {
@@ -193,7 +193,7 @@ pub fn compute_sampler_workgroup_size(ctx: &NextGenVulkanContext) -> u32 {
     )
 }
 
-/// Compute `grid_x` for `funnel_{,bitnest1r_}pass2_topk_lb.comp` (`4 * aligned_local_x` rows/WG).
+/// Compute `grid_x` for `lmhead_bf16_funnel_pass2_topk_lower_bound_core13.comp` (`4 * aligned_local_x` rows/WG).
 #[inline]
 pub const fn funnel_topk_grid_x(vocab_rows: u32, aligned_local_x: u32) -> u32 {
     let rows_per_wg = aligned_local_x.saturating_mul(4);
@@ -687,7 +687,7 @@ pub fn record_spec_verify_reject_and_kv_rollback_tree(
     Ok(())
 }
 
-/// Record unseen-witness pure-integer `funnel_pass2_topk_lb.comp` (`Layout D`, `5` SSBOs, `32 B`
+/// Record unseen-witness pure-integer `lmhead_bf16_funnel_pass2_topk_lower_bound_filter_core13.comp` (`Layout D`, `5` SSBOs, `32 B`
 /// `FunnelTopkPushConstants`) reading `SamplingControlBlock` + `seen_row_bitmap` directly from `spec_buf`.
 #[allow(clippy::too_many_arguments)]
 pub fn record_funnel_pass2_topk_lb(
@@ -710,7 +710,7 @@ pub fn record_funnel_pass2_topk_lb(
         ctx.caps.max_compute_work_group_size[0],
     );
     let pipe = ctx.load_pipeline(
-        "funnel_pass2_topk_lb",
+        "lmhead_bf16_funnel_pass2_topk_lower_bound_filter_core13",
         NextGenLayoutKind::LayoutD,
         Some(aligned_wg),
     )?;
@@ -720,55 +720,6 @@ pub fn record_funnel_pass2_topk_lb(
         weight_buf1,
         act_norms,
         survivor_buf,
-        spec_control_buf,
-    ];
-    recorder.dispatch_raw_pc(
-        &pipe,
-        &bindings,
-        bytemuck::bytes_of(push),
-        grid_x,
-        push.num_tokens,
-        1,
-    )?;
-    recorder.compute_barrier();
-    Ok(())
-}
-
-/// Record unseen-witness pure-integer `funnel_bitnest1r_pass2_topk_lb.comp` (`Layout B`, `6` SSBOs,
-/// `32 B` `FunnelTopkPushConstants`) for `BitNest-1R` `FlashProve` `lm_head`.
-#[allow(clippy::too_many_arguments)]
-pub fn record_funnel_bitnest1r_pass2_topk_lb(
-    ctx: &NextGenVulkanContext,
-    recorder: &mut NextGenCommandRecorder<'_>,
-    draft_logits: BufferBinding,
-    row_residual_norm_ceil_buf: BufferBinding,
-    act_norms: BufferBinding,
-    survivor_buf: BufferBinding,
-    row_max_anchor_exp_buf: BufferBinding,
-    spec_control_buf: BufferBinding,
-    push: &FunnelTopkPushConstants,
-) -> Result<(), String> {
-    if push.num_tokens == 0 || push.vocab_rows == 0 {
-        return Ok(());
-    }
-    let aligned_wg = align_workgroup_local_size_x(
-        128,
-        ctx.base_spec.subgroup_size,
-        ctx.caps.max_compute_work_group_invocations,
-        ctx.caps.max_compute_work_group_size[0],
-    );
-    let pipe = ctx.load_pipeline(
-        "funnel_bitnest1r_pass2_topk_lb",
-        NextGenLayoutKind::LayoutB,
-        Some(aligned_wg),
-    )?;
-    let grid_x = funnel_topk_grid_x(push.vocab_rows, aligned_wg);
-    let bindings = [
-        draft_logits,
-        row_residual_norm_ceil_buf,
-        act_norms,
-        survivor_buf,
-        row_max_anchor_exp_buf,
         spec_control_buf,
     ];
     recorder.dispatch_raw_pc(

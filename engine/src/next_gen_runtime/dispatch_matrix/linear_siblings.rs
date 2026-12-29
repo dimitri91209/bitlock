@@ -13,23 +13,18 @@
 
 use super::concurrent_coop_siblings::{record_concurrent_bfp16_coop_siblings, SiblingActBinding};
 use super::linear_single::{record_linear_bf16_impl, record_linear_with_dtype};
-use super::planning::{
-    clamp_wg_override, ctx_has_int_dot, is_bitnest1r_coop_eligible, is_mode_a_swar_coop_eligible,
-    select_bitnest1r_act_layout_mode, sibling_uses_bfp16_coop, sibling_uses_karatsuba_coop,
-};
+use super::planning::{sibling_uses_bfp16_coop, sibling_uses_karatsuba_coop};
 use super::stage_a::{
     record_stage_a_bf16_with_options_and_barrier, resolve_effective_group_k_blocks,
     MatrixDispatchScratch, VerifyStageFilter, STAGE_A_B0_STRIDE_WORDS, STAGE_A_B1_STRIDE_WORDS,
     STAGE_A_BLK_STRIDE_BYTES, STAGE_A_BLK_STRIDE_WORDS, STAGE_A_COLPACK_BTILE_STRIDE_BYTES,
-    STAGE_A_KARATSUBA_TOTAL_STRIDE_BYTES, STAGE_A_TRANSPOSED_XT_STRIDE_WORDS,
-    STAGE_A_XT_RAW_STRIDE_WORDS,
+    STAGE_A_TRANSPOSED_XT_STRIDE_WORDS, STAGE_A_XT_RAW_STRIDE_WORDS,
 };
 use crate::backends::vulkan::loader::VkBuffer;
 use crate::next_gen_runtime::abi::{
     FormatId, MatrixPushConstants, NextGenDtype, NextGenLayoutKind,
-    ACT_LAYOUT_MODE_STANDARD_A0_A1, PC_FLAG_ACT_LAYOUT_MODE_SHIFT, PC_FLAG_BITNEST_1R,
-    PC_FLAG_HAS_BIAS, PC_FLAG_HAS_COL_SHIFT, PC_FLAG_IS_MODE_A_DRAFT, PC_FLAG_IS_SPLIT_K_PASS1,
-    PC_FLAG_STAGE_A_KARATSUBA, SUBTRACTIVE_NONFINITE_INDIRECT_SLOTS,
+    ACT_LAYOUT_MODE_STANDARD_A0_A1, PC_FLAG_HAS_BIAS, PC_FLAG_HAS_COL_SHIFT,
+    PC_FLAG_IS_MODE_A_DRAFT, PC_FLAG_IS_SPLIT_K_PASS1, SUBTRACTIVE_NONFINITE_INDIRECT_SLOTS,
 };
 use crate::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
 use crate::next_gen_runtime::splitk_planner::SPLITK_TILE_STREAM_R_WG;
@@ -101,6 +96,7 @@ pub fn record_linear_with_dtype_siblings(
         return crate::next_gen_runtime::seven_octave_split_draft_fp32::record_fp32_seven_octave_siblings(
             ctx,
             rec,
+            scratch,
             siblings,
             input_bf16,
             n,
@@ -124,7 +120,24 @@ pub fn record_linear_with_dtype_siblings(
             is_mode_a_draft,
         );
     }
-    if siblings.iter().any(|&(w, _, _)| crate::next_gen_runtime::int8_split_draft::is_int8_split_draft_weight(w)) {
+    if siblings.iter().all(|&(w, _, _)| {
+        crate::next_gen_runtime::int8_split_draft::is_int8_split_draft_weight(w)
+    }) && !siblings.is_empty()
+    {
+        return crate::next_gen_runtime::int8_split_draft::record_int8_split_draft_siblings(
+            ctx,
+            rec,
+            scratch,
+            siblings,
+            input_bf16,
+            n,
+            is_mode_a_draft,
+            out_dtype,
+        );
+    }
+    if siblings.iter().any(|&(w, _, _)| {
+        crate::next_gen_runtime::int8_split_draft::is_int8_split_draft_weight(w)
+    }) {
         for &(w, bias, out) in siblings {
             record_linear_with_dtype(ctx, rec, scratch, w, input_bf16, bias, out, n, is_mode_a_draft, act_dtype, out_dtype)?;
         }
@@ -184,12 +197,6 @@ pub fn record_linear_with_dtype_siblings(
                     3u8
                 };
                 (tag, eff_g)
-            } else if !is_mode_a_draft && is_bitnest1r_coop_eligible(ctx, weight) {
-                let eff_g = resolve_effective_group_k_blocks(
-                    header.group_k_blocks(),
-                    header.orig_k.div_ceil(64).max(1),
-                );
-                (1u8, eff_g)
             } else {
                 (0u8, 1u32)
             }
@@ -302,8 +309,7 @@ pub fn record_linear_with_dtype_siblings(
                 && (is_mode_a_draft
                     || siblings.iter().all(|&(weight, _, _)| {
                         !weight.buf1_header.as_ref().is_some_and(|h| {
-                            h.is_bitnest_1r()
-                                || h.is_subtractive_seven_octave()
+                            h.is_subtractive_seven_octave()
                                 || h.is_fp16_subtractive_four_octave()
                         })
                     }))
@@ -405,9 +411,6 @@ pub fn record_linear_with_dtype_siblings(
                         pc.act_b1_or_rem_u32 = b1_off;
                         pc.act_xt_u32 = xt_off;
                         pc.split_k_slices = s_slices;
-                        if b1.is_bitnest_1r() && is_mode_a_draft {
-                            pc.reserved_pad = b1.group_k_blocks();
-                        }
                         pc.split_k_tiles_per_slice = tiles_per_slice;
                         if s_slices > 1 {
                             pc.flags |= PC_FLAG_IS_SPLIT_K_PASS1;
@@ -429,7 +432,7 @@ pub fn record_linear_with_dtype_siblings(
                             .iter()
                             .all(|&(w, _, _)| use_compact_bf16_draft_stage_a(ctx, w, act_dtype));
                     // Barrier #1: all Stage-A groups run concurrently into disjoint slices of `sliced_act_buf`
-                    // (using 0-barrier 68 B/blk64 `act_preslice_bf16_draft` for FormatId 10 Draft!).
+                    // (using 0-barrier 68 B/blk64 `stage_a_bf16_activation_preslice_draft_core13` for FormatId 10 Draft!).
                     scratch.clear_stage_a_cache();
                     if all_compact_bf16_draft {
                         for (g_idx, &(a_off, a_len, fk, _, _, shift_b)) in act_slices.iter().enumerate() {
@@ -452,7 +455,7 @@ pub fn record_linear_with_dtype_siblings(
                         rec.compute_barrier();
                     } else {
                         let sa_pipe = ctx.load_pipeline(
-                            "act_preslice_bf16",
+                            "stage_a_bf16_funnel_activation_preslice_core13",
                             NextGenLayoutKind::LayoutA,
                             Some(64),
                         )?;
@@ -488,10 +491,6 @@ pub fn record_linear_with_dtype_siblings(
                         let b1 = w.buf1_header.as_ref().unwrap();
                         let (p_off, p_len, g_idx, ref pc, _, _) = plans[si];
                         let (a_off, a_len, _, _, _, _) = act_slices[g_idx];
-                        let wg_8sg = clamp_wg_override(
-                            ctx,
-                            if pc.split_k_tiles_per_slice >= 16 { 256 } else { 128 },
-                        );
                         let out_or_part = if pc.split_k_slices > 1 {
                             BufferBinding::slice(&scratch.splitk_partials_buf, p_off, p_len)
                         } else {
@@ -521,51 +520,15 @@ pub fn record_linear_with_dtype_siblings(
                                 .map(BufferBinding::whole)
                                 .unwrap_or_else(|| ctx.dummy_binding())
                         };
-                        let has_int_dot = ctx_has_int_dot(ctx);
-                        let use_fast_fmt4 = has_int_dot
-                            && !is_mode_a_draft
-                            && w.format_id == FormatId::Bf16Swar4Lane12OctDirect
-                            && ctx.base_spec.subgroup_size == 32;
-                        let use_fast_6p4 = has_int_dot
-                            && w.format_id == FormatId::Bf16ChainedPopcount12OctSplitDraft
-                            && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_USE_SWAR_4LANE) != 0
-                            && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_HAS_O1_ROW_OFFSETS) == 0
-                            && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_PLANE_A_IS_8BIT) == 0
-                            && ctx.base_spec.subgroup_size == 32;
-                        let use_fast_mode_b_6p4 = has_int_dot
-                            && !is_mode_a_draft
-                            && w.format_id == FormatId::Bf16ChainedPopcount12OctDirect
-                            && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_HAS_O1_ROW_OFFSETS) == 0
-                            && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_PLANE_A_IS_8BIT) == 0
-                            && ctx.base_spec.subgroup_size == 32;
-                        let use_bitnest1r_draft = has_int_dot
-                            && is_mode_a_draft
-                            && w.format_id == FormatId::Bf16ChainedPopcount12OctSplitDraft
-                            && b1.is_bitnest_1r()
-                            && ctx.base_spec.subgroup_size == 32;
-                        let (shader, wg_ov) = if is_mode_a_draft {
-                            if use_bitnest1r_draft {
-                                let draft_shader = if n == 2 {
-                                    "gemv_bitnest1r_twin_n2_draft"
-                                } else {
-                                    "gemv_bf16_draft_bitnest1r"
-                                };
-                                (draft_shader, Some(wg_8sg))
-                            } else if use_fast_6p4 {
-                                ("gemv_bf16_draft_mode_a_6p4", Some(wg_8sg))
-                            } else {
-                                ("gemv_bf16_draft", None)
-                            }
-                        } else if use_fast_fmt4 {
-                            ("gemv_bf16_format4_swar", Some(wg_8sg))
-                        } else if use_fast_6p4 {
-                            ("gemv_bf16_full_mode_a_6p4", Some(wg_8sg))
-                        } else if use_fast_mode_b_6p4 {
-                            ("moe_gemm_3d_bf16", Some(wg_8sg))
+                        let shader = if is_mode_a_draft {
+                            "lmhead_bf16_funnel_pass1_draft_core13"
                         } else {
-                            ("gemv_bf16_full", None)
+                            return Err(format!(
+                                "record_linear_bf16_siblings: unsupported non-draft GEMV format {:?}",
+                                w.format_id
+                            ));
                         };
-                        let pipe = ctx.load_pipeline(shader, NextGenLayoutKind::LayoutB, wg_ov)?;
+                        let pipe = ctx.load_pipeline(shader, NextGenLayoutKind::LayoutB, None)?;
                         let bindings = [
                             BufferBinding::whole(&w.weight_buf1),
                             w2_binding,
@@ -586,31 +549,37 @@ pub fn record_linear_with_dtype_siblings(
                     rec.compute_barrier();
 
                     if any_splitk {
-                        // Barrier #3: all `splitk_reduce_sticky_i64` passes run concurrently.
                         let red_pipe = ctx.load_pipeline(
-                            "splitk_reduce_sticky_i64",
-                            NextGenLayoutKind::LayoutC,
+                            "epilogue_bf16_splitk_reduce_sticky_i64_kulisch_core13",
+                            NextGenLayoutKind::LayoutA,
                             None,
                         )?;
                         let lx = ctx.base_spec.local_size_x.max(64);
                         for (si, &(w, _, _)) in siblings.iter().enumerate() {
                             let b1 = w.buf1_header.as_ref().unwrap();
-                            let (p_off, p_len, _, ref pc, bias, out) = plans[si];
+                            let (p_off, p_len, _g_idx, ref pc, bias, out) = plans[si];
                             if pc.split_k_slices <= 1 {
                                 continue;
                             }
+                            let lease =
+                                scratch.lease_kulisch_lane(si % super::KULISCH_COLD_LANES);
+                            let mut red_pc = *pc;
+                            red_pc.flags &= !crate::next_gen_runtime::abi::PC_FLAG_KULISCH_SLOT_1;
+                            red_pc.flags |=
+                                lease.slot_flag(crate::next_gen_runtime::abi::PC_FLAG_KULISCH_SLOT_1);
                             let part_slice = BufferBinding::slice(&scratch.splitk_partials_buf, p_off, p_len);
                             let red_bindings = [
                                 part_slice,
                                 bias.unwrap_or_else(|| ctx.dummy_binding()),
                                 out,
+                                lease.producer_binding,
                             ];
                             let items = if out_dtype == NextGenDtype::Fp32 {
                                 b1.orig_m
                             } else {
                                 b1.orig_m.div_ceil(2)
                             };
-                            rec.dispatch(&red_pipe, &red_bindings, pc, items.div_ceil(lx), n, 1)?;
+                            rec.dispatch(&red_pipe, &red_bindings, &red_pc, items.div_ceil(lx), n, 1)?;
                         }
                         rec.compute_barrier();
                     }
@@ -646,7 +615,6 @@ pub fn record_linear_with_dtype_siblings(
                     u32,
                     Option<BufferBinding>,
                     bool,
-                    bool,
                     u32,
                     u32,
                 )> = Vec::with_capacity(groups.len());
@@ -662,21 +630,12 @@ pub fn record_linear_with_dtype_siblings(
                     let group_is_subtractive = g.iter().all(|&(weight, _, _)| {
                         is_subtractive_seven_octave_verify_eligible(ctx, weight)
                     });
-                    let group_is_bitnest1r = !group_is_subtractive
-                        && g.iter()
-                            .all(|&(weight, _, _)| is_bitnest1r_coop_eligible(ctx, weight));
                     let group_act_layout_mode = if group_is_subtractive {
                         select_subtractive_verify_act_layout_mode(ctx, fw, n)
-                    } else if group_is_bitnest1r {
-                        select_bitnest1r_act_layout_mode(n)
                     } else {
                         ACT_LAYOUT_MODE_STANDARD_A0_A1
                     };
-                    let group_k_blocks = if group_is_bitnest1r
-                        || group_is_subtractive
-                        || g.iter()
-                            .all(|&(weight, _, _)| is_mode_a_swar_coop_eligible(ctx, weight))
-                    {
+                    let group_k_blocks = if group_is_subtractive {
                         let shared_header_group_k = g
                             .iter()
                             .filter_map(|&(weight, _, _)| weight.buf1_header.as_ref())
@@ -703,22 +662,6 @@ pub fn record_linear_with_dtype_siblings(
                             )
                             .max(256);
                         (base_words, base_words, bytes)
-                    } else if group_is_bitnest1r {
-                        let b1_o = if group_act_layout_mode != ACT_LAYOUT_MODE_STANDARD_A0_A1 {
-                            total_blks.saturating_mul(
-                                STAGE_A_BLK_STRIDE_WORDS + STAGE_A_TRANSPOSED_XT_STRIDE_WORDS,
-                            )
-                        } else {
-                            STAGE_A_BLK_STRIDE_WORDS
-                        };
-                        let xt_o = total_blks.saturating_mul(STAGE_A_BLK_STRIDE_WORDS);
-                        let bytes = (total_blks as usize)
-                            .saturating_mul(STAGE_A_KARATSUBA_TOTAL_STRIDE_BYTES)
-                            .saturating_add(
-                                (k_blk64 as usize).saturating_mul(STAGE_A_COLPACK_BTILE_STRIDE_BYTES),
-                            )
-                            .max(256);
-                        (b1_o, xt_o, bytes)
                     } else {
                         let b1_o = total_blks.saturating_mul(STAGE_A_B0_STRIDE_WORDS);
                         let xt_o = total_blks
@@ -748,7 +691,6 @@ pub fn record_linear_with_dtype_siblings(
                         b1_off,
                         xt_off,
                         shift_b,
-                        group_is_bitnest1r,
                         group_is_subtractive,
                         group_act_layout_mode,
                         group_k_blocks,
@@ -774,7 +716,6 @@ pub fn record_linear_with_dtype_siblings(
                                 b1_off,
                                 xt_off,
                                 shift_b,
-                                group_is_bitnest1r,
                                 group_is_subtractive,
                                 group_act_layout_mode,
                                 group_k_blocks,
@@ -801,7 +742,7 @@ pub fn record_linear_with_dtype_siblings(
                                 )?;
                             } else {
                                 let sa_pipe = ctx.load_pipeline(
-                                    "act_preslice_bf16",
+                                    "stage_a_bf16_funnel_activation_preslice_core13",
                                     NextGenLayoutKind::LayoutA,
                                     Some(64),
                                 )?;
@@ -810,18 +751,10 @@ pub fn record_linear_with_dtype_siblings(
                                 sa_pc.k = fk;
                                 sa_pc.num_blk64 = k_blk64;
                                 sa_pc.out_row_stride_u32 = fk.div_ceil(2);
-                                sa_pc.reserved_pad = group_k_blocks;
+                                sa_pc.group_k_blocks = group_k_blocks;
                                 sa_pc.flags = (NextGenDtype::Bf16.as_u32() << 4)
                                     | if shift_b.is_some() {
                                         PC_FLAG_HAS_COL_SHIFT
-                                    } else {
-                                        0
-                                    }
-                                    | if group_is_bitnest1r {
-                                        PC_FLAG_STAGE_A_KARATSUBA
-                                            | PC_FLAG_BITNEST_1R
-                                            | ((group_act_layout_mode & 0x3)
-                                                << PC_FLAG_ACT_LAYOUT_MODE_SHIFT)
                                     } else {
                                         0
                                     };
@@ -857,7 +790,6 @@ pub fn record_linear_with_dtype_siblings(
                                 _,
                                 act_b1_offset,
                                 act_xt_offset,
-                                _,
                                 _,
                                 _,
                                 _,
@@ -966,7 +898,6 @@ pub fn record_linear_with_dtype_siblings(
                     false,
                     fis_k,
                     false,
-                    false,
                     ACT_LAYOUT_MODE_STANDARD_A0_A1,
                     1,
                     true,
@@ -1006,9 +937,6 @@ pub fn record_linear_with_dtype_siblings(
                 pc.split_k_slices = s_slices;
                 pc.split_k_tiles_per_slice = tiles_per_slice;
                 pc.flags |= PC_FLAG_IS_SPLIT_K_PASS1;
-                if b1.is_bitnest_1r() && is_mode_a_draft {
-                    pc.reserved_pad = b1.group_k_blocks();
-                }
                 if is_mode_a_draft {
                     pc.flags |= PC_FLAG_IS_MODE_A_DRAFT;
                 }
@@ -1023,10 +951,6 @@ pub fn record_linear_with_dtype_siblings(
                 for (i, &(w, bias, _)) in siblings.iter().enumerate() {
                     let b1 = w.buf1_header.as_ref().unwrap();
                     let (off, range, ref pc, _, _) = plans[i];
-                    let wg_8sg = clamp_wg_override(
-                        ctx,
-                        if pc.split_k_tiles_per_slice >= 16 { 256 } else { 128 },
-                    );
                     let part_slice = BufferBinding::slice(&scratch.splitk_partials_buf, off, range);
                     if is_subtractive_seven_octave_draft_eligible(ctx, w, is_mode_a_draft) {
                         record_subtractive_seven_octave_draft_gemv(
@@ -1051,51 +975,15 @@ pub fn record_linear_with_dtype_siblings(
                             .map(BufferBinding::whole)
                             .unwrap_or_else(|| ctx.dummy_binding())
                     };
-                    let has_int_dot = ctx_has_int_dot(ctx);
-                    let use_fast_fmt4 = has_int_dot
-                        && !is_mode_a_draft
-                        && w.format_id == FormatId::Bf16Swar4Lane12OctDirect
-                        && ctx.base_spec.subgroup_size == 32;
-                    let use_fast_6p4 = has_int_dot
-                        && w.format_id == FormatId::Bf16ChainedPopcount12OctSplitDraft
-                        && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_USE_SWAR_4LANE) != 0
-                        && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_HAS_O1_ROW_OFFSETS) == 0
-                        && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_PLANE_A_IS_8BIT) == 0
-                        && ctx.base_spec.subgroup_size == 32;
-                    let use_fast_mode_b_6p4 = has_int_dot
-                        && !is_mode_a_draft
-                        && w.format_id == FormatId::Bf16ChainedPopcount12OctDirect
-                        && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_HAS_O1_ROW_OFFSETS) == 0
-                        && (b1.flags & crate::next_gen_runtime::abi::BUF1_FLAG_PLANE_A_IS_8BIT) == 0
-                        && ctx.base_spec.subgroup_size == 32;
-                    let use_bitnest1r_draft = has_int_dot
-                        && is_mode_a_draft
-                        && w.format_id == FormatId::Bf16ChainedPopcount12OctSplitDraft
-                        && b1.is_bitnest_1r()
-                        && ctx.base_spec.subgroup_size == 32;
-                    let (shader, wg_ov) = if is_mode_a_draft {
-                        if use_bitnest1r_draft {
-                            let draft_shader = if n == 2 {
-                                "gemv_bitnest1r_twin_n2_draft"
-                            } else {
-                                "gemv_bf16_draft_bitnest1r"
-                            };
-                            (draft_shader, Some(wg_8sg))
-                        } else if use_fast_6p4 {
-                            ("gemv_bf16_draft_mode_a_6p4", Some(wg_8sg))
-                        } else {
-                            ("gemv_bf16_draft", None)
-                        }
-                    } else if use_fast_fmt4 {
-                        ("gemv_bf16_format4_swar", Some(wg_8sg))
-                    } else if use_fast_6p4 {
-                        ("gemv_bf16_full_mode_a_6p4", Some(wg_8sg))
-                    } else if use_fast_mode_b_6p4 {
-                        ("moe_gemm_3d_bf16", Some(wg_8sg))
+                    let shader = if is_mode_a_draft {
+                        "lmhead_bf16_funnel_pass1_draft_core13"
                     } else {
-                        ("gemv_bf16_full", None)
+                        return Err(format!(
+                            "record_linear_bf16_siblings: unsupported non-draft Split-K GEMV format {:?}",
+                            w.format_id
+                        ));
                     };
-                    let pipe = ctx.load_pipeline(shader, NextGenLayoutKind::LayoutB, wg_ov)?;
+                    let pipe = ctx.load_pipeline(shader, NextGenLayoutKind::LayoutB, None)?;
                     let bindings = [
                         BufferBinding::whole(&w.weight_buf1),
                         w2_binding,
@@ -1114,24 +1002,33 @@ pub fn record_linear_with_dtype_siblings(
                     )?;
                 }
                 rec.compute_barrier();
-                let red_pipe =
-                    ctx.load_pipeline("splitk_reduce_sticky_i64", NextGenLayoutKind::LayoutC, None)?;
+                let red_pipe = ctx.load_pipeline(
+                    "epilogue_bf16_splitk_reduce_sticky_i64_kulisch_core13",
+                    NextGenLayoutKind::LayoutA,
+                    None,
+                )?;
                 let lx = ctx.base_spec.local_size_x.max(64);
                 for (i, &(w, _, _)) in siblings.iter().enumerate() {
                     let b1 = w.buf1_header.as_ref().unwrap();
                     let (off, range, ref pc, bias, out) = plans[i];
+                    let lease = scratch.lease_kulisch_lane(i % super::KULISCH_COLD_LANES);
+                    let mut red_pc = *pc;
+                    red_pc.flags &= !crate::next_gen_runtime::abi::PC_FLAG_KULISCH_SLOT_1;
+                    red_pc.flags |=
+                        lease.slot_flag(crate::next_gen_runtime::abi::PC_FLAG_KULISCH_SLOT_1);
                     let part_slice = BufferBinding::slice(&scratch.splitk_partials_buf, off, range);
                     let red_bindings = [
                         part_slice,
                         bias.unwrap_or_else(|| ctx.dummy_binding()),
                         out,
+                        lease.producer_binding,
                     ];
                     let items = if out_dtype == NextGenDtype::Fp32 {
                         b1.orig_m
                     } else {
                         b1.orig_m.div_ceil(2)
                     };
-                    rec.dispatch(&red_pipe, &red_bindings, pc, items.div_ceil(lx), n, 1)?;
+                    rec.dispatch(&red_pipe, &red_bindings, &red_pc, items.div_ceil(lx), n, 1)?;
                 }
                 rec.compute_barrier();
                 return Ok(());
@@ -1164,25 +1061,11 @@ pub fn record_linear_with_dtype_siblings(
                 .iter()
                 .filter(|&&(weight, _, _)| weight.format_id != FormatId::Passthrough)
                 .all(|&(weight, _, _)| is_subtractive_seven_octave_verify_eligible(ctx, weight));
-        let all_quant_siblings_bitnest1r = !all_quant_siblings_subtractive
-            && all_quant_siblings_bfp16_coop_candidate
-            && siblings
-                .iter()
-                .filter(|&&(weight, _, _)| weight.format_id != FormatId::Passthrough)
-                .all(|&(weight, _, _)| is_bitnest1r_coop_eligible(ctx, weight));
-        let all_quant_siblings_mode_a_swar = all_quant_siblings_bfp16_coop_candidate
-            && siblings
-                .iter()
-                .filter(|&&(weight, _, _)| weight.format_id != FormatId::Passthrough)
-                .all(|&(weight, _, _)| is_mode_a_swar_coop_eligible(ctx, weight));
         let mut shared_act_offsets: Option<(u32, u32)> = None;
         let mut shared_group_k_blocks: u32 = 1;
         if let Some((first_weight, first_cols, first_is_karatsuba)) = first_quant {
             let shift_binding = first_weight.column_shift_buf.as_deref().map(BufferBinding::whole);
-            if all_quant_siblings_subtractive
-                || all_quant_siblings_bitnest1r
-                || (all_quant_siblings_mode_a_swar && !first_is_karatsuba)
-            {
+            if all_quant_siblings_subtractive {
                 let first_blk64 = first_cols.div_ceil(64).max(1);
                 let shared_header_group_k = siblings
                     .iter()
@@ -1193,13 +1076,9 @@ pub fn record_linear_with_dtype_siblings(
                 shared_group_k_blocks =
                     resolve_effective_group_k_blocks(shared_header_group_k, first_blk64);
             }
-            let shared_stage_a_karatsuba = first_is_karatsuba
-                || all_quant_siblings_bitnest1r
-                || all_quant_siblings_subtractive;
+            let shared_stage_a_karatsuba = first_is_karatsuba || all_quant_siblings_subtractive;
             let shared_act_layout_mode = if all_quant_siblings_subtractive {
                 select_subtractive_verify_act_layout_mode(ctx, first_weight, n)
-            } else if all_quant_siblings_bitnest1r {
-                select_bitnest1r_act_layout_mode(n)
             } else {
                 ACT_LAYOUT_MODE_STANDARD_A0_A1
             };
@@ -1236,7 +1115,6 @@ pub fn record_linear_with_dtype_siblings(
                     first_cols,
                     false,
                     shared_stage_a_karatsuba,
-                    all_quant_siblings_bitnest1r,
                     all_quant_siblings_subtractive,
                     shared_act_layout_mode,
                     shared_group_k_blocks,
@@ -1279,20 +1157,62 @@ pub fn record_linear_with_dtype_siblings(
             )?;
             return Ok(());
         }
-        // Fallback when mixed sibling types share Stage A, any sibling uses Mode-A SWAR CoopMat,
-        // or an extreme prefill batch exceeds concurrent `splitk_partials_buf` capacity (`256`-row chunked).
-        let any_mode_a_swar_coop = siblings.iter().any(|&(weight, _, _)| {
-            sibling_uses_bfp16_coop(ctx, weight, n, is_mode_a_draft)
-                && is_mode_a_swar_coop_eligible(ctx, weight)
-        });
-        let serialize_partials_barrier = any_mode_a_swar_coop
-            || siblings
-                .iter()
-                .any(|&(weight, _, _)| sibling_uses_bfp16_coop(ctx, weight, n, is_mode_a_draft));
+        let all_passthrough = siblings
+            .iter()
+            .all(|&(weight, _, _)| weight.format_id == FormatId::Passthrough);
+        if all_passthrough {
+            for chunk in siblings.chunks(super::KULISCH_COLD_LANES) {
+                let mut pending_cold = Vec::with_capacity(chunk.len());
+                for (lane_index, &(weight, bias, out)) in chunk.iter().enumerate() {
+                    let eff_act_dtype = if weight.orig_dtype == "F16" {
+                        NextGenDtype::Fp16
+                    } else {
+                        act_dtype
+                    };
+                    if let Some(pending) = super::linear_single::record_passthrough_linear_producer(
+                        ctx,
+                        rec,
+                        scratch,
+                        weight,
+                        input_bf16,
+                        bias,
+                        out,
+                        n,
+                        eff_act_dtype,
+                        out_dtype,
+                        lane_index,
+                    )? {
+                        pending_cold.push(pending);
+                    }
+                }
+                if pending_cold.is_empty() {
+                    rec.compute_barrier();
+                } else {
+                    super::record_batched_kulisch_indirects(
+                        rec,
+                        &pending_cold,
+                        true,
+                        |rec, pending| {
+                            super::linear_single::record_passthrough_linear_cold_indirect(
+                                ctx, rec, pending,
+                            )
+                        },
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        // Fallback when mixed sibling types share Stage A or an extreme prefill batch exceeds
+        // concurrent `splitk_partials_buf` capacity (`256`-row chunked).
+        let serialize_partials_barrier = siblings
+            .iter()
+            .any(|&(weight, _, _)| sibling_uses_bfp16_coop(ctx, weight, n, is_mode_a_draft));
         let last_subtractive_idx = siblings.iter().rposition(|&(weight, _, _)| {
             !is_mode_a_draft && is_subtractive_seven_octave_verify_eligible(ctx, weight)
         });
         for (sib_idx, &(weight, bias, out)) in siblings.iter().enumerate() {
+            let emit_barrier =
+                serialize_partials_barrier || weight.format_id == FormatId::Passthrough;
             record_linear_bf16_impl(
                 ctx,
                 rec,
@@ -1305,8 +1225,8 @@ pub fn record_linear_with_dtype_siblings(
                 is_mode_a_draft,
                 act_dtype,
                 out_dtype,
-                !any_mode_a_swar_coop,
-                serialize_partials_barrier,
+                true,
+                emit_barrier,
                 last_subtractive_idx == Some(sib_idx),
             )?;
         }

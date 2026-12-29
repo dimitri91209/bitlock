@@ -15,15 +15,14 @@
 
 use crate::next_gen_codec::anchor_and_pack::{encode_bf16_tensor, Bf16EncodeOptions};
 use crate::next_gen_codec::binary_format::{
-    align_up_256, bf16_unpack, bitnest_1r_env_enabled, ceil_div, resolve_codec_group_k_blocks,
-    subtractive_seven_octave_env_enabled, FormatId, TILE_COLS,
+    align_up_256, bf16_unpack, ceil_div, subtractive_seven_octave_env_enabled, FormatId, TILE_COLS,
 };
 use crate::next_gen_codec::roofline_gate::{PosRat10fs, RooflineProfile};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 
-/// Maximum per-`64`-column-block `column_shift_i8` span (`max - min`) allowed in Mode-A
-/// (`FormatId::Bf16ChainedPopcount12OctSplitDraft`) when no explicit calibration activation
+/// Maximum per-`64`-column-block `column_shift_i8` span (`max - min`) allowed in Split-Draft
+/// (`FormatId::Bf16SubtractiveSevenOctave`) when no explicit calibration activation
 /// exponents are supplied (`span <= 4` empirically preserves `Qwen3-8B` `P1` `59/59` (`100%`) and
 /// `P2` `42/56` Draft acceptance while rejecting destructive `span 6–7` `L1/L2 GateUp/Down` layers;
 /// tightening to `2` regressed `Qwen3-8B` `P1` `59/59 -> 43/46` (`-8.32 tok/s`) and grew file size).
@@ -168,7 +167,7 @@ pub fn exact_base4_weighted_sum_le(
 /// `err_buckets[exp] = sum (|W - W_draft| * 2^(134 - exp))^2` AND weight energy
 /// `weight_sq_buckets[exp] = sum ((128 + mant)^2)` for `exp in 1..=254`.
 ///
-/// Mirrors `encode_single_bf16_tile_format1_swar` anchor selection and `gemv_bf16_draft_mode_a_6p4.comp`
+/// Mirrors Draft anchor selection and Draft GEMV quantization error.
 /// `+0.5 ULP` midpoint Draft math (`0` floats):
 /// - `0 <= delta <= 3`: residual `|(mant & 0xF) - 8|`
 /// - `4 <= delta <= 10`: Tier-2 dropped in Draft -> residual `128 + mant`
@@ -297,116 +296,6 @@ pub fn mode_a_draft_error_buckets_bf16(
 /// `sum (W - W_draft_q6)^2` and weight norm `||W||_2^2` for a `[row_count, col_count]` `BF16`
 /// matrix under `shifts` (`0` floats, `u128` exact arithmetic).
 ///
-/// Both `err_buckets[bucket_idx]` and `weight_sq_buckets[bucket_idx]` are scaled in exact common
-/// dyadic units of `4^(bucket_idx - 139)`:
-/// - Full normal weight `(128 + mantissa7) * 2^(raw_exp - 134)` equals
-///   `((128 + mantissa7) << 5) * 2^(raw_exp - 139)` in bucket `raw_exp`.
-/// - Inline `0 <= delta <= 5` Draft residual `|weight_signed - (draft_q6 << 8)| * 2^(raw_exp + delta - 139)`
-///   lands in bucket `raw_exp + delta` (overflow `raw_exp + delta > 255` shifts left into bucket `255`).
-/// - Out-of-window (`delta < 0` or `delta >= 6`, where `draft_q6 == 0`) contributes full weight squared.
-fn bitnest1r_draft_error_buckets_bf16(
-    weights_bf16: &[u16],
-    row_count: usize,
-    col_count: usize,
-    shifts: &[i8],
-) -> ([u128; 256], [u128; 256]) {
-    if row_count == 0 || col_count == 0 {
-        return ([0u128; 256], [0u128; 256]);
-    }
-    let num_blk64 = ceil_div(col_count, TILE_COLS);
-    let group_k_blocks = resolve_codec_group_k_blocks(num_blk64 as u32) as usize;
-    let group_cols = group_k_blocks * TILE_COLS;
-
-    let boxed = (0..row_count)
-        .into_par_iter()
-        .fold(
-            || Box::new(([0u128; 256], [0u128; 256])),
-            |mut acc, row_idx| {
-                let (ref mut err_buckets, ref mut weight_sq_buckets) = *acc;
-                let row_slice = &weights_bf16[row_idx * col_count..(row_idx + 1) * col_count];
-                let mut group_start_col = 0usize;
-                while group_start_col < col_count {
-                    let group_end_col = (group_start_col + group_cols).min(col_count);
-                    let mut max_shifted_exp = i32::MIN;
-                    for col_idx in group_start_col..group_end_col {
-                        let raw_bits = row_slice[col_idx];
-                        let (_, raw_exp, _) = bf16_unpack(raw_bits);
-                        if (1..=254).contains(&raw_exp) {
-                            let col_shift = if shifts.is_empty() {
-                                0i32
-                            } else {
-                                shifts[col_idx] as i32
-                            };
-                            let shifted_exp = (raw_exp as i32) - col_shift;
-                            if shifted_exp > max_shifted_exp {
-                                max_shifted_exp = shifted_exp;
-                            }
-                        }
-                    }
-
-                    if max_shifted_exp != i32::MIN {
-                        let anchor_exp = max_shifted_exp.clamp(-8, 247);
-                        for col_idx in group_start_col..group_end_col {
-                            let raw_bits = row_slice[col_idx];
-                            let (sign_bit, raw_exp, mantissa7) = bf16_unpack(raw_bits);
-                            if (1..=254).contains(&raw_exp) {
-                                let weight_mag_x32 = ((128u32 + (mantissa7 as u32)) << 5) as u128;
-                                let weight_sq = weight_mag_x32 * weight_mag_x32;
-                                weight_sq_buckets[raw_exp as usize] += weight_sq;
-
-                                let col_shift = if shifts.is_empty() {
-                                    0i32
-                                } else {
-                                    shifts[col_idx] as i32
-                                };
-                                let delta = anchor_exp - ((raw_exp as i32) - col_shift);
-                                if (0..=5).contains(&delta) {
-                                    let shifted_mag =
-                                        ((128u32 + (mantissa7 as u32)) << (5 - delta) as u32) as i32;
-                                    let weight_signed = if sign_bit != 0 {
-                                        -shifted_mag
-                                    } else {
-                                        shifted_mag
-                                    };
-                                    let draft_q6 = (weight_signed + 128) >> 8;
-                                    let local_abs_res =
-                                        (weight_signed - (draft_q6 << 8)).unsigned_abs() as u128;
-                                    if local_abs_res > 0 {
-                                        let bucket_exp = (raw_exp as usize) + (delta as usize);
-                                        if bucket_exp <= 255 {
-                                            err_buckets[bucket_exp] +=
-                                                local_abs_res * local_abs_res;
-                                        } else {
-                                            let extra_shift = (bucket_exp - 255) as u32;
-                                            let scaled_res = local_abs_res << extra_shift;
-                                            err_buckets[255] += scaled_res * scaled_res;
-                                        }
-                                    }
-                                } else {
-                                    err_buckets[raw_exp as usize] += weight_sq;
-                                }
-                            }
-                        }
-                    }
-
-                    group_start_col = group_end_col;
-                }
-                acc
-            },
-        )
-        .reduce(
-            || Box::new(([0u128; 256], [0u128; 256])),
-            |mut acc, part| {
-                for bucket_idx in 0..256usize {
-                    acc.0[bucket_idx] += part.0[bucket_idx];
-                    acc.1[bucket_idx] += part.1[bucket_idx];
-                }
-                acc
-            },
-        );
-    *boxed
-}
-
 /// Compute exact pure-integer base-4 bucketed `SubtractiveSevenOctave` (`FormatId = 10`) Draft
 /// squared error `sum (W - W_draft_qr)^2` and weight norm `||W||_2^2` for a `[row_count, col_count]`
 /// `BF16` matrix under `shifts` (`0` floats, `u128` exact arithmetic).
@@ -542,19 +431,14 @@ pub fn mode_a_shift_preserves_draft_fidelity_for_format(
         return false;
     }
     let use_subtractive = format_id == FormatId::Bf16SubtractiveSevenOctave;
-    let use_bitnest_1r = !use_subtractive && bitnest_1r_env_enabled();
     for &(matrix_weights, row_count) in matrices {
         let (err_zero, weight_sq) = if use_subtractive {
             subtractive_seven_octave_draft_error_buckets_bf16(matrix_weights, row_count, k, &[])
-        } else if use_bitnest_1r {
-            bitnest1r_draft_error_buckets_bf16(matrix_weights, row_count, k, &[])
         } else {
             mode_a_draft_error_buckets_bf16(matrix_weights, row_count, k, &[])
         };
         let (err_cand, _) = if use_subtractive {
             subtractive_seven_octave_draft_error_buckets_bf16(matrix_weights, row_count, k, shifts)
-        } else if use_bitnest_1r {
-            bitnest1r_draft_error_buckets_bf16(matrix_weights, row_count, k, shifts)
         } else {
             mode_a_draft_error_buckets_bf16(matrix_weights, row_count, k, shifts)
         };
@@ -583,10 +467,7 @@ fn gate_and_cap_split_draft_shift(
     format_id: FormatId,
     require_static_b0_headroom: bool,
 ) -> bool {
-    let is_split_draft = matches!(
-        format_id,
-        FormatId::Bf16ChainedPopcount12OctSplitDraft | FormatId::Bf16SubtractiveSevenOctave
-    );
+    let is_split_draft = matches!(format_id, FormatId::Bf16SubtractiveSevenOctave);
     if !is_split_draft {
         return !cand.iter().all(|&s| s == 0);
     }
@@ -602,7 +483,7 @@ fn gate_and_cap_split_draft_shift(
     ) {
         return true;
     }
-    if format_id == FormatId::Bf16SubtractiveSevenOctave || bitnest_1r_env_enabled() {
+    if format_id == FormatId::Bf16SubtractiveSevenOctave {
         cap_blk64_column_shift_span(cand, 2);
         clamp_column_shifts_for_unbiased_anchor(matrices, k, cand);
         if !cand.iter().all(|&s| s == 0)
@@ -645,7 +526,9 @@ fn cap_blk64_column_shift_span(shifts: &mut [i8], max_span: i32) {
 }
 
 /// Clamp per-column exponent shifts in place so every finite non-zero weight satisfies
-/// `effective_exp - column_shift <= 254`, guaranteeing zero overflow on unbiased `row_anchor_exp_u8 in [0..=254]`.
+/// `-6 <= effective_exp - column_shift <= 254`, guaranteeing zero overflow on unbiased
+/// `row_anchor_exp_u8 in [0..=254]`, `deep_band_index <= 38`, and strict termination of
+/// explicit modal-anchor (`deep_band_index == 0`) peeling in `deep_bands.rs`.
 pub fn clamp_column_shifts_for_unbiased_anchor(
     matrices: &[(&[u16], usize)],
     col_count: usize,
@@ -657,29 +540,30 @@ pub fn clamp_column_shifts_for_unbiased_anchor(
         .enumerate()
         .for_each(|(col_idx, shift_slot)| {
             let mut max_effective_exp = i32::MIN;
+            let mut min_effective_exp = i32::MAX;
             for &(weights, row_count) in matrices {
                 for row_idx in 0..row_count {
                     let (_, raw_exp, raw_mantissa) =
                         bf16_unpack(weights[row_idx * col_count + col_idx]);
                     if (1..=254).contains(&raw_exp) {
-                        let eff_exp = raw_exp as i32;
-                        if eff_exp > max_effective_exp {
-                            max_effective_exp = eff_exp;
-                        }
+                        let effective_exp = raw_exp as i32;
+                        max_effective_exp = max_effective_exp.max(effective_exp);
+                        min_effective_exp = min_effective_exp.min(effective_exp);
                     } else if raw_exp == 0 && raw_mantissa != 0 {
                         let msb_index = (15 - raw_mantissa.leading_zeros()) as i32;
-                        let eff_exp = msb_index - 6;
-                        if eff_exp > max_effective_exp {
-                            max_effective_exp = eff_exp;
-                        }
+                        let effective_exp = msb_index - 6;
+                        max_effective_exp = max_effective_exp.max(effective_exp);
+                        min_effective_exp = min_effective_exp.min(effective_exp);
                     }
                 }
             }
             if max_effective_exp != i32::MIN {
                 let min_safe_shift = max_effective_exp - 254;
-                if (*shift_slot as i32) < min_safe_shift {
-                    *shift_slot = min_safe_shift.clamp(i8::MIN as i32, i8::MAX as i32) as i8;
-                }
+                let max_safe_shift = min_effective_exp + 6;
+                let clamped_shift = (*shift_slot as i32)
+                    .clamp(min_safe_shift, max_safe_shift)
+                    .clamp(i8::MIN as i32, i8::MAX as i32);
+                *shift_slot = clamped_shift as i8;
             }
         });
 }
@@ -762,12 +646,11 @@ fn compute_candidate_column_shift_bf16_with_max_pos(
 }
 
 pub fn compute_candidate_column_shift_bf16(matrices: &[(&[u16], usize)], k: usize) -> Vec<i8> {
-    let max_positive_shift =
-        if bitnest_1r_env_enabled() || subtractive_seven_octave_env_enabled() {
-            8
-        } else {
-            6
-        };
+    let max_positive_shift = if subtractive_seven_octave_env_enabled() {
+        8
+    } else {
+        6
+    };
     compute_candidate_column_shift_bf16_with_max_pos(matrices, k, max_positive_shift)
 }
 
@@ -812,7 +695,6 @@ pub fn select_two_way_shared_shift_bf16_with_calib(
     calib_act: Option<&CalibrationActExponents<'_>>,
 ) -> Result<Option<Vec<i8>>, String> {
     let max_pos = if opts.format_id == FormatId::Bf16SubtractiveSevenOctave
-        || bitnest_1r_env_enabled()
         || subtractive_seven_octave_env_enabled()
     {
         8
@@ -872,7 +754,6 @@ pub fn select_two_way_shared_shift_bf16_3d_with_calib(
 ) -> Result<Option<Vec<i8>>, String> {
     let stacked: Vec<(&[u16], usize)> = slabs.iter().map(|&(w, e, m)| (w, e * m)).collect();
     let max_pos = if opts.format_id == FormatId::Bf16SubtractiveSevenOctave
-        || bitnest_1r_env_enabled()
         || subtractive_seven_octave_env_enabled()
     {
         8
@@ -958,7 +839,6 @@ pub fn select_qkv_three_way_shift_bf16_with_calib(
     calib_act: Option<&CalibrationActExponents<'_>>,
 ) -> Result<QkvShiftSelection, String> {
     let max_pos = if opts.format_id == FormatId::Bf16SubtractiveSevenOctave
-        || bitnest_1r_env_enabled()
         || subtractive_seven_octave_env_enabled()
     {
         8
@@ -1099,7 +979,7 @@ mod tests {
         let m = 256usize;
         let k = 128usize;
         let mode_a_opts = Bf16EncodeOptions {
-            format_id: FormatId::Bf16ChainedPopcount12OctSplitDraft,
+            format_id: FormatId::Bf16SubtractiveSevenOctave,
             has_o1_row_offsets: false,
             plane_a_is_8bit: false,
             emit_funnel_norms: false,
@@ -1107,7 +987,9 @@ mod tests {
         };
         let profile = RooflineProfile::default();
 
-        // Shared column spikes (+4 octaves above mode 126 -> shift = +3 on spike cols, -1/0 on rest).
+        // Shared column spikes (+4 octaves above mode 126 -> shift = +3 on spike cols, -1/0 on rest;
+        // 25% of non-spike weights sit at exp=122 so unshifted delta=8 spills to deep_bands while
+        // shifted delta <= 5 stays 100% inline in SubtractiveSevenOctave!).
         let mut w_gate = vec![0u16; m * k];
         let mut w_up = vec![0u16; m * k];
         for r in 0..m {
@@ -1115,8 +997,8 @@ mod tests {
                 let is_spike = (c % 16) == 5;
                 let exp = if is_spike {
                     130u16
-                } else if (c % 4) == 0 {
-                    127u16
+                } else if ((r + c) % 4) == 0 {
+                    122u16
                 } else {
                     126u16
                 };
@@ -1195,7 +1077,7 @@ mod tests {
         let m = 256usize;
         let k = 128usize;
         let mode_a_opts = Bf16EncodeOptions {
-            format_id: FormatId::Bf16ChainedPopcount12OctSplitDraft,
+            format_id: FormatId::Bf16SubtractiveSevenOctave,
             has_o1_row_offsets: false,
             plane_a_is_8bit: false,
             emit_funnel_norms: false,
@@ -1203,27 +1085,27 @@ mod tests {
         };
         let profile = RooflineProfile::default();
 
-        // Case 1: Clean shared column spikes (spike cols at exp=128 -> p92=+2 -> shift=+1;
-        // non-spike cols 80% exp=126 + 20% exp=124 -> p92=0 -> shift=-1; blk64 span = 2 <= 2,
-        // preserving 6-octave Qwen3-8B B0 headroom). Without shift, anchor=128 pushes 124 into
-        // delta=4 (4 tail bits + dropped in Draft); with shift, 128-1=127, 126+1=127, 124+1=125
-        // land 100% in delta in {1,3} (0 tail bits, Draft error improves, bytes shrink) -> ACCEPTED!
+        // Case 1: Clean shared column spikes (spike cols at exp=130 -> p92=+4 -> shift=+3;
+        // non-spike cols 75% exp=126 + 25% odd-mantissa exp=122 -> p92=0 -> shift=-1; blk64 span = 4 <= 4).
+        // Without shift, anchor=130 pushes exp=122 into delta=8 (deep_bands + dropped in Draft);
+        // with shift, 130-3=127, 126+1=127, 122+1=123 land 100% in delta in {0,4} (0 deep_bands,
+        // Draft error improves, bytes shrink) -> ACCEPTED!
         let mut clean_gate = vec![0u16; m * k];
         let mut clean_up = vec![0u16; m * k];
         for r in 0..m {
             for c in 0..k {
                 let is_spike = (c % 8) == 5;
                 let exp = if is_spike {
-                    128u16
-                } else if ((r + c) % 5) == 0 {
-                    124u16
+                    130u16
+                } else if ((r + c) % 4) == 0 {
+                    122u16
                 } else {
                     126u16
                 };
-                let mant = ((r * 7 + c * 13) & 0x7F) as u16;
+                let mant = (((r * 7 + c * 13) & 0x7F) | 1) as u16;
                 let sign = ((r + c) & 1) as u16;
                 clean_gate[r * k + c] = bf16_pack(sign, exp, mant);
-                clean_up[r * k + c] = bf16_pack(sign ^ 1, exp, (mant ^ 0x35) & 0x7F);
+                clean_up[r * k + c] = bf16_pack(sign ^ 1, exp, ((mant ^ 0x34) & 0x7F) | 1);
             }
         }
         let sel_clean = select_two_way_shared_shift_bf16(
@@ -1246,17 +1128,18 @@ mod tests {
             .expect("Mode-A decode with shift");
         assert_eq!(dec, clean_gate);
 
-        // Case 2: Destructive asymmetric spike (gate has +7 octave spike in 4 cols, up is flat):
-        // p92 across stacked rows produces shift > 0 that drops normal up_proj weights into Tier-2
-        // and/or violates blk64 span > 4 -> REJECTED on Mode-A!
+        // Case 2: Destructive asymmetric spike (`gate` has +8 octave spike in `c < 8`, while `up`
+        // has `exp=120` in `c < 8` and `exp=126` elsewhere so unshifted `up` fits inline at delta=6,
+        // whereas shifting `c < 8` positively pushes `up`'s `c < 8` to delta >= 8 -> drops out of
+        // Band-1 Draft completely -> REJECTED even after `span <= 2` cap!).
         let mut asym_gate = vec![0u16; m * k];
         let mut asym_up = vec![0u16; m * k];
         for r in 0..m {
             for c in 0..k {
                 let is_spike = c < 8;
                 let exp_g = if is_spike { 134u16 } else { 126u16 };
-                let exp_u = 126u16;
-                let mant = ((r * 11 + c * 5) & 0x7F) as u16;
+                let exp_u = if is_spike { 120u16 } else { 126u16 };
+                let mant = (((r * 11 + c * 5) & 0x7F) | 1) as u16;
                 asym_gate[r * k + c] = bf16_pack((r & 1) as u16, exp_g, mant);
                 asym_up[r * k + c] = bf16_pack(((r + c) & 1) as u16, exp_u, mant);
             }
@@ -1335,43 +1218,6 @@ mod tests {
         );
         let report = verify_loaded_pair(&loaded_orig, &loaded_quant).expect("verify lossless");
         assert!(report.outcome_lossless_match);
-    }
-
-    #[test]
-    fn test_bitnest1r_draft_error_buckets_exact() {
-        // 1 row x 128 cols: exact multiples of 256 (mantissa=0 at delta=0 -> z=4096=256*16) have
-        // zero Draft error, while an out-of-window spike (delta=6) contributes full weight squared.
-        let row_count = 1usize;
-        let col_count = 128usize;
-        let mut weights = vec![bf16_pack(0, 130, 0); col_count];
-        let (err_exact, weight_sq_exact) =
-            bitnest1r_draft_error_buckets_bf16(&weights, row_count, col_count, &[]);
-        assert!(
-            err_exact.iter().all(|&bucket| bucket == 0),
-            "exact 256*k weights must have zero BitNest-1R Draft error"
-        );
-        assert_eq!(weight_sq_exact[130], (col_count as u128) * 4096u128 * 4096u128);
-
-        // Add one column with exp=136 (+6 octaves above 130): without column_shift, all 127
-        // remaining columns fall to delta=6 (out-of-window -> huge error); with shift=+6 on col 0,
-        // shifted_exp is 130 everywhere -> zero error!
-        weights[0] = bf16_pack(0, 136, 0);
-        let mut shifts = vec![0i8; col_count];
-        shifts[0] = 6;
-        let (err_unshifted, _) =
-            bitnest1r_draft_error_buckets_bf16(&weights, row_count, col_count, &[]);
-        let (err_shifted, _) =
-            bitnest1r_draft_error_buckets_bf16(&weights, row_count, col_count, &shifts);
-        assert!(
-            err_shifted.iter().all(|&bucket| bucket == 0),
-            "column_shift aligning spike must zero BitNest-1R Draft error"
-        );
-        let group_k_blocks = resolve_codec_group_k_blocks(ceil_div(col_count, TILE_COLS) as u32) as usize;
-        let expected_out_of_window_cols = (group_k_blocks * TILE_COLS).min(col_count) - 1;
-        assert_eq!(
-            err_unshifted[130],
-            (expected_out_of_window_cols as u128) * 4096u128 * 4096u128
-        );
     }
 
     #[test]

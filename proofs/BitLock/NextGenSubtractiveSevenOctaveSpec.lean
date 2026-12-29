@@ -1621,4 +1621,250 @@ theorem zero_bitcount_lut_0xE994A550_swar_deposit_eq_pdep4_exact :
       unfold zeroBitCountDeposit2BitSwar8; simp [BitVec.and_assoc]
     rw [hMask]; exact hF
 
+/-- Extract the 4-bit enable mask stored at bit `bitOff` of nibbles `0..3` of `packedMasks`
+    (matches `bitfieldExtract(packed_masks, bitOff + 4*lane, 1)` in `subtractive_seven_octave_tile_decode.glsl`). -/
+def extractNibbleStridedMask4 (packedMasks : BitVec 32) (bitOff : Nat) : BitVec 32 :=
+  ((packedMasks >>> bitOff) &&& 1#32) |||
+  (((packedMasks >>> (bitOff + 4)) &&& 1#32) <<< 1) |||
+  (((packedMasks >>> (bitOff + 8)) &&& 1#32) <<< 2) |||
+  (((packedMasks >>> (bitOff + 12)) &&& 1#32) <<< 3)
+
+/-- Exact model of GLSL `deposit_four_1bit_nibble_strided`: returns `(deposited_word, advanced_stream)`. -/
+def depositFour1BitNibbleStrided (packedMasks : BitVec 32) (bitOff dstBitPos : Nat)
+    (streamBits : BitVec 32) : BitVec 32 × BitVec 32 :=
+  let l0 := (packedMasks >>> bitOff) &&& 1#32
+  let d0 := (streamBits &&& l0) <<< dstBitPos
+  let s1 := streamBits >>> l0.toNat
+  let l1 := (packedMasks >>> (bitOff + 4)) &&& 1#32
+  let d1 := d0 ||| ((s1 &&& l1) <<< (dstBitPos + 8))
+  let s2 := s1 >>> l1.toNat
+  let l2 := (packedMasks >>> (bitOff + 8)) &&& 1#32
+  let d2 := d1 ||| ((s2 &&& l2) <<< (dstBitPos + 16))
+  let s3 := s2 >>> l2.toNat
+  let l3 := (packedMasks >>> (bitOff + 12)) &&& 1#32
+  let d3 := d2 ||| ((s3 &&& l3) <<< (dstBitPos + 24))
+  let s4 := s3 >>> l3.toNat
+  (d3, s4)
+
+/-- Exact model of GLSL `deposit_four_2bit_nibble_strided`: returns `(deposited_word, advanced_stream)`. -/
+def depositFour2BitNibbleStrided (packedMasks : BitVec 32) (bitOff : Nat)
+    (streamBits : BitVec 32) : BitVec 32 × BitVec 32 :=
+  let l0 := (packedMasks >>> bitOff) &&& 1#32
+  let d0 := streamBits &&& (l0 * 3#32)
+  let s1 := streamBits >>> (l0.toNat * 2)
+  let l1 := (packedMasks >>> (bitOff + 4)) &&& 1#32
+  let d1 := d0 ||| ((s1 &&& (l1 * 3#32)) <<< 8)
+  let s2 := s1 >>> (l1.toNat * 2)
+  let l2 := (packedMasks >>> (bitOff + 8)) &&& 1#32
+  let d2 := d1 ||| ((s2 &&& (l2 * 3#32)) <<< 16)
+  let s3 := s2 >>> (l2.toNat * 2)
+  let l3 := (packedMasks >>> (bitOff + 12)) &&& 1#32
+  let d3 := d2 ||| ((s3 &&& (l3 * 3#32)) <<< 24)
+  let s4 := s3 >>> (l3.toNat * 2)
+  (d3, s4)
+
+private def deposit1BitFromLaneBits (b0 b1 b2 b3 : BitVec 32) (dstBitPos : Nat)
+    (streamBits : BitVec 32) : BitVec 32 × BitVec 32 :=
+  let d0 := (streamBits &&& b0) <<< dstBitPos
+  let s1 := streamBits >>> b0.toNat
+  let d1 := d0 ||| ((s1 &&& b1) <<< (dstBitPos + 8))
+  let s2 := s1 >>> b1.toNat
+  let d2 := d1 ||| ((s2 &&& b2) <<< (dstBitPos + 16))
+  let s3 := s2 >>> b2.toNat
+  let d3 := d2 ||| ((s3 &&& b3) <<< (dstBitPos + 24))
+  let s4 := s3 >>> b3.toNat
+  (d3, s4)
+
+private def deposit2BitFromLaneBits (b0 b1 b2 b3 : BitVec 32)
+    (streamBits : BitVec 32) : BitVec 32 × BitVec 32 :=
+  let d0 := streamBits &&& (b0 * 3#32)
+  let s1 := streamBits >>> (b0.toNat * 2)
+  let d1 := d0 ||| ((s1 &&& (b1 * 3#32)) <<< 8)
+  let s2 := s1 >>> (b1.toNat * 2)
+  let d2 := d1 ||| ((s2 &&& (b2 * 3#32)) <<< 16)
+  let s3 := s2 >>> (b2.toNat * 2)
+  let d3 := d2 ||| ((s3 &&& (b3 * 3#32)) <<< 24)
+  let s4 := s3 >>> (b3.toNat * 2)
+  (d3, s4)
+
+private theorem bv32_shr_and_1_eq_mask4 (s : BitVec 32) (k : Nat) (hk : k < 4) :
+    ((s &&& 0xF#32) >>> k) &&& 1#32 = (s >>> k) &&& 1#32 := by
+  apply BitVec.eq_of_getLsbD_eq; intro i _
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight]
+  by_cases hi : i = 0
+  · rw [hi]; simp only [Nat.add_zero]
+    have hBit : (0xF#32).getLsbD k = true := by
+      have : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 := by omega
+      rcases this with rfl | rfl | rfl | rfl <;> decide
+    simp [hBit]
+  · simp [hi]
+
+private theorem bv32_shr_and_3_eq_mask8 (s : BitVec 32) (k : Nat) (hk : k ≤ 6) :
+    ((s &&& 0xFF#32) >>> k) &&& 3#32 = (s >>> k) &&& 3#32 := by
+  apply BitVec.eq_of_getLsbD_eq; intro i _
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight]
+  by_cases hi : i < 2
+  · have hBit : (0xFF#32).getLsbD (k + i) = true := by
+      have : k + i = 0 ∨ k + i = 1 ∨ k + i = 2 ∨ k + i = 3 ∨
+             k + i = 4 ∨ k + i = 5 ∨ k + i = 6 ∨ k + i = 7 := by omega
+      rcases this with h | h | h | h | h | h | h | h <;> rw [h] <;> decide
+    simp [hBit]
+  · have hF : (3#32).getLsbD i = false := by
+      rw [BitVec.getLsbD_ofNat]; simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
+      have hPow : 3 < 2 ^ i := by
+        have h4 : 4 ≤ 2 ^ i := by
+          have := Nat.pow_le_pow_right (by decide : 1 ≤ 2) (show 2 ≤ i by omega)
+          simpa using this
+        omega
+      rw [Nat.div_eq_of_lt hPow]; simp
+    simp [hF]
+
+private theorem bv32_shiftRight_shiftRight (x : BitVec 32) (a b : Nat) :
+    (x >>> a) >>> b = x >>> (a + b) := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, Nat.div_div_eq_div_mul, Nat.pow_add]
+
+private theorem bv32_and_one_cases (x : BitVec 32) :
+    x &&& 1#32 = 0#32 ∨ x &&& 1#32 = 1#32 := by
+  have hLt : (x &&& 1#32).toNat < 2 := Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
+  have hC : (x &&& 1#32).toNat = 0 ∨ (x &&& 1#32).toNat = 1 := by omega
+  rcases hC with h0 | h1
+  · left; exact BitVec.eq_of_toNat_eq h0
+  · right; exact BitVec.eq_of_toNat_eq h1
+
+/-- **Theorem 12c (`deposit_four_nibble_strided_eq_pdep4_exact`):**
+    `Core Rule 13` formal verification of `deposit_four_1bit_nibble_strided` (for `dstBitPos ∈ {2, 3, 4}`)
+    and `deposit_four_2bit_nibble_strided` across ALL `packedMasks : BitVec 32`, `bitOff : Nat`, and
+    `streamWord : BitVec 32` (`0` LUTs, `0` `sorry`, `0` `native_decide`). -/
+theorem deposit_four_nibble_strided_eq_pdep4_exact :
+    (∀ (packedMasks streamWord : BitVec 32) (bitOff : Nat) (dstBitPos : Nat),
+      (dstBitPos = 2 ∨ dstBitPos = 3 ∨ dstBitPos = 4) →
+      let m := extractNibbleStridedMask4 packedMasks bitOff
+      let res := depositFour1BitNibbleStrided packedMasks bitOff dstBitPos streamWord
+      res.1 = (pdep4ToFourBytes m (streamWord &&& 0xF#32) <<< dstBitPos) ∧
+      res.2 = (streamWord >>> popcount4Nat m.toNat)) ∧
+    (∀ (packedMasks streamWord : BitVec 32) (bitOff : Nat),
+      let m := extractNibbleStridedMask4 packedMasks bitOff
+      let res := depositFour2BitNibbleStrided packedMasks bitOff streamWord
+      res.1 = sequentialLowPairFourBytes m.toNat (streamWord &&& 0xFF#32).toNat ∧
+      res.2 = (streamWord >>> (2 * popcount4Nat m.toNat))) := by
+  have h1Fin : ∀ (b0 b1 b2 b3 : Fin 2) (src4 : Fin 16) (dstIdx : Fin 3),
+      let v0 := BitVec.ofNat 32 b0.val; let v1 := BitVec.ofNat 32 b1.val
+      let v2 := BitVec.ofNat 32 b2.val; let v3 := BitVec.ofNat 32 b3.val
+      let m := v0 ||| (v1 <<< 1) ||| (v2 <<< 2) ||| (v3 <<< 3)
+      let dstBitPos := dstIdx.val + 2
+      (deposit1BitFromLaneBits v0 v1 v2 v3 dstBitPos (BitVec.ofNat 32 src4.val)).1 =
+        (pdep4ToFourBytes m (BitVec.ofNat 32 src4.val) <<< dstBitPos) ∧
+      v0.toNat + v1.toNat + v2.toNat + v3.toNat = popcount4Nat m.toNat := by
+    decide
+  have h2Nibs : ∀ (b0 b1 b2 b3 : Fin 2) (loNib hiNib : Fin 16),
+      let v0 := BitVec.ofNat 32 b0.val; let v1 := BitVec.ofNat 32 b1.val
+      let v2 := BitVec.ofNat 32 b2.val; let v3 := BitVec.ofNat 32 b3.val
+      let m := v0 ||| (v1 <<< 1) ||| (v2 <<< 2) ||| (v3 <<< 3)
+      let b8 := loNib.val + 16 * hiNib.val
+      (deposit2BitFromLaneBits v0 v1 v2 v3 (BitVec.ofNat 32 b8)).1 =
+        sequentialLowPairFourBytes m.toNat b8 ∧
+      v0.toNat * 2 + v1.toNat * 2 + v2.toNat * 2 + v3.toNat * 2 = 2 * popcount4Nat m.toNat := by
+    decide
+  have h1Mask : ∀ (v0 v1 v2 v3 : BitVec 32) (dstBitPos : Nat) (s : BitVec 32),
+      (v0 = 0#32 ∨ v0 = 1#32) → (v1 = 0#32 ∨ v1 = 1#32) →
+      (v2 = 0#32 ∨ v2 = 1#32) → (v3 = 0#32 ∨ v3 = 1#32) →
+      (deposit1BitFromLaneBits v0 v1 v2 v3 dstBitPos s).1 =
+        (deposit1BitFromLaneBits v0 v1 v2 v3 dstBitPos (s &&& 0xF#32)).1 := by
+    intro v0 v1 v2 v3 dstBitPos s h0 h1 h2 h3
+    rcases h0 with rfl | rfl <;> rcases h1 with rfl | rfl <;>
+    rcases h2 with rfl | rfl <;> rcases h3 with rfl | rfl <;>
+    · unfold deposit1BitFromLaneBits
+      simp only [show (0#32).toNat = 0 from rfl, show (1#32).toNat = 1 from rfl,
+                 BitVec.and_zero, bv32_shiftRight_shiftRight, BitVec.ushiftRight_zero]
+      try simp only [show (s &&& 0xF#32) &&& 1#32 = s &&& 1#32 from by
+                       simpa using bv32_shr_and_1_eq_mask4 s 0 (by decide),
+                     bv32_shr_and_1_eq_mask4 s 1 (by decide),
+                     bv32_shr_and_1_eq_mask4 s 2 (by decide),
+                     bv32_shr_and_1_eq_mask4 s 3 (by decide)]
+  have h2Mask : ∀ (v0 v1 v2 v3 s : BitVec 32),
+      (v0 = 0#32 ∨ v0 = 1#32) → (v1 = 0#32 ∨ v1 = 1#32) →
+      (v2 = 0#32 ∨ v2 = 1#32) → (v3 = 0#32 ∨ v3 = 1#32) →
+      (deposit2BitFromLaneBits v0 v1 v2 v3 s).1 =
+        (deposit2BitFromLaneBits v0 v1 v2 v3 (s &&& 0xFF#32)).1 := by
+    intro v0 v1 v2 v3 s h0 h1 h2 h3
+    rcases h0 with rfl | rfl <;> rcases h1 with rfl | rfl <;>
+    rcases h2 with rfl | rfl <;> rcases h3 with rfl | rfl <;>
+    · unfold deposit2BitFromLaneBits
+      simp only [show (0#32).toNat = 0 from rfl, show (1#32).toNat = 1 from rfl,
+                 Nat.zero_mul, Nat.one_mul, BitVec.zero_mul, BitVec.one_mul,
+                 BitVec.and_zero, bv32_shiftRight_shiftRight, BitVec.ushiftRight_zero]
+      try simp only [show (s &&& 0xFF#32) &&& 3#32 = s &&& 3#32 from by
+                       simpa using bv32_shr_and_3_eq_mask8 s 0 (by decide),
+                     bv32_shr_and_3_eq_mask8 s 2 (by decide),
+                     bv32_shr_and_3_eq_mask8 s 4 (by decide),
+                     bv32_shr_and_3_eq_mask8 s 6 (by decide)]
+  constructor
+  · intro packedMasks streamWord bitOff dstBitPos hDst
+    dsimp only [extractNibbleStridedMask4, depositFour1BitNibbleStrided]
+    have h0 := bv32_and_one_cases (packedMasks >>> bitOff)
+    have h1 := bv32_and_one_cases (packedMasks >>> (bitOff + 4))
+    have h2 := bv32_and_one_cases (packedMasks >>> (bitOff + 8))
+    have h3 := bv32_and_one_cases (packedMasks >>> (bitOff + 12))
+    generalize (packedMasks >>> bitOff) &&& 1#32 = v0 at h0 ⊢
+    generalize (packedMasks >>> (bitOff + 4)) &&& 1#32 = v1 at h1 ⊢
+    generalize (packedMasks >>> (bitOff + 8)) &&& 1#32 = v2 at h2 ⊢
+    generalize (packedMasks >>> (bitOff + 12)) &&& 1#32 = v3 at h3 ⊢
+    have hS4 : ((((streamWord >>> v0.toNat) >>> v1.toNat) >>> v2.toNat) >>> v3.toNat) =
+        streamWord >>> (v0.toNat + v1.toNat + v2.toNat + v3.toNat) := by
+      rw [bv32_shiftRight_shiftRight, bv32_shiftRight_shiftRight, bv32_shiftRight_shiftRight]
+      congr 1; omega
+    have hLt16 : (streamWord &&& 0xF#32).toNat < 16 := Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
+    have hDIdx : dstBitPos - 2 < 3 ∧ (dstBitPos - 2) + 2 = dstBitPos := by omega
+    have hEq1 := h1Mask v0 v1 v2 v3 dstBitPos streamWord h0 h1 h2 h3
+    change (deposit1BitFromLaneBits v0 v1 v2 v3 dstBitPos streamWord).1 = _ ∧ _
+    rw [hEq1]
+    have hEqS : BitVec.ofNat 32 (streamWord &&& 0xF#32).toNat = streamWord &&& 0xF#32 := by
+      rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    have hB0 : v0.toNat < 2 := by rcases h0 with rfl | rfl <;> decide
+    have hB1 : v1.toNat < 2 := by rcases h1 with rfl | rfl <;> decide
+    have hB2 : v2.toNat < 2 := by rcases h2 with rfl | rfl <;> decide
+    have hB3 : v3.toNat < 2 := by rcases h3 with rfl | rfl <;> decide
+    have hF := h1Fin ⟨v0.toNat, hB0⟩ ⟨v1.toNat, hB1⟩ ⟨v2.toNat, hB2⟩ ⟨v3.toNat, hB3⟩
+                     ⟨(streamWord &&& 0xF#32).toNat, hLt16⟩ ⟨dstBitPos - 2, hDIdx.1⟩
+    dsimp only [] at hF
+    rw [BitVec.ofNat_toNat, BitVec.setWidth_eq, BitVec.ofNat_toNat, BitVec.setWidth_eq,
+        BitVec.ofNat_toNat, BitVec.setWidth_eq, BitVec.ofNat_toNat, BitVec.setWidth_eq,
+        hEqS, hDIdx.2] at hF
+    exact ⟨hF.1, by rw [hS4, hF.2]⟩
+  · intro packedMasks streamWord bitOff
+    dsimp only [extractNibbleStridedMask4, depositFour2BitNibbleStrided]
+    have h0 := bv32_and_one_cases (packedMasks >>> bitOff)
+    have h1 := bv32_and_one_cases (packedMasks >>> (bitOff + 4))
+    have h2 := bv32_and_one_cases (packedMasks >>> (bitOff + 8))
+    have h3 := bv32_and_one_cases (packedMasks >>> (bitOff + 12))
+    generalize (packedMasks >>> bitOff) &&& 1#32 = v0 at h0 ⊢
+    generalize (packedMasks >>> (bitOff + 4)) &&& 1#32 = v1 at h1 ⊢
+    generalize (packedMasks >>> (bitOff + 8)) &&& 1#32 = v2 at h2 ⊢
+    generalize (packedMasks >>> (bitOff + 12)) &&& 1#32 = v3 at h3 ⊢
+    have hS4 : ((((streamWord >>> (v0.toNat * 2)) >>> (v1.toNat * 2)) >>> (v2.toNat * 2)) >>> (v3.toNat * 2)) =
+        streamWord >>> (v0.toNat * 2 + v1.toNat * 2 + v2.toNat * 2 + v3.toNat * 2) := by
+      rw [bv32_shiftRight_shiftRight, bv32_shiftRight_shiftRight, bv32_shiftRight_shiftRight]
+      congr 1; omega
+    have hLt256 : (streamWord &&& 0xFF#32).toNat < 256 := Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
+    have hEq2 := h2Mask v0 v1 v2 v3 streamWord h0 h1 h2 h3
+    change (deposit2BitFromLaneBits v0 v1 v2 v3 streamWord).1 = _ ∧ _
+    rw [hEq2]
+    have hEqS : BitVec.ofNat 32 (streamWord &&& 0xFF#32).toNat = streamWord &&& 0xFF#32 := by
+      rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    have hB0 : v0.toNat < 2 := by rcases h0 with rfl | rfl <;> decide
+    have hB1 : v1.toNat < 2 := by rcases h1 with rfl | rfl <;> decide
+    have hB2 : v2.toNat < 2 := by rcases h2 with rfl | rfl <;> decide
+    have hB3 : v3.toNat < 2 := by rcases h3 with rfl | rfl <;> decide
+    have hF := h2Nibs ⟨v0.toNat, hB0⟩ ⟨v1.toNat, hB1⟩ ⟨v2.toNat, hB2⟩ ⟨v3.toNat, hB3⟩
+                      ⟨(streamWord &&& 0xFF#32).toNat % 16, by omega⟩
+                      ⟨(streamWord &&& 0xFF#32).toNat / 16, by omega⟩
+    dsimp only [] at hF
+    rw [show (streamWord &&& 0xFF#32).toNat % 16 + 16 * ((streamWord &&& 0xFF#32).toNat / 16) =
+          (streamWord &&& 0xFF#32).toNat by omega] at hF
+    rw [BitVec.ofNat_toNat, BitVec.setWidth_eq, BitVec.ofNat_toNat, BitVec.setWidth_eq,
+        BitVec.ofNat_toNat, BitVec.setWidth_eq, BitVec.ofNat_toNat, BitVec.setWidth_eq,
+        hEqS] at hF
+    exact ⟨hF.1, by rw [hS4, hF.2]⟩
+
 end BitLock.NextGenSubtractiveSevenOctaveSpec

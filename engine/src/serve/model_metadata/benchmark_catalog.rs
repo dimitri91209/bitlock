@@ -221,7 +221,8 @@ fn format_rec_reason(
     format_label: &str,
     model: &str,
     bitlock_x100: Option<u64>,
-    vk_native_x100: Option<u64>,
+    hf_graph_x100: Option<u64>,
+    hf_eager_x100: Option<u64>,
     shrink_bps: u32,
     verify_tokens: u64,
     bench_tokens: u64,
@@ -237,12 +238,19 @@ fn format_rec_reason(
     }
     let mut parts: Vec<String> = Vec::new();
     if let Some(bl) = bitlock_x100 {
-        if let Some(vk) = vk_native_x100.filter(|&v| v > 0) {
-            let ratio_x100 = ((bl as u128) * 100 + (vk as u128) / 2) / (vk as u128);
+        // Rule #1: report headline speedup strictly against native HF/PyTorch (`hf_graph` or
+        // `hf_eager`), never against pure-integer unquantized Vulkan (`vk_native`).
+        let hf_baseline = hf_graph_x100
+            .filter(|&v| v > 0)
+            .map(|v| (v, "HF Graph"))
+            .or_else(|| hf_eager_x100.filter(|&v| v > 0).map(|v| (v, "HF Eager")));
+        if let Some((hf_x100, hf_label)) = hf_baseline {
+            let ratio_x100 = ((bl as u128) * 100 + (hf_x100 as u128) / 2) / (hf_x100 as u128);
             parts.push(format!(
-                "{} tok/s ({}x vs VK Native)",
+                "{} tok/s ({}x vs {})",
                 format_x100(bl),
-                format_x100(ratio_x100 as u64)
+                format_x100(ratio_x100 as u64),
+                hf_label
             ));
         } else {
             parts.push(format!("{} tok/s", format_x100(bl)));
@@ -360,6 +368,28 @@ pub fn parse_canonical_benchmark_json(
         if bl_x100 == 0 || bl_x100 <= vk_x100 {
             continue;
         }
+        // Require beating native HF/PyTorch whenever an HF baseline is available (`N/A` HF
+        // formats such as `gptq_int4`/`nvfp4` remain eligible when verified/0-flip/shrinking).
+        let detail_obj = obj.get("detail").and_then(Value::as_object);
+        let beats_hf_graph = detail_obj
+            .and_then(|d| d.get("beats_hf_graph"))
+            .and_then(Value::as_bool);
+        let beats_hf_eager = detail_obj
+            .and_then(|d| d.get("beats_hf_eager"))
+            .and_then(Value::as_bool);
+        if beats_hf_graph == Some(false) || beats_hf_eager == Some(false) {
+            continue;
+        }
+        if let Some(hf_g) = hf_graph_x100.filter(|&v| v > 0) {
+            if bl_x100 <= hf_g {
+                continue;
+            }
+        }
+        if let Some(hf_e) = hf_eager_x100.filter(|&v| v > 0) {
+            if bl_x100 <= hf_e {
+                continue;
+            }
+        }
 
         let row_ts = obj
             .get("timestamp")
@@ -398,7 +428,8 @@ pub fn parse_canonical_benchmark_json(
             &format_label,
             &model,
             bitlock_x100,
-            vk_native_x100,
+            hf_graph_x100,
+            hf_eager_x100,
             shrink_bps,
             verify_tokens,
             bench_tokens,

@@ -4,11 +4,11 @@
 //! (`engine/src/next_gen_runtime/subtractive_seven_octave/draft_dispatch.rs`).
 //!
 //! Consolidates workgroup sizing and `Layout B` Draft GEMV pipeline selection across:
-//! - `Wave32 + has_int_dot`: `gemv_bf16_draft_subtractive_seven_octave` (Mode-0 aligned) and
-//!   `gemv_bf16_draft_subtractive_seven_octave_multimode_ragged` (multimode/ragged).
-//! - Universal Vulkan `1.3+` (`SG in {8, 16, 64}` or `!has_int_dot`): subgroup-agnostic
-//!   `gemv_bf16_draft_subtractive_seven_octave_sdot` (`Tier B`) and
-//!   `gemv_bf16_draft_subtractive_seven_octave_swar` (`Tier C` Core-1.3 SWAR).
+//! - Tier B (`has_int_dot`, universal `SG in {8, 16, 32, 64}` via `SpecId 3`):
+//!   `gemv_bf16_draft_subtractive_seven_octave_mode0_aligned_sdot` (Mode-0 aligned) and
+//!   `gemv_bf16_draft_subtractive_seven_octave_multimode_ragged_sdot` (multimode/ragged).
+//! - Tier C (`!has_int_dot`, universal `SG in {8, 16, 32, 64}`):
+//!   `gemv_bf16_draft_subtractive_seven_octave_core13` (Core-1.3 ALU).
 //! Shared by standalone projections and concurrent sibling groups (`Core Rules 2 & 16`).
 //!
 //! Used by: `crate::next_gen_runtime::{dispatch_matrix, subtractive_seven_octave}`.
@@ -28,11 +28,11 @@ use crate::next_gen_runtime::dispatch_matrix::{
     STAGE_A_TRANSPOSED_XT_STRIDE_WORDS, STAGE_A_XT_RAW_STRIDE_WORDS,
 };
 
-/// Compact BF16 Draft Stage-A (`act_preslice_bf16_draft.comp`) `B0_HI` stride (`16 u32 = 64 B`,
+/// Compact BF16 Draft Stage-A (`stage_a_bf16_activation_preslice_draft_core13.comp`) `B0_HI` stride (`16 u32 = 64 B`,
 /// 100% cache-line aligned for `s_buffer_load_b512`; `block_max_exp` sits at `pc.act_b1_or_rem_u32`).
 const SUBTRACTIVE_DRAFT_B0_HI_STRIDE_WORDS: u32 = 16;
-/// Distinct `StageACacheKey.act_layout_mode` tag for `act_preslice_bf16_draft` so cached Draft
-/// slices never alias legacy `act_preslice_bf16` (`0`) or Verify `act_preslice_subtractive_seven_octave` (`1..2`).
+/// Distinct `StageACacheKey.act_layout_mode` tag for `stage_a_bf16_activation_preslice_draft_core13` so cached Draft
+/// slices never alias legacy `stage_a_bf16_funnel_activation_preslice_core13` (`0`) or Verify `stage_a_bf16_activation_preslice_subtractive_seven_octave_core13` (`1..2`).
 const ACT_LAYOUT_MODE_COMPACT_BF16_DRAFT: u32 = 4;
 use crate::next_gen_runtime::splitk_planner::{SplitKPlan, SPLITK_TILE_STREAM_R_WG};
 use crate::next_gen_runtime::subtractive_seven_octave::{
@@ -53,15 +53,13 @@ fn select_subtractive_draft_shader(
 ) -> &'static str {
     let has_int_dot = ctx_has_int_dot(ctx);
     if buf1_header.is_fp16_subtractive_four_octave() {
-        return if ctx.base_spec.subgroup_size == 32 && has_int_dot {
-            "gemv_fp16_draft_subtractive_four_octave"
-        } else if has_int_dot {
+        return if has_int_dot {
             "gemv_fp16_draft_subtractive_four_octave_sdot"
         } else {
-            "gemv_fp16_draft_subtractive_four_octave_swar"
+            "gemv_fp16_draft_subtractive_four_octave_core13"
         };
     }
-    if ctx.base_spec.subgroup_size == 32 && has_int_dot {
+    if has_int_dot {
         let is_split_k = (sub_pc.flags & PC_FLAG_IS_SPLIT_K_PASS1) != 0;
         let use_multimode_ragged = buf1_header.has_non_primary_modes()
             || buf1_header.has_ragged_zero_pad()
@@ -74,14 +72,12 @@ fn select_subtractive_draft_shader(
             || (sub_pc.num_blk64 & 1) != 0
             || (is_split_k && (sub_pc.split_k_tiles_per_slice & 1) != 0);
         if use_multimode_ragged {
-            "gemv_bf16_draft_subtractive_seven_octave_multimode_ragged"
+            "gemv_bf16_draft_subtractive_seven_octave_multimode_ragged_sdot"
         } else {
-            "gemv_bf16_draft_subtractive_seven_octave"
+            "gemv_bf16_draft_subtractive_seven_octave_mode0_aligned_sdot"
         }
-    } else if has_int_dot {
-        "gemv_bf16_draft_subtractive_seven_octave_sdot"
     } else {
-        "gemv_bf16_draft_subtractive_seven_octave_swar"
+        "gemv_bf16_draft_subtractive_seven_octave_core13"
     }
 }
 
@@ -96,6 +92,36 @@ pub(crate) fn is_subtractive_seven_octave_draft_eligible(
     is_mode_a_draft && is_subtractive_seven_octave_tier_bc_eligible(ctx, weight)
 }
 
+/// Pure-integer workgroup size selector (`128` or `256`) for `SubtractiveSevenOctave` Draft GEMV
+/// parameterized by `num_compute_units` (`grid_m <= num_compute_units * 4`, preserving `<= 256` at `64` CUs).
+///
+/// Used by: `select_subtractive_draft_wg` and unit tests.
+/// Calls: Pure integer arithmetic only.
+#[inline]
+pub(crate) fn select_subtractive_draft_wg_for_cus(
+    orig_m: u32,
+    orig_k: u32,
+    tiles_per_slice: u32,
+    num_compute_units: u32,
+) -> u32 {
+    // Use `lx = 128` (`4` waves/WG, `1` WG barrier) for large-M projections (`grid_m > 4 * CUs`)
+    // and for short-K projections (`orig_k < 4096`, e.g. `K = 2048` = 16 superblocks) once
+    // `grid_m >= 2 * CUs` already provides >= 8 waves/CU (giving 4 superblocks/wave instead of 2).
+    // Use `lx = 256` (`8` waves/WG) for small-M or deep-K (`orig_k >= 4096`) projections.
+    let grid_m = orig_m.div_ceil(16);
+    let cu_count = num_compute_units.max(1);
+    let wg_threshold = cu_count.saturating_mul(4);
+    let enough_wgs_for_128 = grid_m >= cu_count.saturating_mul(2);
+    if grid_m <= wg_threshold
+        && tiles_per_slice >= 16
+        && (orig_k >= 4096 || orig_m <= 512 || (tiles_per_slice >= 32 && !enough_wgs_for_128))
+    {
+        256
+    } else {
+        128
+    }
+}
+
 /// Select workgroup size (`64`, `128`, or `256`, clamped to device capabilities and
 /// `ctx.base_spec.local_size_x`) for `SubtractiveSevenOctave` Draft GEMV.
 #[inline]
@@ -105,28 +131,19 @@ pub(crate) fn select_subtractive_draft_wg(
     orig_k: u32,
     tiles_per_slice: u32,
 ) -> u32 {
-    // On RDNA 4 (`16` WGs/WGP = `8` WGs/CU hardware cap), `lx = 64` (`2` waves/WG) caps occupancy
-    // at `16` waves/CU (50%), hurting both `gate_up` and `lm_head`. Use `lx = 128` (`4` waves/WG ->
-    // `32` waves/CU = 100% full occupancy + `1` static barrier + 2x longer per-wave Ping-Pong loop
-    // vs `lx = 256`) for all large-M projections (`grid_m > 256`, e.g. TinyLlama & Qwen3-8B
-    // `gate_up` and `lm_head`), and `lx = 256` (`8` waves/WG) for small/medium-M projections
-    // (`grid_m <= 256`, e.g. `qkv`/`o_proj`/`down_proj`) to fill all CUs without Split-K.
-    let grid_m = orig_m.div_ceil(16);
-    let requested = if grid_m <= 256
-        && tiles_per_slice >= 16
-        && (orig_k >= 4096 || orig_m <= 512 || tiles_per_slice >= 32)
-    {
-        256
-    } else {
-        128
-    };
+    let requested = select_subtractive_draft_wg_for_cus(
+        orig_m,
+        orig_k,
+        tiles_per_slice,
+        ctx.estimated_compute_units(),
+    );
     clamp_subtractive_wg_size(ctx, requested)
 }
 
 /// Dispatch `Layout B` Mode-A Draft GEMV using dedicated `SubtractiveSevenOctavePushConstants`
 /// (`Buffer 1` only; `Buffer 2` bound as dummy; `1` workgroup = `1` row-tile across `num_subgroups`
 /// waves splitting `K`):
-/// - `Wave32 + has_int_dot`: `gemv_bf16_draft_subtractive_seven_octave[_multimode_ragged]`.
+/// - `Wave32 + has_int_dot`: `gemv_bf16_draft_subtractive_seven_octave_mode0_aligned_sdot[_multimode_ragged]`.
 /// - Otherwise (`SG in {8, 16, 64}` or `!has_int_dot`): `gemv_bf16_draft_subtractive_seven_octave_{sdot,swar}`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_subtractive_seven_octave_draft_gemv(
@@ -141,13 +158,23 @@ pub(crate) fn record_subtractive_seven_octave_draft_gemv(
     grid_x: u32,
     token_count: u32,
 ) -> Result<(), String> {
-    // On `FP16` Draft when total launched WGs (`grid_x * split_k_slices >= 192`, e.g. `qkv`,
-    // `up`, `down` with `slices=8`, and `lm_head`), `wg = 64` (`2` waves/WG) still fills
-    // `>= 384..1024+` waves across 64 CUs while doubling per-wave Ping-Pong loop length
-    // (`4..8` tiles/wave instead of `2..4`) and halving LDS reduction overhead!
+    // On `FP16` (`FormatId 11`) Draft (`Pre-Sched VGPRs ~40`, `2` KB LDS):
+    // - For huge-M projections (`total_wgs >= 8 * CUs`, e.g. `lm_head` `[50304, 1024]` at `3,144`
+    //   WGs), `wg = 64` (`2` waves/WG) already saturates every CU while quadrupling per-wave loop
+    //   length (`8` tiles/wave) and minimizing LDS reduction overhead.
+    // - For trunk projections (`total_wgs < 8 * CUs`, e.g. `qkv`, `up`, `o_proj`, `down_proj`) with
+    //   `split_k_tiles_per_slice >= 16`, `wg = 256` (`8` waves/WG) maximizes CU occupancy (`Core Rule 16`).
+    // - For shorter Split-K slices (`8 <= tiles < 16` with `total_wgs >= 3 * CUs`), `wg = 64`
+    //   (`2` waves/WG) preserves `>= 4` tiles/wave.
+    let num_cus = ctx.estimated_compute_units().max(1);
     let total_wgs = grid_x.saturating_mul(push_constants.split_k_slices.max(1));
     let wg_size = if buf1_header.is_fp16_subtractive_four_octave()
-        && total_wgs >= 192
+        && total_wgs < num_cus.saturating_mul(8)
+        && push_constants.split_k_tiles_per_slice >= 16
+    {
+        clamp_subtractive_wg_size(ctx, 256)
+    } else if buf1_header.is_fp16_subtractive_four_octave()
+        && total_wgs >= num_cus.saturating_mul(3)
         && push_constants.split_k_tiles_per_slice >= 8
     {
         clamp_subtractive_wg_size(ctx, 64)
@@ -200,11 +227,11 @@ fn dispatch_subtractive_seven_octave_moe_3d_draft_kernel(
 ) -> Result<(), String> {
     let num_blk64 = b1.orig_k.div_ceil(64).max(1);
     let grid_x = b1.orig_m.div_ceil(16).max(1);
+    let num_cus = ctx.estimated_compute_units().max(1);
     let total_wgs = grid_x.saturating_mul(n_assignments);
-    // 4 waves/WG (`lx = 128`, 1 barrier in reduction) saturates all CUs on standard MoE
-    // (e.g. OLMoE `64*8 = 512` WGs on gate/up, `128*8 = 1024` WGs on down); small-M/low-top_k
-    // MoE boosts to `lx = 256`.
-    let requested_wg = if total_wgs < 256 && num_blk64 >= 32 {
+    // Higher waves/WG (`lx = 256` when `num_blk64 >= 16` and `total_wgs <= 16 * CUs`) maximizes
+    // per-WG K-parallelism and L1 activation-line reuse (`lx = 64` regresses OLMoE by -6.7 tok/s).
+    let requested_wg = if total_wgs <= num_cus.saturating_mul(16) && num_blk64 >= 16 {
         256
     } else {
         128
@@ -240,8 +267,8 @@ fn dispatch_subtractive_seven_octave_moe_3d_draft_kernel(
 }
 
 /// Record a standalone `FormatId::Bf16SubtractiveSevenOctave` `3D [E, M, K]` MoE Mode-A Draft
-/// projection (`Buffer 1`-only, compact `act_preslice_bf16_draft` Stage A cached across router
-/// prefetch, direct-route over `aux_routing_buf`, `0` `moe_group_routes_bf16`, `0` `Pass 1B`, `0` `Pass 2`).
+/// projection (`Buffer 1`-only, compact `stage_a_bf16_activation_preslice_draft_core13` Stage A cached across router
+/// prefetch, direct-route over `aux_routing_buf`, `0` `moe_bf16_group_routes_core13`, `0` `Pass 1B`, `0` `Pass 2`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_subtractive_seven_octave_moe_3d_draft(
     ctx: &NextGenVulkanContext,
@@ -316,7 +343,7 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_draft(
 }
 
 /// Record `{gate_slab, up_slab}` `FormatId::Bf16SubtractiveSevenOctave` `3D [E, M, K]` MoE
-/// Mode-A Draft sibling projections concurrently sharing 1 compact `act_preslice_bf16_draft`
+/// Mode-A Draft sibling projections concurrently sharing 1 compact `stage_a_bf16_activation_preslice_draft_core13`
 /// pass (reusing router-overlapped prefetch whenever `column_shift` matches) + 1 trailing barrier.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_subtractive_seven_octave_moe_3d_draft_pair(
@@ -448,7 +475,7 @@ pub(crate) fn record_subtractive_seven_octave_moe_3d_draft_pair(
     }
 }
 
-/// Return true when `weight` and `ctx` use the dedicated compact `act_preslice_bf16_draft`
+/// Return true when `weight` and `ctx` use the dedicated compact `stage_a_bf16_activation_preslice_draft_core13`
 /// Stage-A layout (`16 u32` 64B-aligned Even/Odd `B0_HI` + `1 u32` `block_max_exp` at
 /// `pc.act_b1_or_rem_u32`) across all `FormatId 10` Draft GEMV tiers (`Wave32`, `multimode_ragged`,
 /// `Tier B` `_sdot`, `Tier C` `_swar`; `Core Rules 2 & 16`).
@@ -467,7 +494,7 @@ pub(crate) fn use_compact_bf16_draft_stage_a(
         && is_subtractive_seven_octave_draft_eligible(ctx, weight, true)
 }
 
-/// Dispatch `act_preslice_bf16_draft` (0-barrier on `SG >= 32`, 68 B/blk64) into `sliced_act_out`
+/// Dispatch `stage_a_bf16_activation_preslice_draft_core13` (0-barrier on `SG >= 32`, 68 B/blk64) into `sliced_act_out`
 /// without a trailing barrier, returning `exp_offset_u32` (`pc.act_b1_or_rem_u32`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_bf16_draft_stage_a_no_barrier(
@@ -481,7 +508,7 @@ pub(crate) fn dispatch_bf16_draft_stage_a_no_barrier(
 ) -> Result<u32, String> {
     let wg_size = clamp_subtractive_wg_size(ctx, 64);
     let pipe = ctx.load_pipeline(
-        "act_preslice_bf16_draft",
+        "stage_a_bf16_activation_preslice_draft_core13",
         NextGenLayoutKind::LayoutA,
         Some(wg_size),
     )?;
@@ -512,7 +539,7 @@ pub(crate) fn dispatch_bf16_draft_stage_a_no_barrier(
     Ok(exp_offset_u32)
 }
 
-/// Cached Stage-A `act_preslice_bf16_draft` dispatch into `scratch.sliced_act_buf`, deduplicating
+/// Cached Stage-A `stage_a_bf16_activation_preslice_draft_core13` dispatch into `scratch.sliced_act_buf`, deduplicating
 /// across shared-input siblings and router-overlapped 3D MoE prefetch (`0` redundant dispatches).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_bf16_draft_stage_a_cached(
@@ -534,7 +561,6 @@ pub(crate) fn record_bf16_draft_stage_a_cached(
         k,
         with_funnel_norms: false,
         is_karatsuba: false,
-        is_bitnest1r: false,
         is_subtractive_seven_octave: true,
         act_layout_mode: ACT_LAYOUT_MODE_COMPACT_BF16_DRAFT,
         group_k_blocks: 1,
@@ -575,8 +601,9 @@ pub(crate) fn record_bf16_draft_stage_a_cached(
 }
 
 /// Return true when `weight` and `ctx` can consume raw packed `FP16` activations directly inside
-/// `gemv_fp16_draft_subtractive_four_octave.comp` (`ACT_LAYOUT_MODE_RAW_FP16_DRAFT = 3`,
-/// eliminating the separate `act_preslice_fp16_draft` dispatch + barrier completely).
+/// `gemv_fp16_draft_subtractive_four_octave_sdot.comp` (`SPEC_SG_SIZE == 32u` fast path,
+/// `ACT_LAYOUT_MODE_RAW_FP16_DRAFT = 3`, eliminating the separate
+/// `stage_a_fp16_activation_preslice_draft_core13` dispatch + barrier completely).
 #[inline]
 pub(crate) fn can_use_inline_raw_fp16_draft(
     ctx: &NextGenVulkanContext,
@@ -584,7 +611,6 @@ pub(crate) fn can_use_inline_raw_fp16_draft(
     act_dtype: NextGenDtype,
 ) -> bool {
     act_dtype == NextGenDtype::Fp16
-        && ctx.base_spec.subgroup_size == 32
         && ctx_has_int_dot(ctx)
         && weight.column_shift_buf.is_none()
         && weight
@@ -606,7 +632,7 @@ pub(crate) fn draft_stage_a_slice_bytes(k: u32, min_align: usize) -> usize {
     (raw + align - 1) & !(align - 1)
 }
 
-/// Dispatch `act_preslice_fp16_draft` / `act_preslice_bf16_draft` for `N == 1` into a caller-supplied
+/// Dispatch `stage_a_fp16_activation_preslice_draft_core13` / `stage_a_bf16_activation_preslice_draft_core13` for `N == 1` into a caller-supplied
 /// slice of `scratch.sliced_act_buf` with `0` trailing barrier, returning `(b1_off, xt_off)`.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_draft_stage_a_slice_no_barrier(
@@ -631,7 +657,7 @@ fn dispatch_draft_stage_a_slice_no_barrier(
         )?;
         return Ok((exp_off, 0u32));
     }
-    let pipe = ctx.load_pipeline("act_preslice_fp16_draft", NextGenLayoutKind::LayoutA, Some(64))?;
+    let pipe = ctx.load_pipeline("stage_a_fp16_activation_preslice_draft_core13", NextGenLayoutKind::LayoutA, Some(64))?;
     let num_blk64 = k.div_ceil(64).max(1);
     let b1_off = num_blk64.saturating_mul(STAGE_A_B0_STRIDE_WORDS);
     let xt_off = num_blk64.saturating_mul(STAGE_A_B0_STRIDE_WORDS + STAGE_A_B1_STRIDE_WORDS);
@@ -810,7 +836,7 @@ pub(crate) fn record_subtractive_draft_independent_pair(
 /// `GPTNeoX` parallel-residual Mode-A Draft:
 ///   1. `down_proj` Stage-A (concurrent with caller's GQA) -> Barrier
 ///   2. `down_proj` Draft GEMV (+ Split-K) + `o_proj` Stage-A -> Barrier
-///   3. `down_proj` `splitk_reduce_sticky_i64` (if Split-K active) + `o_proj` Draft GEMV -> Barrier
+///   3. `down_proj` `epilogue_bf16_splitk_reduce_sticky_i64_core13` (if Split-K active) + `o_proj` Draft GEMV -> Barrier
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_subtractive_draft_down_and_o_overlap(
     ctx: &NextGenVulkanContext,
@@ -834,12 +860,19 @@ pub(crate) fn record_subtractive_draft_down_and_o_overlap(
     let gk_down = resolve_effective_group_k_blocks(b_down.group_k_blocks(), k_blk_down);
     let gk_o = resolve_effective_group_k_blocks(b_o.group_k_blocks(), k_blk_o);
 
-    // Plan Split-K for `down_proj` identically to `record_linear_with_dtype`.
-    let splitk_down = if b_down.orig_m >= 1024 && k_blk_down <= 32 {
+    // Plan Split-K for `down_proj`. On `FP16` (`FormatId 11`), whenever `grid_m >= num_cus`
+    // (e.g. Pythia `down_proj` `[1024, 4096]`, `grid_m = 64 >= 64` CUs), `slices = 1` with
+    // `wg = 256` (`8` waves/CU, `8` tiles/wave) eliminates Split-K partial writes, the
+    // `epilogue_bf16_splitk_reduce_sticky_i64_core13` dispatch, and contention with `o_proj`.
+    let down_grid_m = b_down.orig_m.div_ceil(SPLITK_TILE_STREAM_R_WG).max(1);
+    let num_cus = ctx.estimated_compute_units().max(1);
+    let splitk_down = if (b_down.orig_m >= 1024 && k_blk_down <= 32)
+        || (b_down.is_fp16_subtractive_four_octave() && down_grid_m >= num_cus)
+    {
         SplitKPlan {
             slices: 1,
             tiles_per_slice: k_blk_down,
-            grid_m: b_down.orig_m.div_ceil(SPLITK_TILE_STREAM_R_WG).max(1),
+            grid_m: down_grid_m,
             scratch_bytes: 0,
         }
     } else {
@@ -885,7 +918,7 @@ pub(crate) fn record_subtractive_draft_down_and_o_overlap(
 
     // Fast 2-barrier inline raw-activation path (FP16 FormatId 11):
     //   1. `down_proj` Draft GEMV runs 100% concurrently with caller's `gqa_causal_attention_no_barrier` -> Barrier
-    //   2. `down_proj` `splitk_reduce_sticky_i64` (if active) + `o_proj` Draft GEMV -> Barrier
+    //   2. `down_proj` `epilogue_bf16_splitk_reduce_sticky_i64_core13` (if active) + `o_proj` Draft GEMV -> Barrier
     let use_inline_fp16_pair = can_use_inline_raw_fp16_draft(ctx, down_w, act_dtype)
         && can_use_inline_raw_fp16_draft(ctx, o_w, act_dtype);
     if use_inline_fp16_pair {
@@ -927,7 +960,7 @@ pub(crate) fn record_subtractive_draft_down_and_o_overlap(
 
         if splitk_down.is_active() {
             let red_pipe =
-                ctx.load_pipeline("splitk_reduce_sticky_i64", NextGenLayoutKind::LayoutC, None)?;
+                ctx.load_pipeline("epilogue_bf16_splitk_reduce_sticky_i64_core13", NextGenLayoutKind::LayoutC, None)?;
             let red_bindings = [
                 BufferBinding::whole(&scratch.splitk_partials_buf),
                 down_bias.unwrap_or_else(|| ctx.dummy_binding()),
@@ -1035,7 +1068,7 @@ pub(crate) fn record_subtractive_draft_down_and_o_overlap(
     // Phase 3: `down_proj` Split-K reduction (if active) overlaps with `o_proj` Draft GEMV.
     if splitk_down.is_active() {
         let red_pipe =
-            ctx.load_pipeline("splitk_reduce_sticky_i64", NextGenLayoutKind::LayoutC, None)?;
+            ctx.load_pipeline("epilogue_bf16_splitk_reduce_sticky_i64_core13", NextGenLayoutKind::LayoutC, None)?;
         let red_bindings = [
             BufferBinding::whole(&scratch.splitk_partials_buf),
             down_bias.unwrap_or_else(|| ctx.dummy_binding()),
@@ -1322,7 +1355,7 @@ mod tests {
             }
 
             // 3. Verify Wave32 fast/multimode at `lx = 64` AND Tier B (`_sdot`) / Tier C (`_swar`)
-            //    at `lx = 64` & `128` all match bit-exact using the compact `act_preslice_bf16_draft` slice.
+            //    at `lx = 64` & `128` all match bit-exact using the compact `stage_a_bf16_activation_preslice_draft_core13` slice.
             let up_b1 = up_slab.buf1_header.as_ref().unwrap();
             let num_blk64 = up_b1.orig_k.div_ceil(64).max(1);
             let grid_x = up_b1.orig_m.div_ceil(16).max(1);
@@ -1360,8 +1393,8 @@ mod tests {
                 (primary_shader, 64u32),
                 ("gemv_bf16_draft_subtractive_seven_octave_sdot", 64u32),
                 ("gemv_bf16_draft_subtractive_seven_octave_sdot", 128u32),
-                ("gemv_bf16_draft_subtractive_seven_octave_swar", 64u32),
-                ("gemv_bf16_draft_subtractive_seven_octave_swar", 128u32),
+                ("gemv_bf16_draft_subtractive_seven_octave_core13", 64u32),
+                ("gemv_bf16_draft_subtractive_seven_octave_core13", 128u32),
             ] {
                 let tier_out_dev = ctx
                     .allocator
@@ -1400,5 +1433,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_select_subtractive_draft_wg_scales_with_compute_units() {
+        // M = 2048 -> grid_m = 128, K = 4096, tiles_per_slice = 64:
+        // - 16 CUs: threshold = 64 (grid_m 128 > 64 -> lx = 128)
+        // - 64 CUs: threshold = 256 (grid_m 128 <= 256 -> lx = 256)
+        // - 128 CUs: threshold = 512 (grid_m 128 <= 512 -> lx = 256)
+        assert_eq!(select_subtractive_draft_wg_for_cus(2048, 4096, 64, 16), 128);
+        assert_eq!(select_subtractive_draft_wg_for_cus(2048, 4096, 64, 64), 256);
+        assert_eq!(select_subtractive_draft_wg_for_cus(2048, 4096, 64, 128), 256);
+
+        // M = 6144 -> grid_m = 384, K = 4096, tiles_per_slice = 64:
+        // - 64 CUs: threshold = 256 (grid_m 384 > 256 -> lx = 128)
+        // - 128 CUs: threshold = 512 (grid_m 384 <= 512 -> lx = 256)
+        assert_eq!(select_subtractive_draft_wg_for_cus(6144, 4096, 64, 64), 128);
+        assert_eq!(select_subtractive_draft_wg_for_cus(6144, 4096, 64, 128), 256);
+
+        // Short-K (K = 2048, tiles_per_slice = 32, M = 2048 -> grid_m = 128):
+        // - 64 CUs: grid_m 128 >= 2 * 64 -> lx = 128 (4 superblocks/wave, 1 WG barrier)
+        // - 128 CUs: grid_m 128 < 2 * 128 -> lx = 256 (higher CU saturation)
+        assert_eq!(select_subtractive_draft_wg_for_cus(2048, 2048, 32, 64), 128);
+        assert_eq!(select_subtractive_draft_wg_for_cus(2048, 2048, 32, 128), 256);
     }
 }

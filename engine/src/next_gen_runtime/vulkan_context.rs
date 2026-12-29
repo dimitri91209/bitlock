@@ -15,8 +15,10 @@
 use crate::backends::vulkan::allocator::{VulkanDeviceBuffer, VulkanSlabAllocator};
 use crate::backends::vulkan::command_graph::VulkanTimelineSemaphore;
 use crate::backends::vulkan::device_caps::{
-    select_and_create_device, VulkanDeviceCaps, VulkanExecProfile,
+    auto_default_compute_units_for_device_type, select_and_create_device, VulkanDeviceCaps,
+    VulkanExecProfile,
 };
+pub use crate::backends::vulkan::device_caps::probe_default_gpu_compute_unit_info;
 use crate::backends::vulkan::loader::*;
 use crate::backends::vulkan::pipeline_cache::{
     VulkanComputePipeline, VulkanDescriptorRing, VulkanPipelineCache, VulkanPipelineKey,
@@ -123,6 +125,48 @@ pub const fn align_workgroup_local_size_x(
         max_compute_work_group_size_x
     };
     let hw_capped = if hw_min > 256 { 256 } else { hw_min };
+    let hw_cap = if hw_capped < sg { sg } else { hw_capped };
+    let min_floor = if sg > 64 { sg } else { 64 };
+    let clamped_lo = if requested_local_size_x < min_floor {
+        min_floor
+    } else {
+        requested_local_size_x
+    };
+    let raw_lx = if clamped_lo > hw_cap {
+        hw_cap
+    } else {
+        clamped_lo
+    };
+    let groups = raw_lx / sg;
+    let non_zero_groups = if groups == 0 { 1 } else { groups };
+    non_zero_groups * sg
+}
+
+/// Align a requested `backbone/` compute workgroup width `local_size_x` to an exact non-zero
+/// multiple of `subgroup_size` within `[max(64, sg), min(1024, sg * 32, max_inv, max_size_x)]`.
+/// Preserves the `<= 32` subgroups/WG LDS guard across all subgroup widths (`sg = 8 -> <= 256`,
+/// `sg = 16 -> <= 512`, `sg >= 32 -> <= 1024`) while allowing `1024`-thread `RMSNorm` (`D >= 2048`)
+/// and `512`-thread `pv_split4`/`pv_split8` GQA attention dispatches on capable GPUs (`Core Rule 16`).
+#[inline]
+pub const fn align_backbone_workgroup_local_size_x(
+    requested_local_size_x: u32,
+    subgroup_size: u32,
+    max_compute_work_group_invocations: u32,
+    max_compute_work_group_size_x: u32,
+) -> u32 {
+    let sg = if subgroup_size < 8 { 8 } else { subgroup_size };
+    let hw_min = if max_compute_work_group_invocations < max_compute_work_group_size_x {
+        max_compute_work_group_invocations
+    } else {
+        max_compute_work_group_size_x
+    };
+    let sg_32_cap = sg.saturating_mul(32);
+    let max_backbone_cap = if sg_32_cap < 1024 { sg_32_cap } else { 1024 };
+    let hw_capped = if hw_min > max_backbone_cap {
+        max_backbone_cap
+    } else {
+        hw_min
+    };
     let hw_cap = if hw_capped < sg { sg } else { hw_capped };
     let min_floor = if sg > 64 { sg } else { 64 };
     let clamped_lo = if requested_local_size_x < min_floor {
@@ -268,18 +312,28 @@ impl NextGenVulkanContext {
         BufferBinding::whole(&self.dummy_ssbo)
     }
 
-    /// Estimated number of GPU compute units for `Split-K` planning (`64` on RDNA 4 `gfx1201`).
+    /// Default auto-estimated GPU Compute Unit count (`16` on integrated GPUs, `64` on discrete/other).
+    ///
+    /// Used by: `estimated_compute_units`.
+    /// Calls: `auto_default_compute_units_for_device_type`.
+    #[inline]
+    pub fn auto_default_compute_units(&self) -> u32 {
+        auto_default_compute_units_for_device_type(self.caps.device_type)
+    }
+
+    /// Effective GPU Compute Unit count for Split-K and workgroup planners, honoring the canonical
+    /// runtime atomic override -> `BITLOCK_COMPUTE_UNITS` -> `BITLOCK_VULKAN_CU_COUNT` ->
+    /// `auto_default_compute_units()` precedence chain.
+    ///
+    /// Used by: `crate::next_gen_runtime::{dispatch_matrix, fp8_seven_octave, int8_split_draft,
+    ///          model_families, nvfp4_e2m1_delta4_scales, subtractive_seven_octave}`.
+    /// Calls: `crate::common::hardware_specs::effective_vulkan_compute_units`,
+    ///        `Self::auto_default_compute_units`.
     #[inline]
     pub fn estimated_compute_units(&self) -> u32 {
-        // Fallback 64 CUs on discrete AMD RDNA 4; overridable via BITLOCK_VULKAN_CU_COUNT.
-        if let Ok(v) = std::env::var("BITLOCK_VULKAN_CU_COUNT") {
-            if let Ok(parsed) = v.parse::<u32>() {
-                if parsed >= 1 {
-                    return parsed;
-                }
-            }
-        }
-        64
+        crate::common::hardware_specs::effective_vulkan_compute_units(
+            self.auto_default_compute_units(),
+        )
     }
 
     fn build_nextgen_pipeline_key(
@@ -395,7 +449,7 @@ impl NextGenVulkanContext {
     ) -> Result<Arc<VulkanComputePipeline>, String> {
         let suffix = self.pipeline_cache.storage_profile_suffix();
         let mut spec = VulkanSpecConstants::from_profile(&self.profile);
-        spec.local_size_x = align_workgroup_local_size_x(
+        spec.local_size_x = align_backbone_workgroup_local_size_x(
             local_size_x_override.unwrap_or(spec.local_size_x),
             spec.subgroup_size,
             self.caps.max_compute_work_group_invocations,
@@ -833,7 +887,7 @@ impl<'a> NextGenCommandRecorder<'a> {
     }
 
     /// Record a combined compute+indirect-read to compute memory barrier (`vkCmdPipelineBarrier2`)
-    /// after `epilogue_subtractive_nonfinite_ieee754` so both compute writes and
+    /// after `epilogue_bf16_subtractive_nonfinite_ieee754_core13` so both compute writes and
     /// `vkCmdDispatchIndirect` reads complete before subsequent compute dispatches.
     pub fn compute_and_indirect_read_to_compute_barrier(&mut self) {
         let mem_barrier = VkMemoryBarrier2 {
@@ -1121,7 +1175,17 @@ impl<'a> NextGenCommandRecorder<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::align_workgroup_local_size_x;
+    use super::{align_backbone_workgroup_local_size_x, align_workgroup_local_size_x};
+
+    #[test]
+    fn test_align_backbone_workgroup_local_size_x_caps_at_32_subgroups_and_1024() {
+        assert_eq!(align_backbone_workgroup_local_size_x(1024, 32, 1024, 1024), 1024);
+        assert_eq!(align_backbone_workgroup_local_size_x(512, 32, 1024, 1024), 512);
+        assert_eq!(align_backbone_workgroup_local_size_x(1024, 16, 1024, 1024), 512);
+        assert_eq!(align_backbone_workgroup_local_size_x(512, 8, 1024, 1024), 256);
+        assert_eq!(align_backbone_workgroup_local_size_x(512, 32, 256, 256), 256);
+        assert_eq!(align_backbone_workgroup_local_size_x(1024, 64, 1024, 1024), 1024);
+    }
 
     #[test]
     fn test_align_workgroup_local_size_x_adreno_wave128_and_all_sg_widths() {

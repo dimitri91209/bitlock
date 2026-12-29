@@ -80,7 +80,6 @@ void run_tile_dot_and_merge_tier_bc(
         uint act_flags    = activation_buf.data[tok_blk_base + ACT_OFF_HDR_U32 + 1u];
         if ((act_flags & ACT_FLAG_IS_ALL_ZERO) != 0u) continue;
 
-        int  act_block_exp2  = int(activation_buf.data[tok_blk_base + ACT_OFF_HDR_U32 + 0u]);
         uint deep_pair_mask  = activation_buf.data[tok_blk_base + SUBTRACTIVE_ACT_OFF_DEEP_PAIR_MASK_U32];
 
         bool is_pair0          = true;
@@ -111,12 +110,12 @@ void run_tile_dot_and_merge_tier_bc(
             }
             barrier();
 
-            int hh0 = 0;
-            int ll0 = 0;
-            int dd0 = 0;
-            int hh1 = 0;
-            int ll1 = 0;
-            int dd1 = 0;
+            int win0_high_dot = 0;
+            int win0_low_dot  = 0;
+            int win0_diff_dot = 0;
+            int win1_high_dot = 0;
+            int win1_low_dot  = 0;
+            int win1_diff_dot = 0;
             if (row_local < row_limit) {
                 uint w_row_base = row_local << 4u;
                 [[dont_unroll]] for (uint quad_idx = col_worker; quad_idx < 16u; quad_idx += threads_per_row) {
@@ -141,24 +140,24 @@ void run_tile_dot_and_merge_tier_bc(
                         uint a0_hi   = shared_act[quad_idx];
                         uint a0_lo   = shared_act[16u + quad_idx];
                         uint a0_diff = swar_sub_sint8x4_carry_free(a0_hi, a0_lo);
-                        hh0 += SUBTRACTIVE_DOT4_I8(int(w_hi),   int(a0_hi));
-                        ll0 += SUBTRACTIVE_DOT4_I8(int(w_lo),   int(a0_lo));
-                        dd0 += SUBTRACTIVE_DOT4_I8(int(w_diff), int(a0_diff));
+                        win0_high_dot += SUBTRACTIVE_DOT4_I8(int(w_hi),   int(a0_hi));
+                        win0_low_dot  += SUBTRACTIVE_DOT4_I8(int(w_lo),   int(a0_lo));
+                        win0_diff_dot += SUBTRACTIVE_DOT4_I8(int(w_diff), int(a0_diff));
 
                         uint a1_hi   = shared_act[32u + quad_idx];
                         uint a1_lo   = shared_act[48u + quad_idx];
                         uint a1_diff = swar_sub_sint8x4_carry_free(a1_hi, a1_lo);
-                        hh1 += SUBTRACTIVE_DOT4_I8(int(w_hi),   int(a1_hi));
-                        ll1 += SUBTRACTIVE_DOT4_I8(int(w_lo),   int(a1_lo));
-                        dd1 += SUBTRACTIVE_DOT4_I8(int(w_diff), int(a1_diff));
+                        win1_high_dot += SUBTRACTIVE_DOT4_I8(int(w_hi),   int(a1_hi));
+                        win1_low_dot  += SUBTRACTIVE_DOT4_I8(int(w_lo),   int(a1_lo));
+                        win1_diff_dot += SUBTRACTIVE_DOT4_I8(int(w_diff), int(a1_diff));
                     }
                 }
             }
 
             uint red_slot = (row_local << 4u) + col_worker;
-            shared_red[red_slot]        = (hh0 << 4) + hh1;
-            shared_red[256u + red_slot] = (ll0 << 4) + ll1;
-            shared_red[512u + red_slot] = ((hh0 + ll0 - dd0) << 4) + (hh1 + ll1 - dd1);
+            shared_red[red_slot]        = (win0_high_dot << 4) + win1_high_dot;
+            shared_red[256u + red_slot] = (win0_low_dot << 4) + win1_low_dot;
+            shared_red[512u + red_slot] = ((win0_high_dot + win0_low_dot - win0_diff_dot) << 4) + (win1_high_dot + win1_low_dot - win1_diff_dot);
             barrier();
 
             if (tid < 16u && tid < row_limit) {
@@ -179,6 +178,7 @@ void run_tile_dot_and_merge_tier_bc(
                             s64_shl_small(s64_from_i32(sum_hl), 7u)
                         );
                         if ((total_s64.x | total_s64.y) != 0u) {
+                            int act_block_exp2 = int(activation_buf.data[tok_blk_base + ACT_OFF_HDR_U32 + 0u]);
                             int term_exp2 = int(row_anchor_u8) + act_block_exp2 + base_exp_shift
                                           - (is_pair0 ? 0 : int(cur_pair_idx << 3u));
                             StickyAccI64 term_acc = sticky_i64_from_s64_lt48(total_s64, term_exp2);
@@ -253,8 +253,6 @@ void main() {
     uint tile_row_base         = expert_tile_base + row_tile_idx * pc.num_blk64;
     uint row_limit             = min(16u, pc.M - (row_tile_idx << 4u));
     uint anchor_words_per_band = (has_ragged_zero_pad && row_limit < 16u) ? ((row_limit + 3u) >> 2u) : 4u;
-    uint buf1_last_word        = max(primary_weight_buf.data.length(), 1u) - 1u;
-    uint buf2_last_word        = max(secondary_weight_buf.data.length(), 1u) - 1u;
 
     uint total_acc_slots = valid_toks << 4u;
     [[dont_unroll]] for (uint clear_idx = tid; clear_idx < total_acc_slots; clear_idx += wg_size) {
@@ -409,9 +407,10 @@ void main() {
                     uint aligned_p43_1   = 0u;
                     uint aligned_b2_w    = 0u;
                     if (!is_ragged_tile) {
-                        aligned_p43_0 = secondary_weight_buf.data[min(pair43_base + (tid << 1u) + 0u, buf2_last_word)];
-                        aligned_p43_1 = secondary_weight_buf.data[min(pair43_base + (tid << 1u) + 1u, buf2_last_word)];
-                        aligned_b2_w  = secondary_weight_buf.data[min(bit2_base + tid, buf2_last_word)];
+                        uint b2_last = max(secondary_weight_buf.data.length(), 1u) - 1u;
+                        aligned_p43_0 = secondary_weight_buf.data[min(pair43_base + (tid << 1u) + 0u, b2_last)];
+                        aligned_p43_1 = secondary_weight_buf.data[min(pair43_base + (tid << 1u) + 1u, b2_last)];
+                        aligned_b2_w  = secondary_weight_buf.data[min(bit2_base + tid, b2_last)];
                         if (superblock_mode == SUPERBLOCK_MODE_DUAL_DENSE) {
                             aligned_bsel0 = primary_weight_buf.data[band_sel_base + tid];
                         } else if (superblock_mode == SUPERBLOCK_MODE_QUAD_DENSE) {
@@ -450,15 +449,16 @@ void main() {
                                         rounded_q  = (primary_weight_buf.data[buf1_body + (elem_idx >> 3u)] >> nib_shift) & 0xFu;
                                         res_nib    = (secondary_weight_buf.data[buf2_base + 1u + (elem_idx >> 3u)] >> nib_shift) & 0xFu;
                                         sign_bit   = (primary_weight_buf.data[sign_base + (elem_idx >> 5u)] >> (elem_idx & 31u)) & 1u;
-                                        res_pair43 = (secondary_weight_buf.data[min(pair43_base + (elem_idx >> 4u), buf2_last_word)] >> ((elem_idx & 15u) << 1u)) & 3u;
-                                        res_bit2   = (secondary_weight_buf.data[min(bit2_base + (elem_idx >> 5u), buf2_last_word)] >> (elem_idx & 31u)) & 1u;
+                                        res_pair43 = (secondary_weight_buf.data[min(pair43_base + (elem_idx >> 4u), max(secondary_weight_buf.data.length(), 1u) - 1u)] >> ((elem_idx & 15u) << 1u)) & 3u;
+                                        res_bit2   = (secondary_weight_buf.data[min(bit2_base + (elem_idx >> 5u), max(secondary_weight_buf.data.length(), 1u) - 1u)] >> (elem_idx & 31u)) & 1u;
                                     }
 
                                     if (rounded_q == 15u) {
                                         uint esc_word = esc_cursor >> 5u;
+                                        uint b1_last  = max(primary_weight_buf.data.length(), 1u) - 1u;
                                         rounded_q     = 15u + extract_5bit_from_word_pair(
-                                            primary_weight_buf.data[min(esc_base + esc_word,      buf1_last_word)],
-                                            primary_weight_buf.data[min(esc_base + esc_word + 1u, buf1_last_word)],
+                                            primary_weight_buf.data[min(esc_base + esc_word,      b1_last)],
+                                            primary_weight_buf.data[min(esc_base + esc_word + 1u, b1_last)],
                                             esc_cursor & 31u
                                         );
                                         esc_cursor += 5u;
@@ -467,11 +467,11 @@ void main() {
                                     uint res_bit1 = 0u;
                                     uint res_bit0 = 0u;
                                     if (eff_q < 16u) {
-                                        res_bit1     = (secondary_weight_buf.data[min(bit1_base + (bit4_cursor >> 5u), buf2_last_word)] >> (bit4_cursor & 31u)) & 1u;
+                                        res_bit1     = (secondary_weight_buf.data[min(bit1_base + (bit4_cursor >> 5u), max(secondary_weight_buf.data.length(), 1u) - 1u)] >> (bit4_cursor & 31u)) & 1u;
                                         bit4_cursor += 1u;
                                     }
                                     if (eff_q < 8u) {
-                                        res_bit0     = (secondary_weight_buf.data[min(bit0_base + (bit3_cursor >> 5u), buf2_last_word)] >> (bit3_cursor & 31u)) & 1u;
+                                        res_bit0     = (secondary_weight_buf.data[min(bit0_base + (bit3_cursor >> 5u), max(secondary_weight_buf.data.length(), 1u) - 1u)] >> (bit3_cursor & 31u)) & 1u;
                                         bit3_cursor += 1u;
                                     }
 

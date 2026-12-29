@@ -4,7 +4,7 @@
 #define BITLOCK_GPU_VULKAN_INTEGER_FLOAT_BIJECTIONS_GLSL
 
 // gpu_vulkan/include/integer_float_bijections.glsl — Pure-Integer IEEE-754 & Micro-Format Bit
-// Bijections, NVFP4 E2M1 LUTs (0x66643210 / 0x62000000), FP8/UE4M3/E8M0/NF4 Decoders,
+// Bijections, NVFP4 E2M1 In-Register u32 Bit-Shift Constants (0x66643210 / 0x62000000), FP8/UE4M3/E8M0/NF4 Decoders,
 // Count-Leading-Zeros Octave Bijections, and Barrel-Shift Activation Slicers (0 Float Ops).
 //
 // What this module computes:
@@ -12,7 +12,7 @@
 //   32-bit / 64-bit integer bitfield arithmetic (0 OpTypeFloat, 0 OpFDiv, 0 Fma):
 //     1. Sign extension (INT4/INT8) and carry-ripple byte coalescing.
 //     2. Count-leading-zeros octave bijections recovering exact BF16 and FP32 bit patterns.
-//     3. NVFP4 (E2M1) in-register LUT decoders (0xC8643210u, 0x66643210u / 0x62000000u).
+//     3. NVFP4 (E2M1) pure-ALU in-register u32 constant bit-shift decoders (0xC8643210u, 0x66643210u / 0x62000000u).
 //     4. Pure-integer IEEE-754 FP32 add/mul/pow2/RNE and BF16/FP16/FP8/UE4M3/E8M0/NF4 codecs.
 //     5. Pure-integer ActDyadicElem unpackers, scale multiplier, and 26-bit barrel-shift slicer.
 //
@@ -70,7 +70,7 @@ uint clz_recover_f32_bits(uint e_max, int q_val) {
 }
 
 // ============================================================================
-// 3. NVFP4 (E2M1) In-Register LUT Unpackers
+// 3. NVFP4 (E2M1) Pure-ALU In-Register Constant Bit-Shift Unpackers
 // ============================================================================
 
 // Decode 4-bit E2M1 nibble in [0..15] to exact signed 2 * E2M1 in [-12, +12].
@@ -96,7 +96,7 @@ bool nvfp4_packed8_has_qb_swar(uint packed8) {
 }
 
 // Split 8 packed E2M1 nibbles into two packed signed INT4 words (qa + qb == 2 * E2M1),
-// skipping `qb` LUT extraction whenever `nvfp4_packed8_has_qb_swar(packed8)` is false.
+// skipping `qb` bit-shift extraction whenever `nvfp4_packed8_has_qb_swar(packed8)` is false.
 void unpack_nvfp4_u32_to_dual_i4(uint packed8, out uint qa_u32, out uint qb_u32) {
     bool need_qb = nvfp4_packed8_has_qb_swar(packed8);
     uint qa_out = 0u;

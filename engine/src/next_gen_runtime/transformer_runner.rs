@@ -22,8 +22,7 @@ use crate::next_gen_runtime::backbone_ops::MoeRouterScoringMode;
 use crate::next_gen_runtime::buffer_arena::{LoadedNextGenWeight, NextGenModelArena};
 use crate::next_gen_runtime::dispatch_matrix::{record_linear_with_dtype, MatrixDispatchScratch};
 use crate::next_gen_runtime::embed_and_lm_head::{
-    record_embed_gather_bf16, record_lm_head_bitnest1r_flashprove_topk_bf16,
-    record_lm_head_bitnest1r_flashprove_with_perm_bf16, record_lm_head_exact_funnel_bf16,
+    record_embed_gather_bf16, record_lm_head_exact_funnel_bf16,
     record_lm_head_exact_funnel_topk_bf16, ExactFunnelScratch,
 };
 use crate::next_gen_runtime::kv_cache::{gather_dense_kv_range, scatter_dense_kv_range};
@@ -68,7 +67,7 @@ pub struct NextGenTransformerRunner {
     pub funnel_scratch: ExactFunnelScratch,
     pub spec_bufs: SpecControlBuffers,
     /// `4 B` GPU-resident draft position counter (`kv_len + d`) copied from `SpecControlState.kv_len`
-    /// at burst start and incremented by `argmax_f32_rows` during Draft steps (`0` CPU syncs).
+    /// at burst start and incremented by `lmhead_fp32_argmax_rows_core13` during Draft steps (`0` CPU syncs).
     pub draft_pos_buf: VulkanDeviceBuffer,
     pub hidden_a_buf: VulkanDeviceBuffer,
     pub hidden_b_buf: VulkanDeviceBuffer,
@@ -511,8 +510,6 @@ impl NextGenTransformerRunner {
             shared_column_shifts: std::collections::HashMap::new(),
             lm_head_fiber_perm_buf: None,
             lm_head_fiber_perm_host: None,
-            lm_head_residual_norm_ceil_buf: None,
-            lm_head_max_anchor_exp_buf: None,
         };
         let final_norm_stub = Arc::new(LoadedNextGenWeight {
             logical_name: "qwen4_final_hc_norm".to_string(),
@@ -653,7 +650,7 @@ impl NextGenTransformerRunner {
     ) -> Result<(), String> {
         self.mat_scratch.clear_stage_a_cache();
 
-        // 1. Token embedding gather (`embed_gather.comp`, always exact Buffer 1 + Buffer 2) -> hidden_a_buf.
+        // 1. Token embedding gather (`embed_bf16_chained_popcount_gather_core13.comp`, always exact Buffer 1 + Buffer 2) -> hidden_a_buf.
         record_embed_gather_bf16(
             &self.ctx,
             rec,
@@ -702,15 +699,15 @@ impl NextGenTransformerRunner {
         let act_dtype = self.config.act_dtype;
         // 4. Final `lm_head`:
         //    - Mode-A Draft: Pass-1 Buffer-1-only draft logits into `funnel_scratch.draft_logits_buf`.
-        //    - Quantized with `BUF1_FLAG_HAS_FUNNEL_NORMS` / `BITNEST_1R`: greedy top-1 or
-        //      stochastic unseen-witness top-`K` `ExactFunnel` / `FlashProve` (Pass-1/2/3).
+        //    - Quantized with `BUF1_FLAG_HAS_FUNNEL_NORMS`: greedy top-1 or
+        //      stochastic unseen-witness top-`K` `ExactFunnel` (Pass-1/2/3).
         //    - Otherwise (Passthrough / no funnel norms): full linear `lm_head` -> `FP32` logits.
         self.mat_scratch.clear_stage_a_cache();
         let has_funnel = self.use_exact_funnel();
         if is_mode_a_draft {
             let draft_out_dtype = if self.use_bf16_draft_lm_head() {
                 NextGenDtype::Bf16
-            } else if is_stochastic && self.use_fp16_stochastic_draft_lm_head() {
+            } else if self.use_fp16_stochastic_draft_lm_head() {
                 NextGenDtype::Fp16
             } else {
                 NextGenDtype::Fp32
@@ -728,38 +725,6 @@ impl NextGenTransformerRunner {
                 act_dtype,
                 draft_out_dtype,
             )?;
-        } else if self.use_bitnest1r_flashprove_lm_head() {
-            if is_stochastic {
-                record_lm_head_bitnest1r_flashprove_topk_bf16(
-                    &self.ctx,
-                    rec,
-                    &mut self.mat_scratch,
-                    &self.funnel_scratch,
-                    &self.resolved.lm_head,
-                    BufferBinding::whole(self.arena.lm_head_residual_norm_ceil_buf.as_ref().unwrap()),
-                    BufferBinding::whole(self.arena.lm_head_max_anchor_exp_buf.as_ref().unwrap()),
-                    BufferBinding::whole(&self.spec_bufs.device_buf),
-                    self.spec_bufs.sampling_ctrl_word_off,
-                    BufferBinding::whole(&self.hidden_b_buf),
-                    n,
-                )?;
-            } else {
-                record_lm_head_bitnest1r_flashprove_with_perm_bf16(
-                    &self.ctx,
-                    rec,
-                    &mut self.mat_scratch,
-                    &self.funnel_scratch,
-                    &self.resolved.lm_head,
-                    BufferBinding::whole(self.arena.lm_head_residual_norm_ceil_buf.as_ref().unwrap()),
-                    BufferBinding::whole(self.arena.lm_head_max_anchor_exp_buf.as_ref().unwrap()),
-                    self.arena
-                        .lm_head_fiber_perm_buf
-                        .as_deref()
-                        .map(BufferBinding::whole),
-                    BufferBinding::whole(&self.hidden_b_buf),
-                    n,
-                )?;
-            }
         } else if has_funnel {
             if is_stochastic {
                 record_lm_head_exact_funnel_topk_bf16(
@@ -943,8 +908,7 @@ impl NextGenTransformerRunner {
 
         let use_gpu_argmax =
             self.use_exact_funnel() || self.arena.lm_head_fiber_perm_buf.is_some();
-        let need_full_exact_logits = return_first_logits
-            && (self.use_exact_funnel() || self.use_bitnest1r_flashprove_lm_head());
+        let need_full_exact_logits = return_first_logits && self.use_exact_funnel();
         if let Some(coords) = mrope_positions {
             if let Some(max_coord) = coords.iter().map(|&[t, h, w]| t.max(h).max(w)).max() {
                 self.rope_delta =
@@ -981,7 +945,7 @@ impl NextGenTransformerRunner {
                 && (audio_mel.is_some() || (!has_real_media && start_kv_pos == 0 && prompt_ids.len() > 1));
             let run_mm = offset == 0 && (run_vlm || run_aud);
             if run_mm {
-                // Upload frontend inputs prior to opening `rec` so `embed_gather`, multimodal
+                // Upload frontend inputs prior to opening `rec` so `embed_bf16_chained_popcount_gather_core13`, multimodal
                 // encoder frontends, and decoder layers record into a single command buffer with
                 // zero intermediate `emb_graph` or frontend `submit_and_wait` stalls.
                 if run_vlm {
@@ -997,6 +961,7 @@ impl NextGenTransformerRunner {
             }
             let ctx = Arc::clone(&self.ctx);
             let mut rec = ctx.begin_recording(true)?;
+            self.mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, true);
             let seq_pos_binding = BufferBinding::whole(&self.spec_bufs.device_buf);
             self.mat_scratch.clear_stage_a_cache();
             record_embed_gather_bf16(
@@ -1138,7 +1103,7 @@ impl NextGenTransformerRunner {
                 // explicitly requests full-vocab first-step logits (`return_first_logits == true`),
                 // overwrite `draft_logits_buf` with one exact full `lm_head` pass (0 cost otherwise).
                 // Format-2 `BUF1_FLAG_PLANE_A_IS_S8` `lm_head` tensors are decoded by
-                // `funnel_pass3_survivors` (not `gemv_bf16_full` / `gemm_bf16_karatsuba_coop`).
+                // `lmhead_bf16_funnel_pass3_exact_survivors_core13` (Format-2 `lm_head` ExactFunnel).
                 rec.compute_barrier();
                 self.mat_scratch.clear_stage_a_cache();
                 let s8_lm_head_b1 = self.resolved.lm_head.buf1_header.filter(|h| {
@@ -1210,26 +1175,55 @@ impl NextGenTransformerRunner {
                         .saturating_mul(4)
                         .clamp(64, 128)
                         .min(max_wg_invocations);
+                    let p3_lease = self.mat_scratch.lease_kulisch_lane(0);
+                    pc_p3.flags &= !crate::next_gen_runtime::abi::PC_FLAG_KULISCH_SLOT_1;
+                    pc_p3.flags |=
+                        p3_lease.slot_flag(crate::next_gen_runtime::abi::PC_FLAG_KULISCH_SLOT_1);
                     let p3_pipe = self.ctx.load_pipeline(
-                        "funnel_pass3_survivors",
-                        crate::next_gen_runtime::abi::NextGenLayoutKind::LayoutB,
+                        "lmhead_bf16_funnel_pass3_exact_survivors_core13",
+                        crate::next_gen_runtime::abi::NextGenLayoutKind::LayoutE,
                         Some(p3_wg),
                     )?;
+                    let w2_binding = self
+                        .resolved
+                        .lm_head
+                        .weight_buf2
+                        .as_deref()
+                        .map(BufferBinding::whole)
+                        .unwrap_or_else(|| self.ctx.dummy_binding());
                     let p3_bindings = [
                         BufferBinding::whole(&self.resolved.lm_head.weight_buf1),
-                        self.resolved
-                            .lm_head
-                            .weight_buf2
-                            .as_deref()
-                            .map(BufferBinding::whole)
-                            .unwrap_or_else(|| self.ctx.dummy_binding()),
+                        w2_binding,
                         BufferBinding::whole(&self.mat_scratch.sliced_act_buf),
                         self.ctx.dummy_binding(),
                         BufferBinding::whole(&self.funnel_scratch.draft_logits_buf),
                         BufferBinding::whole(&surv_buf),
+                        p3_lease.producer_binding,
                     ];
                     rec.compute_barrier();
                     rec.dispatch(&p3_pipe, &p3_bindings, &pc_p3, vocab, 1, 1)?;
+                    rec.compute_to_indirect_barrier();
+                    let cold_p3_pipe = self.ctx.load_pipeline(
+                        "lmhead_bf16_funnel_pass3_kulisch_cold_core13",
+                        crate::next_gen_runtime::abi::NextGenLayoutKind::LayoutB,
+                        Some(64u32.min(max_wg_invocations)),
+                    )?;
+                    let cold_p3_bindings = [
+                        BufferBinding::whole(&self.resolved.lm_head.weight_buf1),
+                        w2_binding,
+                        BufferBinding::whole(&self.mat_scratch.sliced_act_buf),
+                        self.ctx.dummy_binding(),
+                        BufferBinding::whole(&self.funnel_scratch.draft_logits_buf),
+                        p3_lease.worklist_binding,
+                    ];
+                    rec.dispatch_indirect(
+                        &cold_p3_pipe,
+                        &cold_p3_bindings,
+                        &pc_p3,
+                        p3_lease.indirect_buffer,
+                        p3_lease.indirect_offset,
+                    )?;
+                    rec.compute_and_indirect_read_to_compute_barrier();
                     _temp_full_surv_buf = Some(surv_buf);
                 } else {
                     record_linear_with_dtype(
@@ -1390,6 +1384,7 @@ impl NextGenTransformerRunner {
             io_host.write_host_bytes(bytemuck::bytes_of(&cur_tok))?;
             let ctx = Arc::clone(&self.ctx);
             let mut rec = ctx.begin_recording(true)?;
+            self.mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, false);
             rec.copy_buffer(io_host.raw_buffer(), tok_dev.raw_buffer(), 0, 0, 4);
             rec.transfer_to_compute_barrier();
             self.record_forward_pass(
@@ -1575,6 +1570,7 @@ impl NextGenTransformerRunner {
             io_host.write_host_bytes(bytemuck::bytes_of(&cur_tok))?;
             let ctx = Arc::clone(&self.ctx);
             let mut rec = ctx.begin_recording(true)?;
+            self.mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, false);
             rec.copy_buffer(io_host.raw_buffer(), tok_dev.raw_buffer(), 0, 0, 4);
             rec.transfer_to_compute_barrier();
             self.record_forward_pass(
@@ -1797,6 +1793,7 @@ impl NextGenTransformerRunner {
             end_prompt_pos,
             first_tok,
             effective_use_self_spec,
+            true,
         );
         self.spec_bufs.initialize(&self.ctx, &decode_spec_state)?;
         patch_request_max_new_tokens_on_gpu(&self.ctx, &self.spec_bufs, target)?;
@@ -1874,6 +1871,7 @@ impl NextGenTransformerRunner {
             self.upload_eager_decode_mrope_pos(kv_pos)?;
             let ctx = Arc::clone(&self.ctx);
             let mut rec = ctx.begin_recording(true)?;
+            self.mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, true);
             self.record_forward_pass_for_mode(
                 &mut rec,
                 spec_binding,
@@ -1973,8 +1971,12 @@ impl NextGenTransformerRunner {
         if max_new_tokens == 1 {
             return Ok((vec![first_tok], 0.0, first_logits));
         }
-        let state =
-            self.initial_spec_control_state(prompt_ids.len() as u32, first_tok, enable_speculative);
+        let state = self.initial_spec_control_state(
+            prompt_ids.len() as u32,
+            first_tok,
+            enable_speculative,
+            false,
+        );
         self.spec_bufs.initialize(&self.ctx, &state)?;
 
         let t0 = std::time::Instant::now();
@@ -2118,8 +2120,12 @@ impl NextGenTransformerRunner {
         if target == 0 {
             return Ok((generated, prefill_ms, 0.0, FinishReason::Length));
         }
-        let state_init =
-            self.initial_spec_control_state(end_prompt_pos, first_tok, enable_speculative);
+        let state_init = self.initial_spec_control_state(
+            end_prompt_pos,
+            first_tok,
+            enable_speculative,
+            false,
+        );
         self.spec_bufs.initialize(&self.ctx, &state_init)?;
 
         let t0 = std::time::Instant::now();

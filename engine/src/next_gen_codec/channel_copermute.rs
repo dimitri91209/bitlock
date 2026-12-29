@@ -80,11 +80,11 @@ pub fn compute_column_exponent_permutation_bf16_with_mode(
 }
 
 /// Environment-delegating wrapper for `compute_column_exponent_permutation_bf16_with_mode`
-/// preserving compatibility with external callers that rely on `BITLOCK_NEXT_GEN_BITNEST_1R` or
+/// preserving compatibility with external callers that rely on
 /// `BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE`.
 pub fn compute_column_exponent_permutation_bf16(weights_bf16: &[u16], m: usize, k: usize) -> Vec<u16> {
-    let use_p50_p92_key = crate::next_gen_codec::binary_format::bitnest_1r_env_enabled()
-        || crate::next_gen_codec::binary_format::subtractive_seven_octave_env_enabled();
+    let use_p50_p92_key =
+        crate::next_gen_codec::binary_format::subtractive_seven_octave_env_enabled();
     compute_column_exponent_permutation_bf16_with_mode(weights_bf16, m, k, use_p50_p92_key)
 }
 
@@ -192,8 +192,8 @@ pub fn compute_gqa_joint_permutations_bf16(
     num_kv_heads: usize,
     head_dim: usize,
 ) -> Result<Vec<Vec<u16>>, String> {
-    let use_p50_p92_key = crate::next_gen_codec::binary_format::bitnest_1r_env_enabled()
-        || crate::next_gen_codec::binary_format::subtractive_seven_octave_env_enabled();
+    let use_p50_p92_key =
+        crate::next_gen_codec::binary_format::subtractive_seven_octave_env_enabled();
     compute_gqa_joint_permutations_bf16_with_mode(
         o_proj_bf16,
         hidden_size,

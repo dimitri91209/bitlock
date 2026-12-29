@@ -4,9 +4,9 @@
 //! (`engine/src/next_gen_runtime/backbone_ops/normalization.rs`).
 //!
 //! Used by: `crate::next_gen_runtime::backbone_ops` (re-exported flat).
-//! Calls: `crate::next_gen_runtime::vulkan_context`, `super::{BACKBONE_DTYPE_BF16}`.
+//! Calls: `crate::next_gen_runtime::vulkan_context`, `super::{BACKBONE_DTYPE_BF16, BACKBONE_DTYPE_F16}`.
 
-use super::BACKBONE_DTYPE_BF16;
+use super::{BACKBONE_DTYPE_BF16, BACKBONE_DTYPE_F16};
 use crate::next_gen_runtime::vulkan_context::{
     BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
 };
@@ -21,6 +21,43 @@ struct BackboneRmsNormPush {
     flags: u32,
     eps_bits: u32,
     row_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BackboneAdd3LayerNormFp16Push {
+    n: u32,
+    d: u32,
+    flags: u32,
+    eps_bits: u32,
+    row_stride: u32,
+    reserved: u32,
+}
+
+/// Select the single-purpose pure-`FP16` `LayerNorm` entrypoint (`< 24 KB` L0 I-cache)
+/// whenever dtype is `BACKBONE_DTYPE_F16` and both `hidden_dim` and effective row stride
+/// are positive and even; falls back to the generic multi-dtype shader otherwise
+/// (`Core Rules 2 & 16`).
+#[inline]
+fn select_layernorm_shader_name(
+    backbone_dtype: u32,
+    hidden_dim: u32,
+    row_stride: u32,
+) -> &'static str {
+    let eff_stride = if row_stride != 0 {
+        row_stride
+    } else {
+        hidden_dim
+    };
+    if backbone_dtype == BACKBONE_DTYPE_F16
+        && hidden_dim > 0
+        && (hidden_dim & 1) == 0
+        && (eff_stride & 1) == 0
+    {
+        "backbone_layernorm_fp16"
+    } else {
+        "backbone_layernorm"
+    }
 }
 
 
@@ -51,8 +88,8 @@ fn select_rmsnorm_shader_name(
 }
 
 /// Select the workgroup size for `backbone_rmsnorm` / `backbone_add2_rmsnorm` that maximizes
-/// single-CU SIMD parallelism (`d >= 2048 -> 1024`, `d >= 1024 -> 512`, `d <= 256 -> subgroup_size`)
-/// while staying portable across `Core13` / smaller-subgroup GPUs (`Core Rules 2 & 16`).
+/// single-CU SIMD parallelism (`d >= 4096 -> 1024`, `d >= 2048 -> 512`, `d <= 256 -> subgroup_size`,
+/// else profile 256) while staying portable across `Core13` / smaller-subgroup GPUs (`Core Rules 2 & 16`).
 #[inline]
 fn select_rmsnorm_workgroup_size(ctx: &NextGenVulkanContext, hidden_dim: u32) -> Option<u32> {
     let max_workgroup_size = ctx
@@ -62,9 +99,9 @@ fn select_rmsnorm_workgroup_size(ctx: &NextGenVulkanContext, hidden_dim: u32) ->
     let subgroup_size = ctx.base_spec.subgroup_size;
     if hidden_dim <= 256 {
         Some(subgroup_size)
-    } else if hidden_dim >= 2048 && max_workgroup_size >= 1024 && subgroup_size >= 32 {
+    } else if hidden_dim >= 4096 && max_workgroup_size >= 1024 && subgroup_size >= 32 {
         Some(1024)
-    } else if hidden_dim >= 1024 && max_workgroup_size >= 512 && subgroup_size >= 32 {
+    } else if hidden_dim >= 2048 && max_workgroup_size >= 512 && subgroup_size >= 32 {
         Some(512)
     } else {
         None
@@ -392,10 +429,13 @@ pub fn record_layernorm(
     eps_bits: u32,
     backbone_dtype: u32,
 ) -> Result<(), String> {
-    let pipe = ctx.load_backbone_pipeline(
-        "backbone_layernorm",
+    let shader_name = select_layernorm_shader_name(backbone_dtype, d, d);
+    let wg_override = select_rmsnorm_workgroup_size(ctx, d);
+    let pipe = ctx.load_backbone_pipeline_wg(
+        shader_name,
         4,
         core::mem::size_of::<BackboneRmsNormPush>() as u32,
+        wg_override,
     )?;
     let has_bias = bias_buf.is_some();
     let dtypes_packed = backbone_dtype
@@ -441,10 +481,13 @@ pub fn record_layernorm_pair(
     eps_bits: u32,
     backbone_dtype: u32,
 ) -> Result<(), String> {
-    let pipe = ctx.load_backbone_pipeline(
-        "backbone_layernorm",
+    let shader_name = select_layernorm_shader_name(backbone_dtype, d, d);
+    let wg_override = select_rmsnorm_workgroup_size(ctx, d);
+    let pipe = ctx.load_backbone_pipeline_wg(
+        shader_name,
         4,
         core::mem::size_of::<BackboneRmsNormPush>() as u32,
+        wg_override,
     )?;
     let has_bias0 = bias0_buf.is_some();
     let pc0 = BackboneRmsNormPush {
@@ -488,5 +531,142 @@ pub fn record_layernorm_pair(
     )?;
     rec.compute_barrier();
     Ok(())
+}
+
+/// Shared internal dispatcher for `backbone_add3_layernorm_fp16` (fused in-place exact
+/// `FP16` parallel residual `add3` + 1 or 2 `LayerNorm` outputs, `9` SSBO bindings, `24 B` push).
+#[allow(clippy::too_many_arguments)]
+fn record_add3_layernorm_fp16_impl(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    hidden_inout: BufferBinding,
+    attn_out: BufferBinding,
+    mlp_out: BufferBinding,
+    weight1_buf: BufferBinding,
+    bias1_buf: Option<BufferBinding>,
+    out1_buf: BufferBinding,
+    weight2_buf: BufferBinding,
+    bias2_buf: Option<BufferBinding>,
+    out2_buf: BufferBinding,
+    n: u32,
+    d: u32,
+    eps_bits: u32,
+    single_layernorm_only: bool,
+) -> Result<(), String> {
+    let wg_override = select_rmsnorm_workgroup_size(ctx, d);
+    let pipe = ctx.load_backbone_pipeline_wg(
+        "backbone_add3_layernorm_fp16",
+        9,
+        core::mem::size_of::<BackboneAdd3LayerNormFp16Push>() as u32,
+        wg_override,
+    )?;
+    let flags = u32::from(bias1_buf.is_some())
+        | (u32::from(bias2_buf.is_some()) << 1)
+        | (u32::from(single_layernorm_only) << 2);
+    let push_consts = BackboneAdd3LayerNormFp16Push {
+        n,
+        d,
+        flags,
+        eps_bits,
+        row_stride: d,
+        reserved: 0,
+    };
+    let dummy = ctx.dummy_binding();
+    rec.dispatch_raw_pc(
+        &pipe,
+        &[
+            hidden_inout,
+            attn_out,
+            mlp_out,
+            weight1_buf,
+            bias1_buf.unwrap_or(dummy),
+            out1_buf,
+            weight2_buf,
+            bias2_buf.unwrap_or(dummy),
+            out2_buf,
+        ],
+        bytemuck::bytes_of(&push_consts),
+        n,
+        1,
+        1,
+    )?;
+    rec.compute_barrier();
+    Ok(())
+}
+
+/// Record fused in-place pure-`FP16` parallel residual `add3` (`hidden_inout += attn_out + mlp_out`)
+/// followed by dual `LayerNorm` (`out1_buf = LN1(hidden_inout)`, `out2_buf = LN2(hidden_inout)`)
+/// in a single shader pass (`backbone_add3_layernorm_fp16`, `0` double-rounding).
+#[allow(clippy::too_many_arguments)]
+pub fn record_add3_layernorm_pair_fp16(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    hidden_inout: BufferBinding,
+    attn_out: BufferBinding,
+    mlp_out: BufferBinding,
+    weight1_buf: BufferBinding,
+    bias1_buf: Option<BufferBinding>,
+    out1_buf: BufferBinding,
+    weight2_buf: BufferBinding,
+    bias2_buf: Option<BufferBinding>,
+    out2_buf: BufferBinding,
+    n: u32,
+    d: u32,
+    eps_bits: u32,
+) -> Result<(), String> {
+    record_add3_layernorm_fp16_impl(
+        ctx,
+        rec,
+        hidden_inout,
+        attn_out,
+        mlp_out,
+        weight1_buf,
+        bias1_buf,
+        out1_buf,
+        weight2_buf,
+        bias2_buf,
+        out2_buf,
+        n,
+        d,
+        eps_bits,
+        false,
+    )
+}
+
+/// Record fused in-place pure-`FP16` parallel residual `add3` (`hidden_inout += attn_out + mlp_out`)
+/// followed by a single `LayerNorm` (`out1_buf = LN1(hidden_inout)`, e.g. final `ln_f`)
+/// using `flags |= 4u` (`single_ln_only`) on `backbone_add3_layernorm_fp16`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_add3_layernorm_single_fp16(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    hidden_inout: BufferBinding,
+    attn_out: BufferBinding,
+    mlp_out: BufferBinding,
+    weight1_buf: BufferBinding,
+    bias1_buf: Option<BufferBinding>,
+    out1_buf: BufferBinding,
+    n: u32,
+    d: u32,
+    eps_bits: u32,
+) -> Result<(), String> {
+    let dummy = ctx.dummy_binding();
+    record_add3_layernorm_fp16_impl(
+        ctx,
+        rec,
+        hidden_inout,
+        attn_out,
+        mlp_out,
+        weight1_buf,
+        bias1_buf,
+        out1_buf,
+        dummy,
+        None,
+        dummy,
+        n,
+        d,
+        eps_bits,
+        true,
+    )
 }
 

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Universal Subgroup-Agnostic Tier B (OpSDot) / Tier C (Core-1.3 SWAR) N = 1 Draft GEMV Body
 // for Format 14 (Fp8E4M3SevenOctaveSplitDraft) across S in {8, 16, 32, 64}.
-// Included by: gemv_fp8_draft_seven_octave_{sdot,swar}.comp (Core Rule 16).
+// Used by: gemv_fp8_draft_seven_octave_{sdot,core13}.comp (Core Rules 2 & 16).
+// Calls:   sticky_i64_uvec2.glsl, draft_bfp30_merge.glsl, fp8_seven_octave_abi.glsl.
 //   Tier-1 Elevation:
 //     - 100% thread utilization: all `num_k_workers` (`lx / 16`) process distinct `blk64` tiles
 //       concurrently (8x parallelism vs 16/128 threads previously!).
@@ -68,7 +69,7 @@ uint quant_bf16_to_draft_s8(uint h16, int e_val, int blk_max_e) {
     return uint(xv) & 0xFFu;
 }
 
-void main() {
+void run_fp8_draft_seven_octave_tier_bc() {
     uint row_tile_idx = gl_WorkGroupID.x;
     uint row_base     = row_tile_idx << 4u;
     if (row_base >= pc.M || pc.num_blk64 == 0u) return;

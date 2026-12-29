@@ -15,6 +15,7 @@ use crate::next_gen_codec::inspect_and_dequantize::{
     dequantize_safetensors_path, slice_safetensors_file,
 };
 use crate::next_gen_codec::safetensors_io::is_next_gen_quantized_checkpoint;
+use crate::serve::model_metadata::NativeKvDtype;
 use serde_json::json;
 
 /// Validate `--format` / YAML `format:` values under BitLock `v0.6.0` (canonical lossless `u32` `.safetensors` only).
@@ -188,12 +189,14 @@ fn quantize_next_gen_path(
     } else {
         cfg.speculative_mode.as_str()
     };
-    let act_dtype_str = if is_pure_fp32 {
-        "F32"
+    let pure_weight_act_dtype = if is_pure_fp32 {
+        Some("F32")
     } else if is_pure_fp16 {
-        "F16"
+        Some("F16")
+    } else if is_pure_bf16 {
+        Some("BF16")
     } else {
-        "BF16"
+        None
     };
     let summary = if is_nvfp4 {
         if in_path.is_dir() {
@@ -255,41 +258,12 @@ fn quantize_next_gen_path(
         )?
     };
     if in_path.is_dir() {
-        let out_cfg_path = out_path.join("config.json");
-        if out_cfg_path.is_file() {
-            if let Ok(raw_txt) = std::fs::read_to_string(&out_cfg_path) {
-                if let Ok(mut cfg_val) = serde_json::from_str::<serde_json::Value>(&raw_txt) {
-                    if let Some(m) = cfg_val.as_object_mut() {
-                        let upstream_qc = m.remove("quantization_config");
-                        let upstream_cc = m.remove("compression_config");
-                        let disabled_list =
-                            crate::common::disable_flags::disabled_dtypes_names(disabled_mask);
-                        let mut qc = serde_json::Map::new();
-                        qc.insert("quant_method".to_string(), json!("bitlock"));
-                        qc.insert("codec_family".to_string(), json!("lossless_dyadic_integer_v1"));
-                        qc.insert("speculative_mode".to_string(), json!(mode_str));
-                        qc.insert("lossless".to_string(), json!(true));
-                        qc.insert("activation_dtype".to_string(), json!(act_dtype_str));
-                        qc.insert("disabled_dtypes".to_string(), json!(disabled_list));
-                        qc.insert("disabled_dtypes_mask".to_string(), json!(disabled_mask));
-                        if let Some(up) = upstream_qc {
-                            qc.insert("upstream_quantization_config".to_string(), up);
-                        }
-                        if let Some(cc) = upstream_cc {
-                            qc.insert("upstream_compression_config".to_string(), cc);
-                        }
-                        m.insert(
-                            "quantization_config".to_string(),
-                            serde_json::Value::Object(qc),
-                        );
-                        let pretty = serde_json::to_string_pretty(&cfg_val)
-                            .map_err(|e| format!("failed serializing config.json: {e}"))?;
-                        std::fs::write(&out_cfg_path, pretty)
-                            .map_err(|e| format!("failed writing config.json: {e}"))?;
-                    }
-                }
-            }
-        }
+        stamp_bitlock_quantization_config(
+            &out_path.join("config.json"),
+            mode_str,
+            pure_weight_act_dtype,
+            disabled_mask,
+        )?;
     }
     let payload = json!({
         "command": command_name,
@@ -524,4 +498,176 @@ pub fn run_slice_safetensors(rest: &[String]) -> Result<(), String> {
         &None,
         out_p == "-",
     )
+}
+
+/// Resolve the checkpoint's activation dtype label (`"BF16"`, `"F16"`, or `"F32"`) for
+/// `config.json["quantization_config"]["activation_dtype"]`.
+///
+/// Pure float checkpoints use their detected weight dtype directly; pre-quantized checkpoints
+/// (`FP8`, `INT8`, `GPTQ INT4`, `NVFP4`) read `text_config.{torch_dtype,dtype}` before root
+/// `{torch_dtype,dtype}` (matching `NextGenModelConfig::from_model_dir_with_json`), defaulting
+/// to `"BF16"` when omitted.
+///
+/// Used by: `stamp_bitlock_quantization_config`.
+/// Calls: `NativeKvDtype::from_str_lossy`.
+fn resolve_quantization_activation_dtype(
+    config_json: &serde_json::Value,
+    pure_weight_act_dtype: Option<&'static str>,
+) -> &'static str {
+    if let Some(pure_dtype) = pure_weight_act_dtype {
+        return pure_dtype;
+    }
+    let text_cfg = config_json.get("text_config");
+    let raw_dtype = text_cfg
+        .and_then(|tc| tc.get("torch_dtype").or_else(|| tc.get("dtype")))
+        .or_else(|| {
+            config_json
+                .get("torch_dtype")
+                .or_else(|| config_json.get("dtype"))
+        })
+        .and_then(serde_json::Value::as_str);
+    match raw_dtype.and_then(NativeKvDtype::from_str_lossy) {
+        Some(NativeKvDtype::Fp16) => "F16",
+        Some(NativeKvDtype::Fp32) => "F32",
+        Some(NativeKvDtype::Bf16) | None => "BF16",
+    }
+}
+
+/// Update a quantized checkpoint's copied `config.json` with BitLock's `quantization_config`
+/// block while preserving any upstream `quantization_config` / `compression_config`.
+///
+/// Used by: `quantize_next_gen_path`.
+/// Calls: `resolve_quantization_activation_dtype`, `crate::common::disable_flags::disabled_dtypes_names`.
+fn stamp_bitlock_quantization_config(
+    out_cfg_path: &std::path::Path,
+    mode_str: &str,
+    pure_weight_act_dtype: Option<&'static str>,
+    disabled_mask: u32,
+) -> Result<(), String> {
+    if !out_cfg_path.is_file() {
+        return Ok(());
+    }
+    let Ok(raw_txt) = std::fs::read_to_string(out_cfg_path) else {
+        return Ok(());
+    };
+    let Ok(mut cfg_val) = serde_json::from_str::<serde_json::Value>(&raw_txt) else {
+        return Ok(());
+    };
+    let act_dtype_str = resolve_quantization_activation_dtype(&cfg_val, pure_weight_act_dtype);
+    let Some(m) = cfg_val.as_object_mut() else {
+        return Ok(());
+    };
+    let upstream_qc = m.remove("quantization_config");
+    let upstream_cc = m.remove("compression_config");
+    let disabled_list = crate::common::disable_flags::disabled_dtypes_names(disabled_mask);
+    let mut qc = serde_json::Map::new();
+    qc.insert("quant_method".to_string(), json!("bitlock"));
+    qc.insert(
+        "codec_family".to_string(),
+        json!("lossless_dyadic_integer_v1"),
+    );
+    qc.insert("speculative_mode".to_string(), json!(mode_str));
+    qc.insert("lossless".to_string(), json!(true));
+    qc.insert("activation_dtype".to_string(), json!(act_dtype_str));
+    qc.insert("disabled_dtypes".to_string(), json!(disabled_list));
+    qc.insert("disabled_dtypes_mask".to_string(), json!(disabled_mask));
+    if let Some(up) = upstream_qc {
+        qc.insert("upstream_quantization_config".to_string(), up);
+    }
+    if let Some(cc) = upstream_cc {
+        qc.insert("upstream_compression_config".to_string(), cc);
+    }
+    m.insert(
+        "quantization_config".to_string(),
+        serde_json::Value::Object(qc),
+    );
+    let pretty = serde_json::to_string_pretty(&cfg_val)
+        .map_err(|e| format!("failed serializing config.json: {e}"))?;
+    std::fs::write(out_cfg_path, pretty)
+        .map_err(|e| format!("failed writing config.json: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_quantization_activation_dtype, stamp_bitlock_quantization_config};
+    use serde_json::json;
+
+    #[test]
+    fn resolve_activation_dtype_reads_config_for_prequantized_checkpoints() {
+        assert_eq!(
+            resolve_quantization_activation_dtype(&json!({"torch_dtype": "float16"}), None),
+            "F16"
+        );
+        assert_eq!(
+            resolve_quantization_activation_dtype(&json!({"dtype": "float32"}), None),
+            "F32"
+        );
+        assert_eq!(
+            resolve_quantization_activation_dtype(&json!({"torch_dtype": "bfloat16"}), None),
+            "BF16"
+        );
+        assert_eq!(
+            resolve_quantization_activation_dtype(
+                &json!({
+                    "torch_dtype": "bfloat16",
+                    "text_config": { "torch_dtype": "torch.float16" }
+                }),
+                None
+            ),
+            "F16"
+        );
+        assert_eq!(
+            resolve_quantization_activation_dtype(&json!({}), None),
+            "BF16"
+        );
+        assert_eq!(
+            resolve_quantization_activation_dtype(
+                &json!({"torch_dtype": "bfloat16"}),
+                Some("F16")
+            ),
+            "F16"
+        );
+    }
+
+    #[test]
+    fn stamp_bitlock_quantization_config_preserves_prequant_fp16_activation_dtype() {
+        let dir = std::env::temp_dir().join(format!(
+            "bitlock_quant_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg_path = dir.join("config.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "model_type": "llama",
+                "torch_dtype": "float16",
+                "quantization_config": { "quant_method": "gptq", "bits": 4 }
+            }))
+            .unwrap(),
+        )
+        .expect("write config");
+
+        stamp_bitlock_quantization_config(
+            &cfg_path,
+            "gptq_int4_split_three_bit_core",
+            None,
+            0,
+        )
+        .expect("stamp config");
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed["quantization_config"]["activation_dtype"],
+            json!("F16")
+        );
+        assert_eq!(
+            parsed["quantization_config"]["upstream_quantization_config"]["quant_method"],
+            json!("gptq")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

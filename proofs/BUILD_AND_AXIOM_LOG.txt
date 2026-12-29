@@ -1,6 +1,6 @@
 # BitLock Lean 4.35.0 Build, Axiom Audit & Kernel Replay Log
 # Command: LEAN_NUM_THREADS=4 LAKE_JOBS=4 lake build --no-ansi && LEAN_NUM_THREADS=4 lake env leanchecker --fresh BitLock
-# Result: PASS (44/44 jobs, 825 unique #print axioms audited theorems: 806 standard + 19 zero-axiom, leanchecker --fresh BitLock exit 0, 0 sorryAx, {propext, Classical.choice, Quot.sound} only)
+# Result: PASS (45/45 jobs, 846 unique #print axioms audited theorems: 826 standard + 20 zero-axiom, leanchecker --fresh BitLock exit 0, 0 sorryAx, {propext, Classical.choice, Quot.sound} only)
 
 ⚠ [17/44] Replayed BitLock.UniversalVulkanRuntimeComplexity
 warning: BitLock/UniversalVulkanRuntimeComplexity.lean:14091:29: Variable name `xSig` is not explicitly referenced.
@@ -1402,7 +1402,10 @@ info: BitLock/AxiomAudit.lean:857:0: 'BitLock.NextGenSubtractiveRadix128.same_si
 info: BitLock/AxiomAudit.lean:858:0: 'BitLock.NextGenSubtractiveRadix128.subtractive_3pass_karatsuba_dot_and_band12_accum_bounds' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-info: BitLock/AxiomAudit.lean:859:0: 'BitLock.NextGenSubtractiveRadix128.seven_octave_plus_ctz_bf16_bijection_exact' depends on axioms: [propext,
+info: BitLock/AxiomAudit.lean:859:0: 'BitLock.NextGenSubtractiveRadix128.subtractive_4pass_direct_dot_and_a0a1_accum_bounds' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+info: BitLock/AxiomAudit.lean:860:0: 'BitLock.NextGenSubtractiveRadix128.seven_octave_plus_ctz_bf16_bijection_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 info: BitLock/AxiomAudit.lean:860:0: 'BitLock.NextGenSubtractiveRadix128.swar_carry_free_sint8x4_sub_exact' depends on axioms: [propext,
@@ -1441,7 +1444,10 @@ info: BitLock/AxiomAudit.lean:870:0: 'BitLock.NextGenSubtractiveSevenOctaveSpec.
 info: BitLock/AxiomAudit.lean:871:0: 'BitLock.NextGenSubtractiveSevenOctaveSpec.quad_swar_pass1a_cutoffs_magnitude_split_wave32_prefix_and_low_pair_pdep_exact' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
-info: BitLock/AxiomAudit.lean:872:0: 'BitLock.NextGenSubtractiveSevenOctaveSpec.zero_bitcount_lut_0xE994A550_swar_deposit_eq_pdep4_exact' depends on axioms: [propext,
+info: BitLock/AxiomAudit.lean:873:0: 'BitLock.NextGenSubtractiveSevenOctaveSpec.zero_bitcount_lut_0xE994A550_swar_deposit_eq_pdep4_exact' depends on axioms: [propext,
+ Quot.sound]
+info: BitLock/AxiomAudit.lean:874:0: 'BitLock.NextGenSubtractiveSevenOctaveSpec.deposit_four_nibble_strided_eq_pdep4_exact' depends on axioms: [propext,
+ Classical.choice,
  Quot.sound]
 info: BitLock/AxiomAudit.lean:873:0: 'BitLock.NextGenFp16SubtractiveFourOctaveSpec.fp16_four_octave_plus_ctz_bijection_exact' depends on axioms: [propext,
  Classical.choice,
@@ -1613,6 +1619,25 @@ info: BitLock/AxiomAudit.lean:957:0: 'BitLock.Qwen4VisionPosEmbedQ30.vision_pos_
  Classical.choice,
  Quot.sound]
 info: BitLock/AxiomAudit.lean:958:0: 'BitLock.Qwen4VisionPosEmbedQ30.vision_spatial_merge_2x2_bijection' depends on axioms: [propext, Quot.sound]
-✔ [43/44] Built BitLock (113ms)
-Build completed successfully (44 jobs).
+info: BitLock/AxiomAudit.lean:960:0: 'BitLock.NextGenExactKulischFallback.stickyShr_exact_of_mod_zero' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: BitLock/AxiomAudit.lean:961:0: 'BitLock.NextGenExactKulischFallback.stickyShr_abs_err_lt' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: BitLock/AxiomAudit.lean:962:0: 'BitLock.NextGenExactKulischFallback.approxTree_abs_err_le' depends on axioms: [propext, Quot.sound]
+info: BitLock/AxiomAudit.lean:963:0: 'BitLock.NextGenExactKulischFallback.approxTree_dirty_zero_exact' depends on axioms: [propext, Quot.sound]
+info: BitLock/AxiomAudit.lean:964:0: 'BitLock.NextGenExactKulischFallback.approxTree_max_err_exp_bound' depends on axioms: [propext, Quot.sound]
+info: BitLock/AxiomAudit.lean:965:0: 'BitLock.NextGenExactKulischFallback.interval_rne_gate_sound' depends on axioms: [propext, Quot.sound]
+info: BitLock/AxiomAudit.lean:966:0: 'BitLock.NextGenExactKulischFallback.tree_interval_rne_sound' depends on axioms: [propext, Quot.sound]
+info: BitLock/AxiomAudit.lean:967:0: 'BitLock.NextGenExactKulischFallback.kulisch_640b_coverage_bounds' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: BitLock/AxiomAudit.lean:968:0: 'BitLock.NextGenExactKulischFallback.deferred_sign_borrow_neg_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: BitLock/AxiomAudit.lean:969:0: 'BitLock.NextGenExactKulischFallback.fp16_fixed128_unconditional_exact' does not depend on any axioms
+info: BitLock/AxiomAudit.lean:970:0: 'BitLock.NextGenExactKulischFallback.encodeExp10_injective_on_model_range' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: BitLock/AxiomAudit.lean:971:0: 'BitLock.NextGenExactKulischFallback.model_product_exp_ranges_fit_exp10' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: BitLock/AxiomAudit.lean:972:0: 'BitLock.NextGenExactKulischFallback.single_merge_double_drop_err_lt' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: BitLock/AxiomAudit.lean:973:0: 'BitLock.NextGenExactKulischFallback.k_plus_one_double_drop_bound_exp_sound' depends on axioms: [propext, Quot.sound]
+info: BitLock/AxiomAudit.lean:974:0: 'BitLock.NextGenExactKulischFallback.bit_window_interval_rne_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: BitLock/AxiomAudit.lean:975:0: 'BitLock.NextGenExactKulischFallback.uvec3_15_17_pack_roundtrip' depends on axioms: [propext, Quot.sound]
+info: BitLock/AxiomAudit.lean:976:0: 'BitLock.NextGenExactKulischFallback.meta16_13_dirty_and_nvfp4_meta16_dirty_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: BitLock/AxiomAudit.lean:977:0: 'BitLock.NextGenExactKulischFallback.err_enc_upper_bound_interval_rne_sound' depends on axioms: [propext, Quot.sound]
+info: BitLock/AxiomAudit.lean:978:0: 'BitLock.NextGenExactKulischFallback.tracked_meta16_err_enc_upper_bound_sound' depends on axioms: [propext, Quot.sound]
+✔ [44/45] Built BitLock (123ms)
+Build completed successfully (45 jobs).
 # leanchecker --fresh BitLock: EXIT 0 (PASS)

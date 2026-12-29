@@ -10,10 +10,6 @@ use super::moe_dispatch::record_moe_group_routes_bf16_with_cap_shift;
 use super::planning::*;
 use super::stage_a::*;
 use super::*;
-use crate::next_gen_runtime::abi::{
-    ACT_LAYOUT_MODE_DUAL_COLPACKED_A0_A1, ACT_LAYOUT_MODE_STANDARD_A0_A1,
-    ACT_LAYOUT_MODE_TRIPLE_COLPACKED_A0_A1_A2,
-};
 
 #[test]
 fn test_mode_a_swar_coop_split_k_saturates_r9700_compute_units() {
@@ -143,7 +139,7 @@ fn test_mode_a_swar_coop_split_k_saturates_r9700_compute_units() {
     assert_eq!(ragged_g8_tiles % 8, 0);
 
     // Large prefill already saturating >= 256 workgroups (12288 rows, 64 tokens -> 384 WGs):
-    // returns None so caller routes directly to single-pass gemm_bf16_bfp16_coop.
+    // returns None so caller routes directly to single-pass verify.
     assert_eq!(
         plan_mode_a_swar_coop_split_k(
             12288,
@@ -171,49 +167,6 @@ fn test_resolve_effective_group_k_blocks_respects_header_and_override() {
     assert_eq!(resolve_effective_group_k_blocks_with_override(16, 64, Some(64)), 16);
     assert_eq!(resolve_effective_group_k_blocks_with_override(1, 64, Some(16)), 1);
     assert_eq!(resolve_effective_group_k_blocks_with_override(8, 64, Some(3)), 8);
-}
-
-#[test]
-fn test_bitnest1r_regime_layout_mode_and_shader_selection() {
-    for token_count in [1u32, 2, 4] {
-        let mode = select_bitnest1r_act_layout_mode(token_count);
-        assert_eq!(mode, ACT_LAYOUT_MODE_TRIPLE_COLPACKED_A0_A1_A2);
-        assert_eq!(
-            select_bitnest1r_verify_shader(mode),
-            "gemm_bitnest1r_colpacked_a0a1a2_verify_coop"
-        );
-    }
-    for token_count in [5u32, 6, 8] {
-        let mode = select_bitnest1r_act_layout_mode(token_count);
-        assert_eq!(mode, ACT_LAYOUT_MODE_DUAL_COLPACKED_A0_A1);
-        assert_eq!(
-            select_bitnest1r_verify_shader(mode),
-            "gemm_bitnest1r_colpacked_a0a1_verify_coop"
-        );
-    }
-    for token_count in [9u32, 12, 16] {
-        let mode = select_bitnest1r_act_layout_mode(token_count);
-        assert_eq!(mode, ACT_LAYOUT_MODE_STANDARD_A0_A1);
-        assert_eq!(
-            select_bitnest1r_verify_shader(mode),
-            "gemm_bitnest1r_n16_verify_coop"
-        );
-    }
-    // Qwen3-8B lm_head (M=151,936, K=4,096 -> 1,187 WGs >= 256) MUST return S=1 under BitNest-1R
-    // instead of falling through to legacy gemm_bf16_bfp16_coop.
-    let lm_head_max_partials = 40 * 1024 * 1024;
-    let (lm_slices, lm_tiles, lm_bytes) = plan_bitnest1r_coop_split_k(
-        151_936,
-        4096,
-        16,
-        8,
-        64,
-        151_936u32.div_ceil(128),
-        2,
-        lm_head_max_partials,
-    )
-    .expect("Qwen3-8B BitNest-1R lm_head N=16 must plan S=1 within 40 MiB");
-    assert_eq!((lm_slices, lm_tiles, lm_bytes), (1, 64, 38_895_616));
 }
 
 #[test]

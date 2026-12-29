@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+// Cold-ONLY Exact 640-Bit Kulisch Failover Shader: `cold_kulisch_fp32_passthrough.comp`
+//   - Covers > 78-octave FP32 x FP32 adversarial cancellation (exp in [-298..+254] exact in 640-bit LDS).
+//   - Layout B (6 SSBOs):
+//       0 = w_buf, 1 = worklist_buf, 2 = act_buf, 3 = bias_buf, 4 = out_buf, 5 = aux_buf.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "exact_kulisch_dynamic.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly buffer WeightRawBuf { uint  data[]; } w_buf;
+layout(std430, binding = 1) readonly buffer WorklistBuf  { uvec4 data[]; } worklist_buf;
+layout(std430, binding = 2) readonly buffer ActRawBuf    { uint  data[]; } act_buf;
+layout(std430, binding = 3) readonly buffer BiasScaleBuf { uint  data[]; } bias_buf;
+layout(std430, binding = 4)          buffer OutputBuf    { uint  data[]; } out_buf;
+layout(std430, binding = 5) readonly buffer AuxIdxBuf    { uint  data[]; } aux_buf;
+
+void main() {
+    uint local_tid = gl_LocalInvocationID.x;
+    uvec4 job      = worklist_buf.data[gl_WorkGroupID.x];
+    uint row_idx   = job.x;
+    uint tok_idx   = job.y;
+    uint top_word  = kulisch_top_word_from_max_exp(job.z);
+    if (row_idx >= pc.M || tok_idx >= pc.N) return;
+
+    kulisch_init(local_tid);
+
+    uint a_row_stride = (pc.act_xT_u32 != 0u) ? pc.act_xT_u32 : pc.K;
+    uint a_base = (pc.token_offset + tok_idx) * a_row_stride;
+    uint w_base = pc.buf1_tiles_data_u32 + row_idx * pc.K;
+
+    [[dont_unroll]] for (uint col = local_tid; col < pc.K; col += SPEC_LOCAL_SIZE_X) {
+        uint wb = w_buf.data[w_base + col];
+        uint ab = act_buf.data[a_base + col];
+        uint we = (wb >> 23u) & 0xFFu;
+        uint wm = wb & 0x7FFFFFu;
+        uint ae = (ab >> 23u) & 0xFFu;
+        uint am = ab & 0x7FFFFFu;
+        bool w_nf = (we == 0xFFu);
+        bool a_nf = (ae == 0xFFu);
+        bool w_z  = (we == 0u && wm == 0u);
+        bool a_z  = (ae == 0u && am == 0u);
+        if (w_nf || a_nf) {
+            if ((w_nf && wm != 0u) || (a_nf && am != 0u) || (w_nf && a_z) || (a_nf && w_z)) {
+                atomicOr(s_kulisch_nonfin, 4u);
+            } else {
+                uint sgn = ((wb ^ ab) >> 31u) & 1u;
+                atomicOr(s_kulisch_nonfin, (sgn != 0u) ? 2u : 1u);
+            }
+        } else if (!w_z && !a_z) {
+            uint w_sig = (we != 0u) ? (0x00800000u | wm) : wm;
+            int  w_e2  = (we != 0u) ? (int(we) - 150) : -149;
+            uint a_sig = (ae != 0u) ? (0x00800000u | am) : am;
+            int  a_e2  = (ae != 0u) ? (int(ae) - 150) : -149;
+            uint ph, pl;
+            umulExtended(w_sig, a_sig, ph, pl);
+            kulisch_add_mag64_exp(uvec2(pl, ph), ((wb ^ ab) >> 31u) & 1u, w_e2 + a_e2, top_word);
+        }
+    }
+
+    if (local_tid == 0u && (pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+        kulisch_add_fp32_bias(bias_buf.data[pc.bias_word_offset + row_idx], top_word);
+    }
+
+    uint out_bits = kulisch_finalize_rne(local_tid, top_word, 2u);
+    if (local_tid == 0u) {
+        out_buf.data[(pc.token_offset + tok_idx) * pc.out_row_stride_u32 + row_idx] = out_bits;
+    }
+}

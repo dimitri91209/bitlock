@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: Apache-2.0
+// Cold-ONLY Exact 640-Bit Kulisch Failover Shader: `cold_kulisch_fp8_seven_octave.comp`
+//   - Format 14 (`Fp8E4M3SevenOctaveSplitDraft`): decodes exact E4M3FN bytes from Buffer 1 + Buffer 2,
+//     fuses exact BF16 `weight_scale` into i32 product (`|w*x*s| <= 975,375 < 2^20`, exp in [-275..253]
+//     strictly inside `KULISCH_BASE_EXP2 = -298`), adds optional BF16 bias, writes single final RNE.
+//   - Triggered strictly via GPU-resident ping-pong `vkCmdDispatchIndirect` (`0` D2H sync).
+//   - 100% Pure Integer Core Vulkan 1.3 (`0 OpTypeFloat`, `0 OpUDiv`, `0 shaderInt64`, `SpecId 0..5`).
+//   - Layout B (6 SSBOs):
+//       0 = primary_weight_buf, 1 = secondary_weight_buf, 2 = raw_act_buf,
+//       3 = bias_buf, 4 = out_buf (read-modify-write atomics), 5 = worklist_buf.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "exact_kulisch_dynamic.glsl"
+#include "fp8_seven_octave_abi.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly buffer PrimaryWeightBuffer   { uint  data[]; } primary_weight_buf;
+layout(std430, binding = 1) readonly buffer SecondaryWeightBuffer { uint  data[]; } secondary_weight_buf;
+layout(std430, binding = 2) readonly buffer RawBf16ActBuffer      { uint  data[]; } raw_act_buf;
+layout(std430, binding = 3) readonly buffer BiasBuffer            { uint  data[]; } bias_buf;
+layout(std430, binding = 4)          buffer OutputBuffer          { uint  data[]; } out_buf;
+layout(std430, binding = 5) readonly buffer WorklistBuffer        { uvec4 data[]; } worklist_buf;
+
+shared uint s_esc_cnt[32];
+
+void main() {
+    uint local_tid = gl_LocalInvocationID.x;
+    uvec4 job      = worklist_buf.data[gl_WorkGroupID.x];
+    uint row_idx   = job.x;
+    uint tok_idx   = job.y;
+    uint top_word  = kulisch_top_word_from_max_exp(job.z);
+    if (row_idx >= pc.M || tok_idx >= pc.N) return;
+
+    kulisch_init(local_tid);
+
+    uint sc_sign, sc_sig, sc_nf;
+    int  sc_exp;
+    fp8_decode_bf16_exact(pc.weight_scale_bf16_u32 & 0xFFFFu, sc_sign, sc_sig, sc_exp, sc_nf);
+
+    uint row_tile_idx = row_idx >> 4u;
+    uint row_local    = row_idx & 15u;
+    uint act_tok_base = pc.act_raw_bf16_base_u32 + (pc.token_offset + tok_idx) * pc.raw_act_token_stride_u32;
+
+    [[dont_unroll]] for (uint blk = 0u; blk < pc.num_blk64; ++blk) {
+        uint tile_idx = row_tile_idx * pc.num_blk64 + blk;
+        uint t1_base  = pc.buf1_tiles_data_u32 + tile_idx * FP8_BUF1_TILE_STRIDE_U32;
+        uint t2_off   = secondary_weight_buf.data[pc.buf2_tile_off_u32 + tile_idx];
+        uint t2_base  = pc.buf2_tiles_data_u32 + t2_off;
+        uint anc0     = primary_weight_buf.data[t1_base + 0u];
+        uint anc1     = primary_weight_buf.data[t1_base + 1u];
+        uint row_anchor = fp8_extract_row_anchor_exp(anc0, anc1, row_local);
+
+        // Compute escape counts across all 32 half-rows (exact prefix for both k_half=0 and k_half=1).
+        if (local_tid < 32u) {
+            uint nib_off = t1_base + FP8_BUF1_OFF_NIB4_U32 + (local_tid << 2u);
+            uint n0 = primary_weight_buf.data[nib_off + 0u];
+            uint n1 = primary_weight_buf.data[nib_off + 1u];
+            uint n2 = primary_weight_buf.data[nib_off + 2u];
+            uint n3 = primary_weight_buf.data[nib_off + 3u];
+            s_esc_cnt[local_tid] =
+                uint(bitCount(((n0 >> 3u) & (n0 >> 2u) & (n0 >> 1u)) & 0x11111111u)) +
+                uint(bitCount(((n1 >> 3u) & (n1 >> 2u) & (n1 >> 1u)) & 0x11111111u)) +
+                uint(bitCount(((n2 >> 3u) & (n2 >> 2u) & (n2 >> 1u)) & 0x11111111u)) +
+                uint(bitCount(((n3 >> 3u) & (n3 >> 2u) & (n3 >> 1u)) & 0x11111111u));
+        }
+        barrier();
+
+        if (local_tid < 2u) {
+            uint k_half     = local_tid;
+            uint lane32     = (k_half << 4u) + row_local;
+            uint esc_rank   = 0u;
+            [[dont_unroll]] for (uint i = 0u; i < lane32; ++i) esc_rank += s_esc_cnt[i];
+
+            uint nib_off  = t1_base + FP8_BUF1_OFF_NIB4_U32 + (lane32 << 2u);
+            uint sign_w   = primary_weight_buf.data[t1_base + FP8_BUF1_OFF_SIGN_U32 + lane32];
+            uint m10_w0   = secondary_weight_buf.data[t2_base + FP8_BUF2_OFF_M10_U32 + (lane32 << 1u) + 0u];
+            uint m10_w1   = secondary_weight_buf.data[t2_base + FP8_BUF2_OFF_M10_U32 + (lane32 << 1u) + 1u];
+            uint esc_base = t2_base + FP8_BUF2_OFF_ESC_EXP_U32;
+
+            [[dont_unroll]] for (uint q = 0u; q < 8u; ++q) {
+                uint nw         = primary_weight_buf.data[nib_off + (q >> 1u)];
+                uint nib_half16 = ((q & 1u) != 0u) ? (nw >> 16u) : (nw & 0xFFFFu);
+                uint m10_w      = (q < 4u) ? m10_w0 : m10_w1;
+                uint m10_byte   = (m10_w >> ((q & 3u) << 3u)) & 0xFFu;
+                uint s_nib4     = (sign_w >> (q << 2u)) & 0xFu;
+
+                [[dont_unroll]] for (uint i = 0u; i < 4u; ++i) {
+                    uint col = (blk << 6u) + (k_half << 5u) + (q << 2u) + i;
+                    uint nib = (nib_half16 >> (i << 2u)) & 0xFu;
+                    uint c   = nib >> 1u;
+                    uint m3  = ((nib & 1u) << 2u) | ((m10_byte >> (i << 1u)) & 3u);
+                    uint sb  = (s_nib4 >> i) & 1u;
+                    uint raw_exp;
+                    if (c < 7u) {
+                        raw_exp = row_anchor - c;
+                    } else {
+                        uint ew = secondary_weight_buf.data[esc_base + (esc_rank >> 3u)];
+                        raw_exp = (ew >> ((esc_rank & 7u) << 2u)) & 0xFu;
+                        esc_rank += 1u;
+                    }
+                    if (col < pc.K) {
+                        uint fp8_byte      = (sb << 7u) | (raw_exp << 3u) | m3;
+                        uint act_pair_word = raw_act_buf.data[act_tok_base + (col >> 1u)];
+                        uint act_bf16      = (act_pair_word >> ((col & 1u) << 4u)) & 0xFFFFu;
+                        if (act_bf16 != 0u || sc_nf != 0u || (fp8_byte & 0x7Fu) == 0x7Fu) {
+                            fp8_kulisch_add_scaled_bf16(fp8_byte, act_bf16, sc_sign, sc_sig, sc_exp, sc_nf, top_word);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    uint out_dtype = pc_out_dtype();
+    if (local_tid == 0u && (pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+        if (out_dtype == DTYPE_FP32) {
+            kulisch_add_fp32_bias(bias_buf.data[pc.bias_word_offset + row_idx], top_word);
+        } else {
+            uint b_pair = bias_buf.data[pc.bias_word_offset + (row_idx >> 1u)];
+            kulisch_add_bf16_bias((b_pair >> ((row_idx & 1u) << 4u)) & 0xFFFFu, top_word);
+        }
+    }
+
+    uint mode_id  = (out_dtype == DTYPE_FP32) ? 2u : 0u;
+    uint out_bits = kulisch_finalize_rne(local_tid, top_word, mode_id);
+    if (local_tid == 0u) {
+        uint out_row_base = (pc.token_offset + tok_idx) * pc.out_row_stride_u32;
+        if (out_dtype == DTYPE_FP32) {
+            out_buf.data[out_row_base + row_idx] = out_bits;
+        } else {
+            uint word_idx = out_row_base + (row_idx >> 1u);
+            uint shift    = (row_idx & 1u) << 4u;
+            uint mask     = ~(0xFFFFu << shift);
+            atomicAnd(out_buf.data[word_idx], mask);
+            atomicOr(out_buf.data[word_idx], (out_bits & 0xFFFFu) << shift);
+        }
+    }
+}

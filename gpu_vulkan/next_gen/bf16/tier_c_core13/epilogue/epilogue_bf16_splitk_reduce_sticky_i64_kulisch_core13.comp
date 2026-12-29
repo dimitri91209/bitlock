@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+// Split-K StickyAccI64 Reduction with Zero-D2H Cold Kulisch Failover:
+//   `splitk_reduce_sticky_i64_kulisch.comp` (Layout A, 4 SSBOs)
+//   - Same exact reduction as `splitk_reduce_sticky_i64.comp` + emits flagged dirty rows
+//     into `kulisch_buf` (binding 3) for `vkCmdDispatchIndirect` (`0` D2H sync).
+//   - 100% Pure Integer Core Vulkan 1.3 (`0 OpTypeFloat`, `0 OpUDiv`, `0 shaderInt64`, `SpecId 0..5`).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout A (4 SSBOs: 0=partials, 1=bias, 2=output, 3=kulisch_cold_buf)
+layout(std430, binding = 0) readonly  buffer SplitKPartialsBuffer { uvec4 data[]; } partials_buf;
+layout(std430, binding = 1) readonly  buffer BiasOrScaleBuffer    { uint  data[]; } bias_buf;
+layout(std430, binding = 2) writeonly buffer OutputTensorBuffer   { uint  data[]; } output_buf;
+layout(std430, binding = 3)           buffer KulischColdBuf       { uint  data[]; } kulisch_buf;
+
+void main() {
+    uint global_token_idx = gl_WorkGroupID.y;
+    if (global_token_idx >= pc.N) return;
+
+    uint out_dtype       = pc_out_dtype();
+    bool is_fp32_output  = (out_dtype == DTYPE_FP32);
+    bool is_fp16_output  = (out_dtype == DTYPE_FP16);
+    uint slot_idx        = ((pc.flags & PC_FLAG_KULISCH_SLOT_1) != 0u) ? 1u : 0u;
+    if (gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u && gl_LocalInvocationID.x == 0u) {
+        kulisch_buf.data[(slot_idx ^ 1u) * 64u] = 0u;
+    }
+    uint k_log2_ceil     = (pc.K <= 1u) ? 0u : uint(findMSB(pc.K - 1u) + 1);
+    uint out_dt_id       = is_fp32_output ? 2u : (is_fp16_output ? 1u : 0u);
+    uint output_item_idx = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint base_row_idx    = is_fp32_output ? output_item_idx : (output_item_idx << 1u);
+    if (base_row_idx >= pc.M) return;
+
+    uint rows_per_item      = is_fp32_output ? 1u : 2u;
+    uint packed_output_word = 0u;
+
+    [[dont_unroll]] for (uint row_offset_idx = 0u; row_offset_idx < rows_per_item; ++row_offset_idx) {
+        uint target_row_idx = base_row_idx + row_offset_idx;
+        uint output_bits    = 0u;
+        if (target_row_idx < pc.M) {
+            uint base_partial_idx = (global_token_idx * pc.M + target_row_idx) * pc.split_k_slices;
+            StickyAccI64 row_accumulator = sticky_i64_zero();
+            [[dont_unroll]] for (uint slice_idx = 0u; slice_idx < pc.split_k_slices; ++slice_idx) {
+                StickyAccI64 partial_slice = sticky_i64_unpack_uvec4(partials_buf.data[base_partial_idx + slice_idx]);
+                row_accumulator = sticky_merge_i64(row_accumulator, partial_slice);
+            }
+            if ((pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+                StickyAccI64 bias_accumulator;
+                if (is_fp32_output) {
+                    bias_accumulator = sticky_i64_from_fp32_bits(bias_buf.data[pc.bias_word_offset + target_row_idx]);
+                } else {
+                    uint bias_pair_word = bias_buf.data[pc.bias_word_offset + (target_row_idx >> 1u)];
+                    uint bias_half16    = (bias_pair_word >> ((target_row_idx & 1u) << 4u)) & 0xFFFFu;
+                    bias_accumulator    = is_fp16_output
+                        ? sticky_i64_from_fp16_bits(bias_half16)
+                        : sticky_i64_from_bf16_bits(bias_half16);
+                }
+                row_accumulator = sticky_merge_i64(row_accumulator, bias_accumulator);
+            }
+            output_bits = is_fp32_output
+                ? sticky_i64_to_fp32_rne(row_accumulator)
+                : (is_fp16_output ? sticky_i64_to_fp16_rne(row_accumulator)
+                                  : sticky_i64_to_bf16_rne(row_accumulator));
+            if (sticky64_interval_needs_cold(row_accumulator, k_log2_ceil, out_dt_id)) {
+                uint wl_idx = atomicAdd(kulisch_buf.data[slot_idx * 64u], 1u);
+                uint wl_off = 128u + (wl_idx << 2u);
+                kulisch_buf.data[wl_off + 0u] = target_row_idx;
+                kulisch_buf.data[wl_off + 1u] = global_token_idx;
+                kulisch_buf.data[wl_off + 2u] = 1023u;
+                kulisch_buf.data[wl_off + 3u] = (row_accumulator.flags >> STICKY64_ERR_EXP_SHIFT) & STICKY64_EXP_MASK;
+            }
+        }
+        if (is_fp32_output) {
+            packed_output_word = output_bits;
+        } else {
+            packed_output_word |= (output_bits << (row_offset_idx << 4u));
+        }
+    }
+
+    output_buf.data[(pc.token_offset + global_token_idx) * pc.out_row_stride_u32 + output_item_idx] = packed_output_word;
+}

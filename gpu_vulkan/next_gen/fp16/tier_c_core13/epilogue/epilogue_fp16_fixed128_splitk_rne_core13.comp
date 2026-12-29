@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure-Integer FP16 Fixed128 Split-K Reduction + Optional Bias + Single Final RNE Epilogue
+//   - Format 0 Verbatim FP16, Layout C (3 SSBOs), 112 B MatrixPushConstants, SpecId 0..5
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 OpUDiv, 0 shaderInt64)
+//   - Reduces 16 B uvec4 Fixed128 partials (unreachable 0x7F000000 | nf non-finite sentinel)
+//   - Unconditionally Kulisch-exact for K < 2^40 (0 cold pass, 0 D2H sync).
+//
+// Used by: engine/src/next_gen_runtime/dispatch_matrix/linear_single.rs
+// Calls:   common_abi.glsl, sticky_i64_uvec2.glsl, fp16_fixed128.glsl
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "sticky_i64_uvec2.glsl"
+#include "fp16_fixed128.glsl"
+#include "fp16_fixed128_f32_bias.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Layout C (3 SSBOs) — matches `splitk_reduce_sticky_i64.comp`.
+layout(std430, binding = 0) readonly  buffer PartialsBuf { uvec4 data[]; } partials_buf;
+layout(std430, binding = 1) readonly  buffer BiasBuf     { uint  data[]; } bias_buf;
+layout(std430, binding = 2) writeonly buffer OutBuf      { uint  data[]; } out_buf;
+
+uint finalize_fp16_f128_row(uvec4 acc, uint nf, uint global_row, bool is_fp32_out, bool has_bias) {
+    uint ext_sgn = 0u;
+    uint ext_nz  = 0u;
+    if (has_bias) {
+        if (is_fp32_out) {
+            return fp16_fixed128_finalize_with_fp32_bias(acc, nf, bias_buf.data[pc.bias_word_offset + global_row]);
+        } else {
+            uint bw = bias_buf.data[pc.bias_word_offset + (global_row >> 1u)];
+            fp16_f128_add_fp16_bias(acc, nf, (bw >> ((global_row & 1u) << 4u)) & 0xFFFFu);
+        }
+    }
+    return fp16_f128_to_rne(acc, nf, is_fp32_out, ext_sgn, ext_nz);
+}
+
+void main() {
+    uint item = gl_WorkGroupID.x * SPEC_LOCAL_SIZE_X + gl_LocalInvocationID.x;
+    uint tok  = gl_WorkGroupID.y;
+    if (tok >= pc.N) return;
+
+    bool is_fp32_out = (pc_out_dtype() == DTYPE_FP32);
+    bool has_bias    = (pc.flags & PC_FLAG_HAS_BIAS) != 0u;
+    uint slices      = max(pc.split_k_slices, 1u);
+
+    if (is_fp32_out) {
+        if (item >= pc.M) return;
+        uint p_base = (tok * pc.M + item) * slices;
+        uvec4 acc = uvec4(0u);
+        uint  nf  = 0u;
+        [[dont_unroll]] for (uint s = 0u; s < slices; ++s) {
+            fp16_f128_merge_splitk(acc, nf, partials_buf.data[p_base + s]);
+        }
+        out_buf.data[(pc.token_offset + tok) * pc.out_row_stride_u32 + item] =
+            finalize_fp16_f128_row(acc, nf, item, true, has_bias);
+    } else {
+        uint row0 = item << 1u;
+        if (row0 >= pc.M) return;
+        uint packed = 0u;
+        [[dont_unroll]] for (uint h = 0u; h < 2u; ++h) {
+            uint r = row0 + h;
+            if (r < pc.M) {
+                uint p_base = (tok * pc.M + r) * slices;
+                uvec4 acc = uvec4(0u);
+                uint  nf  = 0u;
+                [[dont_unroll]] for (uint s = 0u; s < slices; ++s) {
+                    fp16_f128_merge_splitk(acc, nf, partials_buf.data[p_base + s]);
+                }
+                packed |= (finalize_fp16_f128_row(acc, nf, r, false, has_bias) & 0xFFFFu) << (h << 4u);
+            }
+        }
+        out_buf.data[(pc.token_offset + tok) * pc.out_row_stride_u32 + item] = packed;
+    }
+}

@@ -11,7 +11,14 @@ BitLock is a **data-free, bit-exact weight compressor and zero-decompression Vul
 
 It shrinks checkpoints without rounding a single weight bit, then drives the compressed tiles directly on the GPU via Vulkan 1.3+ SPIR-V compute shaders from a pure-Rust host runtime, with effective mantissa reduction via self-speculative decode for near-quantized speeds at full accuracy, plus pre-vendored `tokenizers` and `minijinja` built in for native offline chat templating. No Python, PyTorch, CUDA, or ROCm required.
 
-[Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [CLI & Serving](docs/CLI_AND_SERVING.md) · [Web UI Tour](docs/WEB_UI.md) · [Releases](https://github.com/dimitri91209/bitlock/releases) · [Proofs (825 Lean theorems)](proofs/README.md) · [Known Issues](KNOWN_ISSUES.md) · [DOI](https://doi.org/10.5281/zenodo.24671233) · [Apache-2.0](LICENSE)
+[Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [CLI & Serving](docs/CLI_AND_SERVING.md) · [Web UI Tour](docs/WEB_UI.md) · [Releases](https://github.com/dimitri91209/bitlock/releases) · [Proofs (846 Lean theorems)](proofs/README.md) · [Known Issues](KNOWN_ISSUES.md) · [DOI](https://doi.org/10.5281/zenodo.24671233) · [Apache-2.0](LICENSE)
+
+> [!IMPORTANT]
+> **Set `--compute-units <N>` for Peak GPU Throughput:** Vulkan has no standard API to query your GPU's Compute Unit (**AMD CU / NVIDIA SM / Intel Xe-Core**) count directly, so BitLock falls back to an estimate (`64` discrete / `16` integrated) unless configured. Look up your GPU's CU / SM / Xe-Core count and pass `--compute-units <N>` (or set `BITLOCK_COMPUTE_UNITS=<N>`, `compute_units:` in `bitlock.yaml`, or update it **live in the Web UI Settings drawer** without unloading the model):
+> ```bash
+> ./engine/target/release/bitlock --serve --models-dir ./models --compute-units 64 --open
+> ./engine/target/release/bitlock generate --model ./models/Qwen3-8B-bitlock --compute-units 128 --prompt "Hello"
+> ```
 
 ---
 
@@ -54,7 +61,7 @@ BitLock has two parts designed around each other:
 ## Exactness Boundary
 
 - **Weight storage and round-trip:** 100% bit-exact across all 7 input dtypes (0 byte mismatches vs. unmodified `.safetensors`).
-- **Quantized matmuls, ExactFunnel, ConvND, MoE combine, speculative verify/rollback, and unquantized pure-integer Vulkan:** 100% pure integer (`0 OpTypeFloat`) across all 173 `gpu_vulkan/next_gen/` shaders (70 in `bf16/` + 103 across `fp16`/`fp32`/`fp8`/`int8`/`gptq_int4`/`nvfp4`), the 8 live `gpu_vulkan/conv/` shaders, and the 4 speculative verify/rollback shaders in `gpu_vulkan/backbone/`, up to one final round-to-nearest-even cast (`185/271` active `.spv` binaries total).
+- **Quantized matmuls, ExactFunnel, ConvND, MoE combine, speculative verify/rollback, and unquantized pure-integer Vulkan:** 100% pure integer (`0 OpTypeFloat`, `0` GPU LUTs) across all 184 `gpu_vulkan/next_gen/` shaders (58 in `bf16/` + 126 across `fp16`/`fp32`/`fp8`/`int8`/`gptq_int4`/`nvfp4`), all 8 live `gpu_vulkan/conv/` shaders, and 6 `gpu_vulkan/backbone/` shaders (4 speculative verify/rollback + 2 `elem_residual_add_fp16`), up to one final round-to-nearest-even cast (`198/294` active `.spv` binaries total), backed by `0`-D2H cold `640`-bit LDS Kulisch failover and unconditional hot `128`-bit `Fixed128` for unscaled `FP16 × FP16`.
 - **Activation backbone (`gpu_vulkan/backbone/`):** Still uses FP32 reductions and SPIR-V transcendentals (`rsqrt`, `exp`, `sin`/`cos`, `erf`, `tanh`), which allow 1–4 ULP vendor differences. Full cross-vendor bitwise determinism is on the roadmap (Item 1 below).
 - **Parity vs. PyTorch / hipBLASLt:** Standard BLAS matmuls use order-dependent FP32 accumulation trees, while BitLock uses single-RNE integer accumulation. Matching 0 greedy flips against PyTorch is an empirical check rather than a universal guarantee across arbitrary prompts.
 
@@ -62,7 +69,7 @@ BitLock has two parts designed around each other:
 
 ## Supported Models & Architectures
 
-**Verified end-to-end (13/13, 0 flips):** Llama / TinyLlama, Qwen3, OLMoE, and GPT-NeoX / Pythia across BF16, FP16, FP32, FP8 E4M3, W8A8 INT8, GPTQ INT4, and NVFP4.
+**Verified end-to-end (9/9 canonical models across all 7 input dtypes, 0 flips):** Llama / TinyLlama, Qwen3, OLMoE, and GPT-NeoX / Pythia across BF16, FP16, FP32, FP8 E4M3, W8A8 INT8, GPTQ INT4, and NVFP4.
 
 **Built into the runtime:**
 
@@ -83,29 +90,23 @@ BitLock has two parts designed around each other:
 
 ## Benchmarks (AMD Radeon AI PRO R9700, Vulkan 1.3+)
 
-256-token shared-question decode from [scripts/run_canonical_benchmark.py](scripts/run_canonical_benchmark.py) and [benchmarks/canonical_benchmark_results.json](benchmarks/canonical_benchmark_results.json) (2026-12-24, 3-iter median, zero extra env vars). Speed is measured strictly against native unquantized HuggingFace + PyTorch ROCm (N/A where unsupported on gfx1201); pure-integer unquantized Vulkan is used strictly for exactness checks. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for methodology and full tables.
+256-token shared-question decode from [scripts/run_canonical_benchmark.py](scripts/run_canonical_benchmark.py) and [benchmarks/canonical_benchmark_results.json](benchmarks/canonical_benchmark_results.json) (2026-12-29, 3-iter median, zero extra env vars, 0 GPU LUTs, unconditional Kulisch-equivalent exact accumulation). Speed is measured strictly against native unquantized HuggingFace + PyTorch ROCm (N/A where unsupported on gfx1201); pure-integer unquantized Vulkan is used strictly for exactness checks. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for methodology and full tables.
 
 | Model (Dtype, Format ID) | Disk Size (Saved) | BitLock 256t | vs. Native HF (Eager / Graph) | Flips vs. Pure-Int VK |
 | :--- | :---: | :---: | :---: | :---: |
-| Qwen3-8B (BF16, ID 10) | 16.38 → 11.94 GB (−27.1%) | **34.15 tok/s** | 1.11x / 1.15x | 0 / 576 |
-| OLMoE-1B-7B (BF16, ID 10) | 13.84 → 9.95 GB (−28.1%) | **111.17 tok/s** | 1.74x / N/A | 0 / 576 |
-| OLMoE-1B-7B (FP8 E4M3, ID 14) | 7.13 → 6.36 GB (−10.8%) | **89.52 tok/s** | 3.88x / N/A | 0 / 576 |
-| OLMoE-1B-7B (W8A8 INT8, ID 7) | 7.14 → 6.59 GB (−7.6%) | **118.55 tok/s** | 8.22x / N/A | 0 / 576 |
-| OLMoE-1B-7B (NVFP4, ID 9) | 4.19 → 3.98 GB (−5.0%) | **82.29 tok/s** | N/A | 0 / 576 |
-| OLMoE-1B-7B (GPTQ INT4, ID 13) | 3.92 → 3.70 GB (−5.6%) | **73.41 tok/s** | N/A | 0 / 576 |
-| TinyLlama-1.1B (BF16, ID 10) | 2.20 → 1.60 GB (−27.5%) | **148.43 tok/s** | 1.16x / 1.15x | 0 / 576 |
-| Pythia-410M (FP16, ID 11) | 911 → 875 MB (−4.0%) | **192.70 tok/s** | 1.13x / 0.78x | 0 / 576 |
-| TinyLlama-1.1B (FP32, ID 12) | 4.40 → 3.90 GB (−11.4%) | **60.25 tok/s** | 1.58x / 1.54x | 0 / 576 |
-| TinyLlama-1.1B (FP8 E4M3, ID 14) | 1.23 → 1.07 GB (−13.1%) | **119.43 tok/s** | 1.39x / 1.05x | 0 / 576 |
-| TinyLlama-1.1B (W8A8 INT8, ID 7) | 1.23 → 1.08 GB (−12.1%) | **115.05 tok/s** | 2.33x / 1.56x | 0 / 576 |
-| TinyLlama-1.1B (GPTQ INT4, ID 13) | 768 → 676 MB (−12.0%) | **119.89 tok/s** | N/A | 0 / 576 |
-| TinyLlama-1.1B (NVFP4, ID 9) | 807 → 727 MB (−9.9%) | **182.47 tok/s** | N/A | 0 / 576 |
+| Qwen3-8B (BF16, ID 10) | 16.38 → 11.94 GB (−27.1%) | **37.05 tok/s** | 1.18x / 1.25x | 0 / 576 |
+| OLMoE-1B-7B (BF16, ID 10) | 13.84 → 9.95 GB (−28.1%) | **120.88 tok/s** | 1.84x / N/A | 0 / 576 |
+| TinyLlama-1.1B (BF16, ID 10) | 2.20 → 1.60 GB (−27.5%) | **198.49 tok/s** | 1.56x / 1.55x | 0 / 576 |
+| Pythia-410M (FP16, ID 11) | 911 → 875 MB (−4.0%) | **263.33 tok/s** | 1.61x / 1.06x | 0 / 576 |
+| TinyLlama-1.1B (FP32, ID 12) | 4.40 → 3.90 GB (−11.4%) | **60.41 tok/s** | 1.58x / 1.55x | 0 / 576 |
+| TinyLlama-1.1B (FP8 E4M3, ID 14) | 1.23 → 1.07 GB (−13.1%) | **148.52 tok/s** | 1.72x / 1.30x | 0 / 576 |
+| TinyLlama-1.1B (W8A8 INT8, ID 7) | 1.23 → 1.08 GB (−12.1%) | **175.20 tok/s** | 3.57x / 2.37x | 0 / 576 |
+| TinyLlama-1.1B (GPTQ INT4, ID 13) | 768 → 678 MB (−11.8%) | **155.15 tok/s** | N/A | 0 / 576 |
+| TinyLlama-1.1B (NVFP4, ID 9) | 807 → 727 MB (−9.9%) | **210.05 tok/s** | N/A | 0 / 576 |
 
-*13/13 checkpoints pass 3 × 192 free-running greedy tokens (0/7,488 flips, 0 ties, max first logit diff 0.0, Eager & Graph) against pure-integer unquantized Vulkan. TinyLlama-Chat checkpoints use the native chat template across all engines so decode runs the full 256 tokens. Native HF/ROCm uses rocBLAS on FP32, `torch._scaled_mm` on FP8, and `torch._int_mm` on INT8.*
+*9/9 canonical checkpoints pass 3 × 192 free-running greedy tokens (0/5,184 flips, 0 ties, max first logit diff 0.0, Eager & Graph) against pure-integer unquantized Vulkan and beat both native HF Eager and HF Graph across every HF-supported dtype. TinyLlama-Chat checkpoints use the native chat template across all engines so decode runs the full 256 tokens. Native HF/ROCm uses rocBLAS on FP32, `torch._scaled_mm` on FP8, and `torch._int_mm` on INT8.*
 
-*Post-snapshot dense BF16 update (`v0.6.0`, 2026-12-25, `--skip-hf`, zero format changes, 0/576 flips and 0.0 max first logit diff each): TinyLlama-1.1B reached **194.63 tok/s** (1.51x HF graph, 200.75 tok/s at 128t), Qwen3-8B reached **36.39 tok/s** (1.18x HF eager / 1.22x HF graph, 35.45 tok/s at 128t), and OLMoE-1B-7B reached **117.95 tok/s** (1.84x HF eager). `benchmarks/canonical_benchmark_results.json` still reflects the 2026-12-24 snapshot above.*
-
-**Static & stochastic verification:** 825 Lean 4.35.0 theorems across 36 proof modules (0 `sorryAx`, `leanchecker --fresh` passes), 271 compiled Vulkan SPIR-V shaders (98 in `gpu_vulkan/bin/` + 173 in `gpu_vulkan/next_gen/` across 7 dtypes, tracked in `gpu_vulkan/shader_manifest.json`), and 9/9 non-greedy stochastic models verified (0/64 seeded `N=1` flips on all 9/9, 0/32 self-speculative penalty-argmax flips on all 7/7 Mode-A checkpoints while INT8 and NVFP4 run direct `N=1`; faster than native HF/ROCm eager across all 7/7 HF-supported checkpoints and HF graph on 4/6 graph-supported checkpoints, with GPTQ INT4 and NVFP4 `N/A` on HF/ROCm in [benchmarks/canonical_stochastic_benchmark_results.json](benchmarks/canonical_stochastic_benchmark_results.json)).
+**Static & stochastic verification:** 846 Lean 4.35.0 theorems across 37 imported proof modules / 42 files (0 `sorryAx`, `leanchecker --fresh` passes), 294 compiled Vulkan SPIR-V shaders (110 in `gpu_vulkan/bin/` + 184 in `gpu_vulkan/next_gen/` across 7 dtypes, 0 GPU LUTs, tracked in `gpu_vulkan/shader_manifest.json`), and 9/9 non-greedy stochastic models verified (0/64 seeded `N=1` flips on all 9/9, 0/32 self-speculative penalty-argmax flips on all 7/7 Mode-A checkpoints while INT8 and NVFP4 run direct `N=1`; faster than native HF/ROCm eager across all 7/7 HF-supported checkpoints and HF graph on 4/6 graph-supported checkpoints, with GPTQ INT4 and NVFP4 `N/A` on HF/ROCm in [benchmarks/canonical_stochastic_benchmark_results.json](benchmarks/canonical_stochastic_benchmark_results.json)).
 
 ---
 
@@ -131,13 +132,13 @@ CARGO_BUILD_JOBS=8 cargo build --manifest-path engine/Cargo.toml --release --off
 
 ./engine/target/release/bitlock model-bench \
   --model ./models/OLMoE-1B-7B-0924-Instruct-bitlock \
-  --backend vulkan --graph --gen-tokens 256 --max-seq-len 1024
+  --backend vulkan --compute-units 64 --graph --gen-tokens 256 --max-seq-len 1024
 
 python3 scripts/run_canonical_benchmark.py --output benchmarks/canonical_benchmark_results.json
 
-# 5. Start the offline OpenAI-compatible server + web UI (add --lan for phone/LAN access)
+# 5. Start the offline OpenAI-compatible server + web UI (add --lan for phone/LAN access; pass your GPU's CU/SM/Xe-Core count via --compute-units)
 ./engine/target/release/bitlock --serve \
-  --models-dir ./models --port 8096 --open
+  --models-dir ./models --compute-units 64 --port 8096 --open
 ```
 
 For OpenCode/Lemonade configs, KV-cache sizing, CLI flags, environment variables, and shader/Lean rebuild steps, see [docs/CLI_AND_SERVING.md](docs/CLI_AND_SERVING.md).

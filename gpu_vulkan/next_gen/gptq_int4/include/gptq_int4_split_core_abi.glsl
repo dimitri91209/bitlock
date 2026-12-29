@@ -59,6 +59,7 @@ const uint GPTQ_PC_FLAG_QZEROS_PLUS_ONE  = 1u << 11u;
 const uint GPTQ_PC_FLAG_IS_SPLIT_K_PASS1 = 1u << 12u;
 const uint GPTQ_PC_FLAG_IS_DRAFT_MODE    = 1u << 13u;
 const uint GPTQ_PC_FLAG_IS_MOE_3D        = 1u << 14u;
+const uint GPTQ_PC_FLAG_KULISCH_SLOT_1   = 1u << 29u;
 
 uint gptq_out_dtype() { return gpc.flags & 0xFu; }
 uint gptq_act_dtype() { return (gpc.flags >> 4u) & 0xFu; }

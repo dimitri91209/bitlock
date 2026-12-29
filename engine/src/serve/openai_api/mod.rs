@@ -13,6 +13,7 @@
 
 mod completions;
 mod media;
+mod media_decode;
 mod router;
 mod types;
 
@@ -23,8 +24,10 @@ pub use media::{
     extract_media_payload, normalize_messages, parse_stop_sequences, AudioPayload, ImagePayload,
     MediaPayload, MediaTensorPayload, NormalizedMessage, VideoPayload,
 };
+pub use media_decode::{decode_media_for_spec, find_ffmpeg_exe, smart_resize_dims};
 pub use router::{run_http_server, run_http_server_rebindable, ServeState};
 pub use types::{
     CkptConfigSnapshot, EngineStatusSnapshot, GenerationParams, GenerationStats, LoadModelRequest,
-    ServeEngine, ServerVersions, UpdateCkptConfigRequest,
+    RuntimeConfigSnapshot, ServeEngine, ServerVersions, UpdateCkptConfigRequest,
+    UpdateRuntimeConfigRequest,
 };

@@ -607,7 +607,7 @@ impl ServeState {
                         "prefill_ms": stats.prefill_ms,
                         "decode_tok_s": stats.decode_tok_s,
                         "kv_cache_hit_tokens": stats.kv_cache_hit_tokens,
-                        "aborted": stats.finish_reason == "abort",
+                        "aborted": stats.finish_reason == "abort" && !stop_buf.is_stopped(),
                     }
                 });
                 let _ = sse.send_json(&end_chunk);

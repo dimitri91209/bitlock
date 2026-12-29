@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+// Cold-ONLY Exact 640-Bit Kulisch Failover Shader: `cold_kulisch_moe_combine.comp`
+//   - Layout D (5 SSBOs):
+//       0 = exp_out (BF16 [N*top_k, M]), 1 = shared_out (BF16 [N, M]), 2 = router_w (BF16 [N, top_k]),
+//       3 = out_buf (BF16 [N, M], atomicAnd/atomicOr), 4 = worklist_buf.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#include "common_abi.glsl"
+#include "exact_kulisch_dynamic.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+layout(std430, binding = 0) readonly buffer ExpertOutBuf { uint  data[]; } exp_out;
+layout(std430, binding = 1) readonly buffer SharedExpBuf { uint  data[]; } shared_out;
+layout(std430, binding = 2) readonly buffer RouterWBuf   { uint  data[]; } router_w;
+layout(std430, binding = 3)          buffer OutCombined  { uint  data[]; } out_buf;
+layout(std430, binding = 4) readonly buffer WorklistBuf  { uvec4 data[]; } worklist_buf;
+
+void main() {
+    uint local_tid = gl_LocalInvocationID.x;
+    uvec4 job      = worklist_buf.data[gl_WorkGroupID.x];
+    uint col       = job.x;
+    uint tok       = job.y;
+    uint top_word  = kulisch_top_word_from_max_exp(job.z);
+    if (col >= pc.M || tok >= pc.N) return;
+
+    kulisch_init(local_tid);
+
+    uint top_k    = pc.num_experts_or_survivors;
+    uint pair_idx = col >> 1u;
+    uint half_sh  = (col & 1u) << 4u;
+
+    [[dont_unroll]] for (uint k = local_tid; k < top_k; k += SPEC_LOCAL_SIZE_X) {
+        uint rw_idx = tok * top_k + k;
+        uint rw16   = (router_w.data[rw_idx >> 1u] >> ((rw_idx & 1u) << 4u)) & 0xFFFFu;
+        uint eo16   = (exp_out.data[rw_idx * pc.out_row_stride_u32 + pair_idx] >> half_sh) & 0xFFFFu;
+        kulisch_add_bf16_product(eo16, rw16, top_word);
+    }
+    if (local_tid == 0u && (pc.flags & PC_FLAG_HAS_BIAS) != 0u) {
+        uint sh16 = (shared_out.data[tok * pc.out_row_stride_u32 + pair_idx] >> half_sh) & 0xFFFFu;
+        kulisch_add_bf16_bias(sh16, top_word);
+    }
+
+    uint out_bits = kulisch_finalize_rne(local_tid, top_word, 0u);
+    if (local_tid == 0u) {
+        uint word_idx = (pc.token_offset + tok) * pc.out_row_stride_u32 + pair_idx;
+        atomicAnd(out_buf.data[word_idx], ~(0xFFFFu << half_sh));
+        atomicOr(out_buf.data[word_idx], (out_bits & 0xFFFFu) << half_sh);
+    }
+}

@@ -688,6 +688,20 @@ impl BitLockModelRunner {
         self.adapter.lock().unwrap().reset_telemetry();
     }
 
+    /// Drop cached Vulkan decode command graphs so live runtime configuration updates (such as
+    /// changing GPU Compute Units from the Web UI) take effect on the next decode step without
+    /// unloading model weights or resetting conversation KV state.
+    ///
+    /// Used by: `crate::cli::serve::engine::BitLockServeEngine`.
+    /// Calls: `NextGenTransformerRunner::invalidate_cached_decode_graphs`.
+    pub fn invalidate_cached_decode_graphs(&self) {
+        self.adapter
+            .lock()
+            .unwrap()
+            .runner
+            .invalidate_cached_decode_graphs();
+    }
+
     /// Snapshot current runtime telemetry counters (`stream_sync_calls`, `scratch_unpack_launches`, etc.).
     pub fn get_telemetry(&self) -> BitLockRuntimeTelemetry {
         self.adapter.lock().unwrap().get_telemetry()

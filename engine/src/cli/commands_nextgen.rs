@@ -9,6 +9,9 @@
 //!        `crate::next_gen_runtime::{vulkan_context::NextGenVulkanContext,
 //!        transformer_runner::NextGenTransformerRunner}`.
 
+use crate::common::hardware_specs::{
+    parse_compute_units_spec, set_vulkan_compute_units_override,
+};
 use crate::common::sampling_config::{
     CheckpointSamplingDefaults, SamplingDecimal, SamplingParamOverrides, SamplingParams,
 };
@@ -24,7 +27,7 @@ use crate::serve::tokenizer::ModelTokenizer;
 use serde_json::json;
 use std::path::Path;
 
-/// Internal helper for direct BF16 `lossless_dyadic_integer_v1` quantization (`--input <dir|file> --output <dir|file> [--mode format10|mode-a|mode-b] [--report-out <json>]`).
+/// Internal helper for direct BF16 `lossless_dyadic_integer_v1` quantization (`--input <dir|file> --output <dir|file> [--mode format10] [--report-out <json>]`).
 pub fn run_nextgen_quantize(args: &[String]) -> Result<(), String> {
     let mut input: Option<String> = None;
     let mut output: Option<String> = None;
@@ -51,15 +54,9 @@ pub fn run_nextgen_quantize(args: &[String]) -> Result<(), String> {
                     | Some("subtractive_seven_octave") => {
                         cfg.speculative_mode = SpeculativeMode::SubtractiveSevenOctave;
                     }
-                    Some("mode-a") | Some("mode_a") | Some("split-draft") => {
-                        cfg.speculative_mode = SpeculativeMode::ModeASplitDraft;
-                    }
-                    Some("mode-b") | Some("mode_b") | Some("direct") => {
-                        cfg.speculative_mode = SpeculativeMode::ModeBDirect;
-                    }
                     other => {
                         return Err(format!(
-                            "Invalid --mode {:?} (expected format10|mode-a|mode-b)",
+                            "Invalid --mode {:?} (expected format10)",
                             other
                         ));
                     }
@@ -183,7 +180,7 @@ pub fn run_nextgen_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Execute `bitlock roundtrip --input <dir|file> [--mode format10|mode-a|mode-b]`
+/// Execute `bitlock roundtrip --input <dir|file> [--mode format10]`
 /// (shard-by-shard in-RAM quantize + bit-exact lossless verify with 0 disk/tmp bloat).
 pub fn run_nextgen_roundtrip(args: &[String]) -> Result<(), String> {
     let mut input: Option<String> = None;
@@ -205,15 +202,9 @@ pub fn run_nextgen_roundtrip(args: &[String]) -> Result<(), String> {
                     | Some("subtractive_seven_octave") => {
                         cfg.speculative_mode = SpeculativeMode::SubtractiveSevenOctave;
                     }
-                    Some("mode-a") | Some("mode_a") | Some("split-draft") => {
-                        cfg.speculative_mode = SpeculativeMode::ModeASplitDraft;
-                    }
-                    Some("mode-b") | Some("mode_b") | Some("direct") => {
-                        cfg.speculative_mode = SpeculativeMode::ModeBDirect;
-                    }
                     other => {
                         return Err(format!(
-                            "Invalid --mode {:?} (expected format10|mode-a|mode-b)",
+                            "Invalid --mode {:?} (expected format10)",
                             other
                         ));
                     }
@@ -353,6 +344,7 @@ struct GenerateCliArgs {
     max_seq_len: u32,
     max_batch_n: u32,
     mode: String,
+    compute_units: Option<Option<u32>>,
     overrides: SamplingParamOverrides,
     explicit_temperature: bool,
     ignore_eos: bool,
@@ -368,12 +360,18 @@ fn parse_generate_cli_args(args: &[String]) -> Result<GenerateCliArgs, String> {
     let mut max_seq_len: u32 = 512;
     let mut max_batch_n: u32 = 64;
     let mut mode = String::from("auto");
+    let mut compute_units: Option<Option<u32>> = None;
     let mut overrides = SamplingParamOverrides::default();
     let mut explicit_temperature = false;
     let mut ignore_eos = false;
 
     let mut i = 0;
     while i < args.len() {
+        if let Some(val) = args[i].strip_prefix("--compute-units=") {
+            compute_units = Some(parse_compute_units_spec(val)?);
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--model" | "-m" | "--input" | "-i" => {
                 i += 1;
@@ -425,6 +423,13 @@ fn parse_generate_cli_args(args: &[String]) -> Result<GenerateCliArgs, String> {
                     .get(i)
                     .ok_or_else(|| "--mode requires auto|eager|direct|spec".to_string())?
                     .clone();
+            }
+            "--compute-units" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--compute-units requires <N|auto>".to_string())?;
+                compute_units = Some(parse_compute_units_spec(raw)?);
             }
             "--temperature" => {
                 i += 1;
@@ -531,6 +536,7 @@ fn parse_generate_cli_args(args: &[String]) -> Result<GenerateCliArgs, String> {
         max_seq_len,
         max_batch_n,
         mode,
+        compute_units,
         overrides,
         explicit_temperature,
         ignore_eos,
@@ -577,6 +583,13 @@ fn resolve_cli_sampling(
 /// [--seed <u64>] [--greedy] [--ignore-eos] [--compare-native <orig_dir>] [--report-out <json>]`.
 pub fn run_nextgen_generate(args: &[String]) -> Result<(), String> {
     let cli = parse_generate_cli_args(args)?;
+    if let Some(cu_opt) = cli.compute_units {
+        set_vulkan_compute_units_override(cu_opt);
+        match cu_opt {
+            Some(n) => std::env::set_var("BITLOCK_COMPUTE_UNITS", n.to_string()),
+            None => std::env::set_var("BITLOCK_COMPUTE_UNITS", "auto"),
+        }
+    }
     let model_path = Path::new(&cli.model_dir);
 
     let tokenizer = if model_path.join("tokenizer.json").is_file() {
@@ -781,9 +794,15 @@ pub fn run_nextgen_bench(args: &[String]) -> Result<(), String> {
     let mut iters: u32 = 3;
     let mut max_seq_len: u32 = 512;
     let mut max_batch_n: u32 = 64;
+    let mut compute_units: Option<Option<u32>> = None;
 
     let mut i = 0;
     while i < args.len() {
+        if let Some(val) = args[i].strip_prefix("--compute-units=") {
+            compute_units = Some(parse_compute_units_spec(val)?);
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--model" | "-m" | "--input" | "-i" => {
                 i += 1;
@@ -841,6 +860,13 @@ pub fn run_nextgen_bench(args: &[String]) -> Result<(), String> {
                     .parse::<u32>()
                     .map_err(|e| format!("Invalid --max-batch-n: {e}"))?;
             }
+            "--compute-units" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--compute-units requires <N|auto>".to_string())?;
+                compute_units = Some(parse_compute_units_spec(raw)?);
+            }
             "--report-out" => {
                 i += 1;
                 report_out = args.get(i).cloned();
@@ -851,6 +877,13 @@ pub fn run_nextgen_bench(args: &[String]) -> Result<(), String> {
     }
 
     let model_str = model_dir.ok_or_else(|| "nextgen-bench requires --model <dir>".to_string())?;
+    if let Some(cu_opt) = compute_units {
+        set_vulkan_compute_units_override(cu_opt);
+        match cu_opt {
+            Some(n) => std::env::set_var("BITLOCK_COMPUTE_UNITS", n.to_string()),
+            None => std::env::set_var("BITLOCK_COMPUTE_UNITS", "auto"),
+        }
+    }
     let ctx = NextGenVulkanContext::new()?;
     let mut runner = NextGenTransformerRunner::load(
         ctx,
@@ -1033,5 +1066,29 @@ mod tests {
         assert_eq!(s_stoch.min_p, SamplingDecimal::new(5, 2));
         assert_eq!(s_stoch.seed, 0);
         assert_eq!(eos_stoch, vec![151645, 151643]);
+
+        // 5. --compute-units flag parsing on `bitlock generate`.
+        let cli_cu = parse_generate_cli_args(&vec_args(&[
+            "--model",
+            "/tmp/q",
+            "--compute-units",
+            "84",
+        ]))
+        .unwrap();
+        assert_eq!(cli_cu.compute_units, Some(Some(84)));
+        let cli_cu_auto = parse_generate_cli_args(&vec_args(&[
+            "--model",
+            "/tmp/q",
+            "--compute-units=auto",
+        ]))
+        .unwrap();
+        assert_eq!(cli_cu_auto.compute_units, Some(None));
+        assert!(parse_generate_cli_args(&vec_args(&[
+            "--model",
+            "/tmp/q",
+            "--compute-units",
+            "99999",
+        ]))
+        .is_err());
     }
 }

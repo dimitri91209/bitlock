@@ -9,12 +9,14 @@
 use crate::next_gen_runtime::abi::NextGenDtype;
 use crate::next_gen_runtime::attention::{record_standard_gqa_attention, AttentionKind};
 use crate::next_gen_runtime::backbone_ops::{
-    backbone_dtype_code, record_add2_rmsnorm_typed, record_moe_topk_router_f32_ext,
-    record_rmsnorm_typed, record_swiglu_mul_packed_typed, record_swiglu_mul_typed,
+    backbone_dtype_code, record_add2_rmsnorm_typed,
+    record_moe_topk_router_f32_ext_with_optional_pack, record_rmsnorm_typed,
+    record_swiglu_mul_packed_typed, record_swiglu_mul_typed,
 };
 use crate::next_gen_runtime::dispatch_matrix::{
     record_linear_with_dtype, record_linear_with_dtype_siblings,
     record_moe_3d_stage_a_prefetch_no_barrier, record_moe_combine_sticky_i64_typed,
+    record_moe_combine_sticky_i64_with_cold,
     record_moe_pack_routes_typed,
 };
 use crate::next_gen_runtime::kv_cache::{layer_kv_bindings, layer_kv_byte_stride, KvCacheKind};
@@ -262,28 +264,31 @@ impl NextGenTransformerRunner {
                         is_mode_a_draft,
                     )?;
                     let bias_bind = resolve_router_bias_binding(router_bias.as_ref())?;
-                    record_moe_topk_router_f32_ext(
+                    let packed_inline = record_moe_topk_router_f32_ext_with_optional_pack(
                         &self.ctx,
                         rec,
                         BufferBinding::whole(&self.moe_router_logits_buf),
                         BufferBinding::whole(&self.moe_topk_ids_buf),
                         BufferBinding::whole(&self.moe_topk_vals_f32_buf),
                         bias_bind,
+                        Some((BufferBinding::whole(&self.moe_packed_routes_buf), act_dtype)),
                         n,
                         num_exp,
                         top_k,
                         moe_router_ext_params(&self.config),
                     )?;
-                    record_moe_pack_routes_typed(
-                        &self.ctx,
-                        rec,
-                        BufferBinding::whole(&self.moe_topk_ids_buf),
-                        BufferBinding::whole(&self.moe_topk_vals_f32_buf),
-                        BufferBinding::whole(&self.moe_packed_routes_buf),
-                        n,
-                        top_k,
-                        act_dtype,
-                    )?;
+                    if !packed_inline {
+                        record_moe_pack_routes_typed(
+                            &self.ctx,
+                            rec,
+                            BufferBinding::whole(&self.moe_topk_ids_buf),
+                            BufferBinding::whole(&self.moe_topk_vals_f32_buf),
+                            BufferBinding::whole(&self.moe_packed_routes_buf),
+                            n,
+                            top_k,
+                            act_dtype,
+                        )?;
+                    }
 
                     // 2. 3D MoE gate & up slabs (Stage A deduplicated + overlapped with 1 trailing barrier).
                     let packed_routes = BufferBinding::whole(&self.moe_packed_routes_buf);
@@ -355,7 +360,7 @@ impl NextGenTransformerRunner {
                         bb_dtype,
                     )?;
 
-                    // 5. Exact StickyAccI64 MoE combine (`moe_combine_sticky_i64` -> `q_buf`).
+                    // 5. Exact StickyAccI64 MoE combine (`moe_bf16_combine_sticky_i64_core13` -> `q_buf`).
                     let rw_off_bytes = (4 * n_assign * 4) as u64;
                     let rw_len_bytes = (n_assign.div_ceil(2) * 4).max(16) as u64;
                     let rw_binding = BufferBinding::slice(
@@ -363,18 +368,34 @@ impl NextGenTransformerRunner {
                         rw_off_bytes,
                         rw_len_bytes,
                     );
-                    record_moe_combine_sticky_i64_typed(
-                        &self.ctx,
-                        rec,
-                        BufferBinding::whole(&self.moe_expert_out_buf),
-                        shared_out_opt,
-                        rw_binding,
-                        BufferBinding::whole(&self.q_buf),
-                        n,
-                        h_dim,
-                        top_k,
-                        act_dtype,
-                    )?;
+                    if is_mode_a_draft {
+                        record_moe_combine_sticky_i64_typed(
+                            &self.ctx,
+                            rec,
+                            BufferBinding::whole(&self.moe_expert_out_buf),
+                            shared_out_opt,
+                            rw_binding,
+                            BufferBinding::whole(&self.q_buf),
+                            n,
+                            h_dim,
+                            top_k,
+                            act_dtype,
+                        )?;
+                    } else {
+                        record_moe_combine_sticky_i64_with_cold(
+                            &self.ctx,
+                            rec,
+                            &mut self.mat_scratch,
+                            BufferBinding::whole(&self.moe_expert_out_buf),
+                            shared_out_opt,
+                            rw_binding,
+                            BufferBinding::whole(&self.q_buf),
+                            n,
+                            h_dim,
+                            top_k,
+                            act_dtype,
+                        )?;
+                    }
                 }
                 LayerFfnWeights::Moe3dFused {
                     router,
@@ -413,28 +434,31 @@ impl NextGenTransformerRunner {
                         is_mode_a_draft,
                     )?;
                     let bias_bind = resolve_router_bias_binding(router_bias.as_ref())?;
-                    record_moe_topk_router_f32_ext(
+                    let packed_inline = record_moe_topk_router_f32_ext_with_optional_pack(
                         &self.ctx,
                         rec,
                         BufferBinding::whole(&self.moe_router_logits_buf),
                         BufferBinding::whole(&self.moe_topk_ids_buf),
                         BufferBinding::whole(&self.moe_topk_vals_f32_buf),
                         bias_bind,
+                        Some((BufferBinding::whole(&self.moe_packed_routes_buf), act_dtype)),
                         n,
                         num_exp,
                         top_k,
                         moe_router_ext_params(&self.config),
                     )?;
-                    record_moe_pack_routes_typed(
-                        &self.ctx,
-                        rec,
-                        BufferBinding::whole(&self.moe_topk_ids_buf),
-                        BufferBinding::whole(&self.moe_topk_vals_f32_buf),
-                        BufferBinding::whole(&self.moe_packed_routes_buf),
-                        n,
-                        top_k,
-                        act_dtype,
-                    )?;
+                    if !packed_inline {
+                        record_moe_pack_routes_typed(
+                            &self.ctx,
+                            rec,
+                            BufferBinding::whole(&self.moe_topk_ids_buf),
+                            BufferBinding::whole(&self.moe_topk_vals_f32_buf),
+                            BufferBinding::whole(&self.moe_packed_routes_buf),
+                            n,
+                            top_k,
+                            act_dtype,
+                        )?;
+                    }
                     let packed_routes = BufferBinding::whole(&self.moe_packed_routes_buf);
                     let fused_m = gate_up_slab
                         .buf1_header
@@ -519,18 +543,34 @@ impl NextGenTransformerRunner {
                         rw_off_bytes,
                         rw_len_bytes,
                     );
-                    record_moe_combine_sticky_i64_typed(
-                        &self.ctx,
-                        rec,
-                        BufferBinding::whole(&self.moe_expert_out_buf),
-                        shared_out_opt,
-                        rw_binding,
-                        BufferBinding::whole(&self.q_buf),
-                        n,
-                        h_dim,
-                        top_k,
-                        act_dtype,
-                    )?;
+                    if is_mode_a_draft {
+                        record_moe_combine_sticky_i64_typed(
+                            &self.ctx,
+                            rec,
+                            BufferBinding::whole(&self.moe_expert_out_buf),
+                            shared_out_opt,
+                            rw_binding,
+                            BufferBinding::whole(&self.q_buf),
+                            n,
+                            h_dim,
+                            top_k,
+                            act_dtype,
+                        )?;
+                    } else {
+                        record_moe_combine_sticky_i64_with_cold(
+                            &self.ctx,
+                            rec,
+                            &mut self.mat_scratch,
+                            BufferBinding::whole(&self.moe_expert_out_buf),
+                            shared_out_opt,
+                            rw_binding,
+                            BufferBinding::whole(&self.q_buf),
+                            n,
+                            h_dim,
+                            top_k,
+                            act_dtype,
+                        )?;
+                    }
                 }
                 LayerFfnWeights::Gelu { .. } => {
                     return Err("unexpected Gelu FFN inside non-GPTNeoX forward path".to_string());

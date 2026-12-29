@@ -381,12 +381,14 @@ impl Nvfp4CpuThreadPool {
 
         let new_gen = self.next_generation.wrapping_add(1);
         self.next_generation = new_gen;
+        // `SeqCst` on both `gen_atomic` store and `sleeping_workers` load prevents x86 TSO
+        // Store-Load reordering (classic Dekker lost-wakeup with `worker_loop` parking).
         self.shared
             .gen_atomic
             .0
-            .store(new_gen as usize, Ordering::Release);
+            .store(new_gen as usize, Ordering::SeqCst);
 
-        if self.shared.sleeping_workers.0.load(Ordering::Acquire) > 0 {
+        if self.shared.sleeping_workers.0.load(Ordering::SeqCst) > 0 {
             let mut wake = self
                 .shared
                 .wake_lock
@@ -447,9 +449,9 @@ fn worker_loop(shared: Arc<SharedPoolState>) {
             if spins < shared.spin_limit {
                 std::hint::spin_loop();
             } else {
-                shared.sleeping_workers.0.fetch_add(1, Ordering::AcqRel);
+                shared.sleeping_workers.0.fetch_add(1, Ordering::SeqCst);
                 if let Ok(mut wake) = shared.wake_lock.lock() {
-                    while !wake.stop && shared.gen_atomic.0.load(Ordering::Acquire) == seen_gen {
+                    while !wake.stop && shared.gen_atomic.0.load(Ordering::SeqCst) == seen_gen {
                         match shared.wake_cv.wait(wake) {
                             Ok(guard) => wake = guard,
                             Err(_) => {

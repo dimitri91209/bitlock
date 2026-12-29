@@ -1,6 +1,6 @@
 [
   {
-    "rel": "gemm/gemm_subtractive_seven_octave_multimode_ragged_dual_window_verify_coop.comp",
+    "rel": "tier_a_coopmat/gemm/gemm_bf16_subtractive_seven_octave_multimode_ragged_dual_window_verify_coop.comp",
     "layout_key": "B",
     "local_x": 256,
     "audit_sg_sizes": [16, 32, 64],
@@ -10,7 +10,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "gemm/gemm_subtractive_seven_octave_multimode_ragged_n16_verify_coop.comp",
+    "rel": "tier_a_coopmat/gemm/gemm_bf16_subtractive_seven_octave_multimode_ragged_n16_verify_coop.comp",
     "layout_key": "B",
     "local_x": 256,
     "audit_sg_sizes": [16, 32, 64],
@@ -20,17 +20,17 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "gemv/gemv_bf16_draft_subtractive_seven_octave_multimode_ragged.comp",
+    "rel": "tier_b_sdot/gemv/gemv_bf16_draft_subtractive_seven_octave_multimode_ragged_sdot.comp",
     "layout_key": "B",
     "local_x": 128,
-    "audit_sg_sizes": [32],
+    "audit_sg_sizes": [8, 16, 32, 64],
     "use_coop": false,
     "use_bf16": false,
     "max_vgprs": 48,
     "max_isa_bytes": 24576
   },
   {
-    "rel": "stage_a/act_preslice_subtractive_seven_octave.comp",
+    "rel": "tier_c_core13/stage_a/stage_a_bf16_activation_preslice_subtractive_seven_octave_core13.comp",
     "layout_key": "A",
     "local_x": 64,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -40,7 +40,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "stage_a/act_preslice_bf16_draft.comp",
+    "rel": "tier_c_core13/stage_a/stage_a_bf16_activation_preslice_draft_core13.comp",
     "layout_key": "A",
     "local_x": 64,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -50,7 +50,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "moe/moe_gemm_3d_subtractive_seven_octave_dual_window_coop.comp",
+    "rel": "tier_a_coopmat/moe/moe_bf16_gemm_3d_subtractive_seven_octave_dual_window_coop.comp",
     "layout_key": "B",
     "local_x": 256,
     "audit_sg_sizes": [16, 32, 64],
@@ -60,7 +60,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "moe/moe_gemm_3d_subtractive_seven_octave_multimode_ragged_coop.comp",
+    "rel": "tier_a_coopmat/moe/moe_bf16_gemm_3d_subtractive_seven_octave_multimode_ragged_coop.comp",
     "layout_key": "B",
     "local_x": 256,
     "audit_sg_sizes": [16, 32, 64],
@@ -70,7 +70,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "moe/moe_gemm_3d_subtractive_seven_octave_deep_bands_mad.comp",
+    "rel": "tier_c_core13/moe/moe_bf16_gemm_3d_subtractive_seven_octave_deep_bands_core13.comp",
     "layout_key": "B",
     "local_x": 256,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -80,7 +80,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "epilogue/epilogue_subtractive_nonfinite_ieee754.comp",
+    "rel": "tier_c_core13/epilogue/epilogue_bf16_subtractive_nonfinite_ieee754_core13.comp",
     "layout_key": "B",
     "local_x": 64,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -90,7 +90,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "gemv/gemv_bf16_draft_subtractive_seven_octave_sdot.comp",
+    "rel": "tier_b_sdot/gemv/gemv_bf16_draft_subtractive_seven_octave_sdot.comp",
     "layout_key": "B",
     "local_x": 128,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -100,7 +100,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "gemv/gemv_bf16_draft_subtractive_seven_octave_swar.comp",
+    "rel": "tier_c_core13/gemv/gemv_bf16_draft_subtractive_seven_octave_core13.comp",
     "layout_key": "B",
     "local_x": 128,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -110,7 +110,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "gemm/gemm_subtractive_seven_octave_verify_sdot.comp",
+    "rel": "tier_b_sdot/gemm/gemm_bf16_subtractive_seven_octave_verify_sdot.comp",
     "layout_key": "B",
     "local_x": 256,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -120,7 +120,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "gemm/gemm_subtractive_seven_octave_verify_swar.comp",
+    "rel": "tier_c_core13/gemm/gemm_bf16_subtractive_seven_octave_verify_core13.comp",
     "layout_key": "B",
     "local_x": 256,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -130,7 +130,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "moe/moe_gemm_3d_subtractive_seven_octave_sdot.comp",
+    "rel": "tier_b_sdot/moe/moe_bf16_gemm_3d_subtractive_seven_octave_sdot.comp",
     "layout_key": "B",
     "local_x": 256,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -140,7 +140,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "moe/moe_gemm_3d_subtractive_seven_octave_swar.comp",
+    "rel": "tier_c_core13/moe/moe_bf16_gemm_3d_subtractive_seven_octave_core13.comp",
     "layout_key": "B",
     "local_x": 256,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -150,7 +150,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "vision_pos_embed_bilinear_add.comp",
+    "rel": "tier_c_core13/vision/vision_bf16_pos_embed_bilinear_add_core13.comp",
     "layout_key": "C",
     "local_x": 128,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -160,7 +160,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "vision_spatial_merge_2x2.comp",
+    "rel": "tier_c_core13/vision/vision_bf16_spatial_merge_2x2_core13.comp",
     "layout_key": "C",
     "local_x": 128,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -170,7 +170,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "embed_funnel/funnel_pass2_topk_lb.comp",
+    "rel": "tier_c_core13/lmhead/lmhead_bf16_funnel_pass2_topk_lower_bound_filter_core13.comp",
     "layout_key": "D",
     "local_x": 128,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -180,7 +180,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "embed_funnel/funnel_bitnest1r_pass2_topk_lb.comp",
+    "rel": "tier_c_core13/embed/embed_bf16_hyperconn_gather_core13.comp",
     "layout_key": "B",
     "local_x": 128,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -190,17 +190,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "embed_funnel/embed_hc_gather.comp",
-    "layout_key": "B",
-    "local_x": 128,
-    "audit_sg_sizes": [8, 16, 32, 64],
-    "use_coop": false,
-    "use_bf16": false,
-    "max_vgprs": 48,
-    "max_isa_bytes": 24576
-  },
-  {
-    "rel": "qwen4/hc_residual_add.comp",
+    "rel": "tier_c_core13/qwen4/qwen4_bf16_hyperconn_residual_add_core13.comp",
     "layout_key": "A",
     "local_x": 128,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -210,7 +200,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "qwen4/ple_dequant.comp",
+    "rel": "tier_c_core13/qwen4/qwen4_bf16_per_layer_embed_dequant_core13.comp",
     "layout_key": "C",
     "local_x": 128,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -220,7 +210,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "qwen4/ple_state_ring_commit.comp",
+    "rel": "tier_c_core13/qwen4/qwen4_bf16_per_layer_embed_state_ring_commit_core13.comp",
     "layout_key": "C",
     "local_x": 128,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -230,7 +220,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "qwen4_qsa/qsa_score_blocks_bf16.comp",
+    "rel": "tier_c_core13/qwen4_qsa/qwen4_qsa_bf16_score_blocks_core13.comp",
     "layout_key": "B",
     "local_x": 128,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -240,7 +230,7 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "qwen4_qsa/qsa_topk_blocks_radix.comp",
+    "rel": "tier_c_core13/qwen4_qsa/qwen4_qsa_bf16_topk_blocks_radix_core13.comp",
     "layout_key": "C",
     "local_x": 256,
     "audit_sg_sizes": [8, 16, 32, 64],
@@ -250,9 +240,119 @@
     "max_isa_bytes": 24576
   },
   {
-    "rel": "embed_funnel/lm_head_s8_exact_n1.comp",
+    "rel": "tier_c_core13/lmhead/lmhead_bf16_exact_n1_core13.comp",
     "layout_key": "B",
     "local_x": 128,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "tier_c_core13/epilogue/epilogue_bf16_kulisch_cold_passthrough_core13.comp",
+    "layout_key": "B",
+    "local_x": 64,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "tier_c_core13/epilogue/epilogue_bf16_kulisch_cold_moe_passthrough_core13.comp",
+    "layout_key": "B",
+    "local_x": 64,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "tier_c_core13/epilogue/epilogue_bf16_kulisch_cold_subtractive_core13.comp",
+    "layout_key": "B",
+    "local_x": 64,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "tier_c_core13/epilogue/epilogue_bf16_subtractive_splitk_kulisch_rne_core13.comp",
+    "layout_key": "A",
+    "local_x": 128,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 16384
+  },
+  {
+    "rel": "tier_c_core13/epilogue/epilogue_bf16_splitk_reduce_sticky_i64_kulisch_core13.comp",
+    "layout_key": "A",
+    "local_x": 128,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "tier_c_core13/epilogue/epilogue_bf16_kulisch_cold_moe_combine_core13.comp",
+    "layout_key": "D",
+    "local_x": 64,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "tier_c_core13/epilogue/epilogue_bf16_kulisch_cold_subtractive_moe_core13.comp",
+    "layout_key": "E",
+    "local_x": 64,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "tier_c_core13/lmhead/lmhead_bf16_exact_n1_kulisch_cold_core13.comp",
+    "layout_key": "D",
+    "local_x": 64,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "tier_c_core13/lmhead/lmhead_bf16_funnel_pass3_kulisch_cold_core13.comp",
+    "layout_key": "B",
+    "local_x": 64,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "tier_c_core13/lmhead/lmhead_bf16_funnel_pass3_exact_survivors_core13.comp",
+    "layout_key": "E",
+    "local_x": 64,
+    "audit_sg_sizes": [8, 16, 32, 64],
+    "use_coop": false,
+    "use_bf16": false,
+    "max_vgprs": 48,
+    "max_isa_bytes": 24576
+  },
+  {
+    "rel": "tier_b_sdot/gemv/gemv_bf16_passthrough_sdot.comp",
+    "layout_key": "B",
+    "local_x": 256,
     "audit_sg_sizes": [8, 16, 32, 64],
     "use_coop": false,
     "use_bf16": false,

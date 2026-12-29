@@ -92,6 +92,7 @@ const uint SUBTRACTIVE_ACT_OFF_MOE_A1_LOW_U32  = 120u;
 //   - Bits [23:20]: concurrent consumer count sharing this indirect slot (`0` or `1` -> 1 consumer = 64 WGs).
 const uint SUBTRACTIVE_NONFINITE_INDIRECT_WGS      = 64u;
 const uint PC_FLAG_RESET_NONFINITE_INDIRECT        = 1u << 28u;
+const uint PC_FLAG_SUBTRACTIVE_KULISCH_SLOT_1      = 1u << 26u; // bit 26 free on Format 10 (bit 29 = HAS_NON_PRIMARY_MODES)
 const uint PC_FLAG_NONFINITE_RESET_CONSUMERS_SHIFT = 20u;
 
 // Spec §4 Stage A -> Verify `act_meta_buf` (binding 3) layout constants:

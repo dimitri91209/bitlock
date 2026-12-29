@@ -21,26 +21,41 @@ BF16_INC_DIR = os.path.join(NEXT_GEN_ROOT, "bf16", "include")
 GPTQ_INC_DIR = os.path.join(GPTQ_ROOT, "include")
 GPTQ_BIN_DIR = os.path.join(GPTQ_ROOT, "bin")
 PARENT_AUDIT = os.path.join(NEXT_GEN_ROOT, "build_and_audit.py")
+if NEXT_GEN_ROOT not in sys.path:
+    sys.path.insert(0, NEXT_GEN_ROOT)
+from tier_and_naming_gate import (
+    check_no_stale_spv_in_bin,
+    scan_banned_preprocessor_branching,
+    validate_layout_a_path_and_name,
+    validate_spirv_tier_capabilities,
+    validate_universal_subgroup_audit_sizes,
+)
 
-LAYOUT_BINDINGS = {"A": 4, "B": 6, "C": 3, "D": 5}
+LAYOUT_BINDINGS = {"A": 4, "B": 6, "C": 3, "D": 5, "E": 7}
 
 GPTQ_SHADERS = [
-    ("stage_a/act_preslice_gptq_int4_bf16_draft.comp",  "A",  64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("stage_a/act_preslice_gptq_int4_bf16_verify.comp", "A",  64, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_gptq_int4_draft_sdot.comp",             "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_gptq_int4_draft_swar.comp",             "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_gptq_int4_exact_n1.comp",               "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemv/gemv_gptq_int4_passthrough.comp",            "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("gemm/gemm_gptq_int4_verify_coop.comp",            "B", 128, (16, 32, 64),    True,  False, 72, 24576),
-    ("gemm/gemm_gptq_int4_verify_sdot.comp",            "B", 128, (8, 16, 32, 64), False, False, 72, 24576),
-    ("gemm/gemm_gptq_int4_verify_swar.comp",            "B", 128, (8, 16, 32, 64), False, False, 72, 24576),
-    ("moe/moe_gemm_3d_gptq_int4_coop.comp",             "B", 128, (16, 32, 64),    True,  False, 72, 24576),
-    ("moe/moe_gemm_3d_gptq_int4_sdot.comp",             "B", 128, (8, 16, 32, 64), False, False, 72, 24576),
-    ("moe/moe_gemm_3d_gptq_int4_swar.comp",             "B", 128, (8, 16, 32, 64), False, False, 72, 24576),
-    ("moe/moe_gemv_3d_gptq_int4_exact_n1.comp",         "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_gemv_3d_gptq_int4_draft_n1.comp",         "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("moe/moe_gemm_3d_gptq_int4_passthrough.comp",      "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
-    ("epilogue/epilogue_gptq_int4_splitk_rne.comp",     "C", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/stage_a/stage_a_gptq_int4_activation_preslice_bf16_draft_core13.comp",               "A",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/stage_a/stage_a_gptq_int4_activation_preslice_bf16_verify_core13.comp",              "A",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/gemv/gemv_gptq_int4_draft_sdot.comp",                                                  "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemv/gemv_gptq_int4_draft_core13.comp",                                              "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/gemv/gemv_gptq_int4_exact_n1_sdot.comp",                                               "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/gemv/gemv_gptq_int4_passthrough_core13.comp",                                        "E", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_gptq_int4_kulisch_cold_passthrough_core13.comp",                   "E",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_a_coopmat/gemm/gemm_gptq_int4_verify_coop.comp",                                              "B", 128, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_a_coopmat/gemm/gemm_gptq_int4_verify_splitk_coop.comp",                                       "B", 128, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_b_sdot/gemm/gemm_gptq_int4_verify_sdot.comp",                                                 "B", 128, (8, 16, 32, 64), False, False, 72, 24576),
+    ("tier_c_core13/gemm/gemm_gptq_int4_verify_core13.comp",                                             "B", 128, (8, 16, 32, 64), False, False, 72, 24576),
+    ("tier_a_coopmat/moe/moe_gptq_int4_gemm_3d_coop.comp",                                               "B", 128, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_a_coopmat/moe/moe_gptq_int4_gemm_3d_splitk_coop.comp",                                        "B", 128, (16, 32, 64),    True,  False, 72, 24576),
+    ("tier_b_sdot/moe/moe_gptq_int4_gemm_3d_sdot.comp",                                                  "B", 128, (8, 16, 32, 64), False, False, 72, 24576),
+    ("tier_c_core13/moe/moe_gptq_int4_gemm_3d_core13.comp",                                              "B", 128, (8, 16, 32, 64), False, False, 72, 24576),
+    ("tier_b_sdot/moe/moe_gptq_int4_gemv_3d_exact_n1_sdot.comp",                                         "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_b_sdot/moe/moe_gptq_int4_gemv_3d_draft_n1_sdot.comp",                                         "B", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/moe/moe_gptq_int4_gemm_3d_passthrough_core13.comp",                                  "E", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_gptq_int4_kulisch_cold_moe_passthrough_core13.comp",               "E",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_gptq_int4_splitk_rne_core13.comp",                                 "A", 128, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_gptq_int4_kulisch_cold_split_three_bit_core_core13.comp",          "D",  64, (8, 16, 32, 64), False, False, 48, 24576),
+    ("tier_c_core13/epilogue/epilogue_gptq_int4_kulisch_cold_moe_split_three_bit_core_core13.comp",      "B",  64, (8, 16, 32, 64), False, False, 48, 24576),
 ]
 
 BANNED_TOKEN_RE = re.compile(
@@ -50,6 +65,10 @@ BANNED_TOKEN_RE = re.compile(
 
 
 def check_orphans_and_naming():
+    scan_banned_preprocessor_branching(GPTQ_ROOT)
+    for entry in GPTQ_SHADERS:
+        validate_layout_a_path_and_name("gptq_int4", entry[0], entry[4])
+        validate_universal_subgroup_audit_sizes("gptq_int4", entry[0], entry[3], entry[4])
     registered = {e[0] for e in GPTQ_SHADERS}
     on_disk = set()
     for dirpath, _, filenames in os.walk(GPTQ_ROOT):
@@ -85,6 +104,7 @@ def audit_one(entry):
     assert len(re.findall(r"\bOpExtInst\b.*\bFma\b", asm)) == 0, f"{stem}: Fma"
     assert len(re.findall(r"\bOpCapability\s+Int64\b", asm)) == 0, f"{stem}: Int64"
     assert len(re.findall(r"\bLocalSizeId\b", asm)) >= 1, f"{stem}: LocalSizeId missing"
+    validate_spirv_tier_capabilities("gptq_int4", rel, asm, use_coop)
 
     worst_vgprs = worst_pre = worst_lds = worst_isa = 0
     for sg in sg_sizes:
@@ -126,7 +146,8 @@ def audit_one(entry):
 def main():
     check_orphans_and_naming()
     targets = GPTQ_SHADERS
-    if len(sys.argv) >= 3 and sys.argv[1] == "--single":
+    is_single = len(sys.argv) >= 3 and sys.argv[1] == "--single"
+    if is_single:
         stem = sys.argv[2]
         targets = [e for e in GPTQ_SHADERS if os.path.splitext(os.path.basename(e[0]))[0] == stem]
         assert targets, f"Unknown GPTQ INT4 shader stem: {stem}"
@@ -139,6 +160,11 @@ def main():
         lines = [audit_one(entry) for entry in targets]
     for line in lines:
         print(line)
+    if not is_single:
+        check_no_stale_spv_in_bin(
+            GPTQ_BIN_DIR,
+            [os.path.splitext(os.path.basename(e[0]))[0] for e in GPTQ_SHADERS],
+        )
     print(f"ALL {len(targets)} GPTQ INT4 NEXT-GEN SHADERS PASSED L0 SPIR-V + RADV GFX1201 AUDIT!")
 
 

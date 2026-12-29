@@ -12,6 +12,52 @@ const uint STICKY64_FLAG_POS_INF      = 4u;
 const uint STICKY64_FLAG_NEG_INF      = 8u;
 const uint STICKY64_FLAG_NAN          = 16u;
 const uint STICKY64_FLAG_SIGNED_EXACT = 32u;
+const uint STICKY64_FLAG_DIRTY        = 64u;
+const uint STICKY64_ERR_EXP_SHIFT     = 7u;
+const uint STICKY64_EXP_MASK          = 0x3FFu;
+const int  STICKY64_EXP_BIAS          = 512;
+const uint STICKY64_FORCE_COLD_FLAGS  = STICKY64_FLAG_DIRTY | (1023u << STICKY64_ERR_EXP_SHIFT);
+
+// Biased 10-bit exponent packing in [-511..+510] -> [1..1022]; 0 = empty, 1023 = force-cold sentinel.
+// Backed by proofs/BitLock/NextGenExactKulischFallback.lean::encodeExp10_injective_on_model_range.
+uint sticky64_encode_exp(int exp2_val) {
+    return uint(clamp(exp2_val + STICKY64_EXP_BIAS, 0, 1023));
+}
+
+int sticky64_decode_exp(uint enc10) {
+    return int(enc10) - STICKY64_EXP_BIAS;
+}
+
+uint sticky64_merge_meta(uint flags_a, uint flags_b) {
+    return ((flags_a | flags_b) & STICKY64_FLAG_DIRTY)
+         | max(flags_a & 0x0001FF80u, flags_b & 0x0001FF80u);
+}
+
+uvec2 u64_shr_sticky_track(uvec2 v, uint sh, out bool dropped_nz) {
+    if (sh == 0u) {
+        dropped_nz = false;
+        return v;
+    }
+    if (sh >= 64u) {
+        dropped_nz = ((v.x | v.y) != 0u);
+        return uvec2(uint(dropped_nz), 0u);
+    }
+    uint lo, hi, dropped;
+    if (sh >= 32u) {
+        uint s = sh - 32u;
+        lo = v.y >> s;
+        hi = 0u;
+        uint hi_dropped = (s == 0u) ? 0u : (v.y << (32u - s));
+        dropped = v.x | hi_dropped;
+    } else {
+        lo = (v.x >> sh) | (v.y << (32u - sh));
+        hi = v.y >> sh;
+        dropped = v.x << (32u - sh);
+    }
+    dropped_nz = (dropped != 0u);
+    lo |= uint(dropped_nz);
+    return uvec2(lo, hi);
+}
 
 struct StickyAccI64 {
     uvec2 mag;   // 62-bit unsigned magnitude (< 2^62), bit 0 = sticky LSB
@@ -106,14 +152,20 @@ StickyAccI64 sticky_i64_from_s64(uvec2 s64, int exp2) {
         m = u64_add(inv, uvec2(1u, 0u));
     }
     int msb = u64_msb(m);
+    uint meta = 0u;
     if (msb >= 62) {
         uint ovf = uint(msb - 61);
-        m = u64_shr_sticky(m, ovf);
+        bool drop_ovf = false;
+        m = u64_shr_sticky_track(m, ovf, drop_ovf);
         exp2 += int(ovf);
+        if (drop_ovf) {
+            meta = STICKY64_FLAG_DIRTY
+                 | (sticky64_encode_exp(exp2) << STICKY64_ERR_EXP_SHIFT);
+        }
     }
     r.mag = m;
     r.exp2 = exp2;
-    r.flags = neg | STICKY64_FLAG_NONZERO;
+    r.flags = neg | STICKY64_FLAG_NONZERO | meta;
     return r;
 }
 
@@ -318,8 +370,14 @@ StickyAccI64 sticky_merge_i64(StickyAccI64 a, StickyAccI64 b) {
         }
         return r;
     }
-    if ((a.flags & STICKY64_FLAG_NONZERO) == 0u) return b;
-    if ((b.flags & STICKY64_FLAG_NONZERO) == 0u) return a;
+    if ((a.flags & STICKY64_FLAG_NONZERO) == 0u) {
+        b.flags = (b.flags & ~0x0001FFC0u) | sticky64_merge_meta(a.flags, b.flags);
+        return b;
+    }
+    if ((b.flags & STICKY64_FLAG_NONZERO) == 0u) {
+        a.flags = (a.flags & ~0x0001FFC0u) | sticky64_merge_meta(a.flags, b.flags);
+        return a;
+    }
 
     StickyAccI64 hi = (a.exp2 >= b.exp2) ? a : b;
     StickyAccI64 lo = (a.exp2 >= b.exp2) ? b : a;
@@ -331,10 +389,13 @@ StickyAccI64 sticky_merge_i64(StickyAccI64 a, StickyAccI64 b) {
     uint rsh = uint(diff - int(lsh));
 
     uvec2 hi_s = u64_shl(hi.mag, lsh);
-    uvec2 lo_s = u64_shr_sticky(lo.mag, rsh);
+    bool drop_lo = false;
+    uvec2 lo_s = u64_shr_sticky_track(lo.mag, rsh, drop_lo);
+    uint meta = sticky64_merge_meta(hi.flags, lo.flags);
     int res_exp = hi.exp2 - int(lsh);
 
     StickyAccI64 res;
+    bool is_zero_res = false;
     if ((hi.flags & STICKY64_FLAG_SIGN) == (lo.flags & STICKY64_FLAG_SIGN)) {
         res.mag = u64_add(hi_s, lo_s);
         res.flags = (hi.flags & STICKY64_FLAG_SIGN) | STICKY64_FLAG_NONZERO;
@@ -346,21 +407,26 @@ StickyAccI64 sticky_merge_i64(StickyAccI64 a, StickyAccI64 b) {
             res.mag = u64_sub(lo_s, hi_s);
             res.flags = lo.flags & STICKY64_FLAG_SIGN;
         }
-        if ((res.mag.x | res.mag.y) == 0u) {
-            res.exp2 = 0;
-            res.flags = 0u;
-            return res;
-        }
-        res.flags |= STICKY64_FLAG_NONZERO;
+        is_zero_res = ((res.mag.x | res.mag.y) == 0u);
+        res.flags = is_zero_res ? 0u : (res.flags | STICKY64_FLAG_NONZERO);
     }
 
-    int msb = u64_msb(res.mag);
-    if (msb >= 62) {
-        uint ovf = uint(msb - 61);
-        res.mag = u64_shr_sticky(res.mag, ovf);
-        res_exp += int(ovf);
+    bool drop_ovf = false;
+    if (!is_zero_res) {
+        int msb = u64_msb(res.mag);
+        if (msb >= 62) {
+            uint ovf = uint(msb - 61);
+            res.mag = u64_shr_sticky_track(res.mag, ovf, drop_ovf);
+            res_exp += int(ovf);
+        }
     }
-    res.exp2 = res_exp;
+    if (drop_lo || drop_ovf) {
+        uint err_exp_encoded = sticky64_encode_exp(res_exp) << STICKY64_ERR_EXP_SHIFT;
+        res.flags |= STICKY64_FLAG_DIRTY | max(meta & 0x0001FF80u, err_exp_encoded);
+    } else {
+        res.flags |= meta;
+    }
+    res.exp2 = is_zero_res ? 0 : res_exp;
     return res;
 }
 
@@ -528,24 +594,45 @@ uint sticky_i64_to_fp16_rne(StickyAccI64 accumulator) {
 }
 
 // =============================================================================
-// Canonical Compact `uvec3` & `SignedExactI64` Fast-Merge Helpers (Core Rule 2)
-//   Used by: gpu_vulkan/next_gen/{gemm,gemv,epilogue}/*.comp
-//   Backed by: `wave110_shifted_tail_fused_signed_exact_i64_and_staging_exact`
+// Canonical Compact `15+17` Meta32, `uvec3` & `SignedExactI64` Fast-Merge Helpers (Core Rule 2)
+//   Used by: gpu_vulkan/next_gen/{bf16,gptq_int4}/** (`uvec3` & GPTQ `acc_meta` packers)
+//   Backed by: `uvec3_15_17_pack_roundtrip` and
+//              `wave110_shifted_tail_fused_signed_exact_i64_and_staging_exact`
 // =============================================================================
 
+uint sticky_i64_pack_meta32(int exp2_val, uint flags_val) {
+    return (uint(exp2_val) & 0x7FFFu) | (flags_val << 15u);
+}
+
+int sticky_i64_unpack_meta32_exp2(uint packed_meta) {
+    return bitfieldExtract(int(packed_meta), 0, 15);
+}
+
+uint sticky_i64_unpack_meta32_flags(uint packed_meta) {
+    return packed_meta >> 15u;
+}
+
+uvec3 sticky_i64_pack_raw_uvec3(uvec2 mag, int exp2_val, uint flags_val) {
+    return uvec3(mag.x, mag.y, sticky_i64_pack_meta32(exp2_val, flags_val));
+}
+
 uvec3 sticky_i64_pack_uvec3(StickyAccI64 accumulator) {
-    return uvec3(accumulator.mag.x, accumulator.mag.y, (uint(accumulator.exp2) & 0xFFFFu) | (accumulator.flags << 16u));
+    return sticky_i64_pack_raw_uvec3(accumulator.mag, accumulator.exp2, accumulator.flags);
 }
 
 StickyAccI64 sticky_i64_unpack_uvec3(uvec3 packed_accumulator) {
-    return StickyAccI64(packed_accumulator.xy, (int(packed_accumulator.z) << 16) >> 16, packed_accumulator.z >> 16u);
+    return StickyAccI64(
+        packed_accumulator.xy,
+        sticky_i64_unpack_meta32_exp2(packed_accumulator.z),
+        sticky_i64_unpack_meta32_flags(packed_accumulator.z)
+    );
 }
 
 // Convert either canonical `StickyAccI64` or two's-complement `SignedExactI64` packed `uvec3`
 // into a normalized `StickyAccI64`.
 StickyAccI64 sticky_i64_unpack_any_uvec3(uvec3 packed_accumulator) {
-    uint flags_bits   = packed_accumulator.z >> 16u;
-    int  exponent_val = (int(packed_accumulator.z) << 16) >> 16;
+    uint flags_bits   = sticky_i64_unpack_meta32_flags(packed_accumulator.z);
+    int  exponent_val = sticky_i64_unpack_meta32_exp2(packed_accumulator.z);
     if (flags_bits == STICKY64_FLAG_SIGNED_EXACT) {
         if ((packed_accumulator.x | packed_accumulator.y) == 0u) {
             return sticky_i64_zero();
@@ -580,8 +667,8 @@ bool sticky_i64_try_merge_signed_fast(
     bool  term_active,
     out uvec3 next_packed
 ) {
-    uint  current_flags  = current_packed.z >> 16u;
-    int   current_exp2   = bitfieldExtract(int(current_packed.z), 0, 16);
+    uint  current_flags  = sticky_i64_unpack_meta32_flags(current_packed.z);
+    int   current_exp2   = sticky_i64_unpack_meta32_exp2(current_packed.z);
     int   exponent_diff  = current_exp2 - term_exp2;
     uint  abs_exp_diff   = uint(abs(exponent_diff));
     uint  abs_high_word  = current_packed.y ^ uint(int(current_packed.y) >> 31);
@@ -603,7 +690,7 @@ bool sticky_i64_try_merge_signed_fast(
     uvec2 result_value   = current_empty ? signed_value_i64 : summed_value;
     int   result_exp2    = current_empty ? term_exp2        : summed_exp2;
     uint  result_flags   = ((result_value.x | result_value.y) != 0u) ? STICKY64_FLAG_SIGNED_EXACT : 0u;
-    uvec3 merged_packed  = uvec3(result_value.x, result_value.y, (uint(result_exp2) & 0xFFFFu) | (result_flags << 16u));
+    uvec3 merged_packed  = sticky_i64_pack_raw_uvec3(result_value, result_exp2, result_flags);
     next_packed = (term_active && fast_path_ok) ? merged_packed : current_packed;
     return term_active && (!fast_path_ok);
 }
@@ -638,6 +725,49 @@ StickyAccI64 sticky_i64_merge_bf16_weight_product(
         product_term.flags   = (weight_sign ^ activation_sign) | STICKY64_FLAG_NONZERO;
     }
     return sticky_merge_i64(accumulator, product_term);
+}
+
+// Compact zero-inline bit-window interval-rounding gate (backed by NextGenExactKulischFallback.lean::
+// k_plus_one_double_drop_bound_exp_sound and bit_window_interval_rne_sound).
+// Returns true iff a DIRTY row cannot be certified bit-identical to exact Kulisch from its ULP margin.
+bool sticky64_interval_needs_cold(StickyAccI64 acc, uint k_log2_ceil, uint out_dtype) {
+    if ((acc.flags & (STICKY64_FLAG_NAN | STICKY64_FLAG_POS_INF | STICKY64_FLAG_NEG_INF)) != 0u) return false;
+    if ((acc.flags & STICKY64_FLAG_DIRTY) == 0u) return false;
+    if ((acc.flags & STICKY64_FLAG_NONZERO) == 0u) return true;
+
+    uint err_exp_encoded = (acc.flags >> STICKY64_ERR_EXP_SHIFT) & STICKY64_EXP_MASK;
+    if (err_exp_encoded == 0u || err_exp_encoded == 1023u) return true;
+
+    int top_bit   = u64_msb(acc.mag);
+    int top_exp   = acc.exp2 + top_bit;
+    int mant_bits = (out_dtype == 2u) ? 24 : ((out_dtype == 1u) ? 11 : 8);
+    int min_norm  = (out_dtype == 1u) ? -14 : -126;
+    if (top_exp <= min_norm || top_exp >= ((out_dtype == 1u) ? 15 : 127)) return true;
+
+    int bound_exp        = sticky64_decode_exp(err_exp_encoded) + int(k_log2_ceil) + 2;
+    int half_ulp_bit_pos = top_bit - mant_bits;
+    int relative_err_bit = bound_exp - acc.exp2;
+    if (half_ulp_bit_pos < 3 || relative_err_bit > half_ulp_bit_pos - 3) return true;
+
+    uint half_ulp_bit_pos_u = uint(half_ulp_bit_pos);
+    uint window_low_bit     = uint(max(0, relative_err_bit + 1));
+    if (window_low_bit >= half_ulp_bit_pos_u) return true;
+    uint window_span = half_ulp_bit_pos_u - window_low_bit;
+    uvec2 shifted_mag = (window_low_bit >= 32u)
+        ? uvec2(acc.mag.y >> (window_low_bit - 32u), 0u)
+        : uvec2(
+            (acc.mag.x >> window_low_bit) | ((window_low_bit == 0u) ? 0u : (acc.mag.y << (32u - window_low_bit))),
+            acc.mag.y >> window_low_bit
+          );
+    uvec2 window_mask = (window_span >= 32u)
+        ? uvec2(0xFFFFFFFFu, (window_span >= 64u) ? 0xFFFFFFFFu : ((1u << (window_span - 32u)) - 1u))
+        : uvec2((1u << window_span) - 1u, 0u);
+    uvec2 window_bits = shifted_mag & window_mask;
+    uint half_ulp_bit = (half_ulp_bit_pos_u >= 32u)
+        ? ((acc.mag.y >> (half_ulp_bit_pos_u - 32u)) & 1u)
+        : ((acc.mag.x >> half_ulp_bit_pos_u) & 1u);
+    uvec2 midpoint_witness = (half_ulp_bit == 0u) ? (window_bits ^ window_mask) : window_bits;
+    return (midpoint_witness.x | midpoint_witness.y) == 0u;
 }
 
 #endif // NEXTGEN_STICKY_I64_UVEC2_GLSL

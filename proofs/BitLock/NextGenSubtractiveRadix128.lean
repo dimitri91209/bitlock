@@ -313,6 +313,128 @@ theorem subtractive_3pass_karatsuba_dot_and_band12_accum_bounds :
     have h62 : (2 ^ 62 : Int) = 4611686018427387904 := by decide
     omega
 
+/-! ## Theorem 2b: `4`-Pass Direct Subtractive Radix-128 (`W_high`/`W_low` Read-Only Reuse) & `G <= 4` (`K <= 256`) `A0|A1` Fold Bounds -/
+
+theorem subtractive_4pass_direct_dot_and_a0a1_accum_bounds :
+    (∀ (zW zA : Nat → Int) (K : Nat),
+      let w1 := fun k => subtractiveRadix128High (zW k)
+      let w0 := fun k => subtractiveRadix128Low (zW k)
+      let a1 := fun k => subtractiveRadix128High (zA k)
+      let a0 := fun k => subtractiveRadix128Low (zA k)
+      let pHH := vecDot w1 a1 K
+      let pLL := vecDot w0 a0 K
+      let pHL := vecDot w1 a0 K
+      let pLH := vecDot w0 a1 K
+      16384 * pHH + 128 * (pHL + pLH) + pLL = vecDot zW zA K ∧
+      (K ≤ 2048 →
+        (∀ k, k < K → -16512 ≤ zW k ∧ zW k ≤ 16383 ∧ -16512 ≤ zA k ∧ zA k ≤ 16383) →
+        InSint32 pHH ∧ InSint32 pLL ∧ InSint32 pHL ∧ InSint32 pLH ∧ InSint32 (pHL + pLH))) ∧
+    (∀ (zW zA0 zA1 : Nat → Int) (K : Nat),
+      K ≤ 256 →
+      (∀ k, k < K → -16512 ≤ zW k ∧ zW k ≤ 16383 ∧
+                    -16512 ≤ zA0 k ∧ zA0 k ≤ 16383 ∧
+                    -16512 ≤ zA1 k ∧ zA1 k ≤ 16383) →
+      let w1 := fun k => subtractiveRadix128High (zW k); let w0 := fun k => subtractiveRadix128Low (zW k)
+      let a01 := fun k => subtractiveRadix128High (zA0 k); let a00 := fun k => subtractiveRadix128Low (zA0 k)
+      let a11 := fun k => subtractiveRadix128High (zA1 k); let a10 := fun k => subtractiveRadix128Low (zA1 k)
+      let mid0 := vecDot w1 a00 K + vecDot w0 a01 K
+      let mid1 := vecDot w1 a10 K + vecDot w0 a11 K
+      let pHH := 128 * vecDot w1 a01 K + vecDot w1 a11 K
+      let pLL := 128 * vecDot w0 a00 K + vecDot w0 a10 K
+      let pMid := 128 * mid0 + mid1
+      let total := 16384 * pHH + 128 * pMid + pLL
+      InSint32 mid0 ∧ InSint32 mid1 ∧ InSint32 pHH ∧ InSint32 pLL ∧ InSint32 pMid ∧
+      (-(2 ^ 48 : Int) < total ∧ total < (2 ^ 48 : Int)) ∧
+      total = vecDot zW (fun k => 128 * zA0 k + zA1 k) K) := by
+  have hMain := same_sign_subtractive_radix128_sharp_sint8_iff
+  have hRecon := hMain.1
+  have hS8 := hMain.2.1
+  have hDirect : ∀ (zW zA : Nat → Int) (K : Nat),
+      16384 * vecDot (fun k => subtractiveRadix128High (zW k)) (fun k => subtractiveRadix128High (zA k)) K +
+      128 * (vecDot (fun k => subtractiveRadix128High (zW k)) (fun k => subtractiveRadix128Low (zA k)) K +
+             vecDot (fun k => subtractiveRadix128Low (zW k)) (fun k => subtractiveRadix128High (zA k)) K) +
+      vecDot (fun k => subtractiveRadix128Low (zW k)) (fun k => subtractiveRadix128Low (zA k)) K = vecDot zW zA K := by
+    intro zW zA K
+    have hZEq : ∀ n, vecDot zW zA n = vecDot (fun k => 128 * subtractiveRadix128High (zW k) + subtractiveRadix128Low (zW k))
+        (fun k => 128 * subtractiveRadix128High (zA k) + subtractiveRadix128Low (zA k)) n := by
+      intro n; induction n with
+      | zero => rfl
+      | succ j ih => unfold vecDot; rw [ih, hRecon (zW j), hRecon (zA j)]
+    rw [hZEq K, vecDot_add_left, vecDot_add_right, vecDot_add_right,
+        vecDot_scale_pair 128 128,
+        show vecDot (fun k => 128 * subtractiveRadix128High (zW k)) (fun k => subtractiveRadix128Low (zA k)) K =
+             128 * vecDot (fun k => subtractiveRadix128High (zW k)) (fun k => subtractiveRadix128Low (zA k)) K by
+          simpa using vecDot_scale_pair 128 1 (fun k => subtractiveRadix128High (zW k)) (fun k => subtractiveRadix128Low (zA k)) K,
+        show vecDot (fun k => subtractiveRadix128Low (zW k)) (fun k => 128 * subtractiveRadix128High (zA k)) K =
+             128 * vecDot (fun k => subtractiveRadix128Low (zW k)) (fun k => subtractiveRadix128High (zA k)) K by
+          simpa using vecDot_scale_pair 1 128 (fun k => subtractiveRadix128Low (zW k)) (fun k => subtractiveRadix128High (zA k)) K]
+    omega
+  constructor
+  · intro zW zA K
+    dsimp only []
+    refine ⟨hDirect zW zA K, ?_⟩
+    intro hK hRng
+    have bHH := natAbs_le_to_bounds _ (2048 * 16384) (Nat.le_trans
+      (vecDot_sint8_bounds (fun k => subtractiveRadix128High (zW k)) (fun k => subtractiveRadix128High (zA k)) K
+        (fun k hk => ⟨(hS8 _ (hRng k hk).1 (hRng k hk).2.1).1, (hS8 _ (hRng k hk).2.2.1 (hRng k hk).2.2.2).1⟩))
+      (Nat.mul_le_mul_right 16384 hK))
+    have bLL := natAbs_le_to_bounds _ (2048 * 16384) (Nat.le_trans
+      (vecDot_sint8_bounds (fun k => subtractiveRadix128Low (zW k)) (fun k => subtractiveRadix128Low (zA k)) K
+        (fun k hk => ⟨(hS8 _ (hRng k hk).1 (hRng k hk).2.1).2.1, (hS8 _ (hRng k hk).2.2.1 (hRng k hk).2.2.2).2.1⟩))
+      (Nat.mul_le_mul_right 16384 hK))
+    have bHL := natAbs_le_to_bounds _ (2048 * 16384) (Nat.le_trans
+      (vecDot_sint8_bounds (fun k => subtractiveRadix128High (zW k)) (fun k => subtractiveRadix128Low (zA k)) K
+        (fun k hk => ⟨(hS8 _ (hRng k hk).1 (hRng k hk).2.1).1, (hS8 _ (hRng k hk).2.2.1 (hRng k hk).2.2.2).2.1⟩))
+      (Nat.mul_le_mul_right 16384 hK))
+    have bLH := natAbs_le_to_bounds _ (2048 * 16384) (Nat.le_trans
+      (vecDot_sint8_bounds (fun k => subtractiveRadix128Low (zW k)) (fun k => subtractiveRadix128High (zA k)) K
+        (fun k hk => ⟨(hS8 _ (hRng k hk).1 (hRng k hk).2.1).2.1, (hS8 _ (hRng k hk).2.2.1 (hRng k hk).2.2.2).1⟩))
+      (Nat.mul_le_mul_right 16384 hK))
+    unfold InSint32; omega
+  · intro zW zA0 zA1 K hK hRng
+    dsimp only []
+    have b0HH := natAbs_le_to_bounds _ (256 * 16384) (Nat.le_trans
+      (vecDot_sint8_bounds (fun k => subtractiveRadix128High (zW k)) (fun k => subtractiveRadix128High (zA0 k)) K
+        (fun k hk => ⟨(hS8 _ (hRng k hk).1 (hRng k hk).2.1).1, (hS8 _ (hRng k hk).2.2.1 (hRng k hk).2.2.2.1).1⟩))
+      (Nat.mul_le_mul_right 16384 hK))
+    have b1HH := natAbs_le_to_bounds _ (256 * 16384) (Nat.le_trans
+      (vecDot_sint8_bounds (fun k => subtractiveRadix128High (zW k)) (fun k => subtractiveRadix128High (zA1 k)) K
+        (fun k hk => ⟨(hS8 _ (hRng k hk).1 (hRng k hk).2.1).1, (hS8 _ (hRng k hk).2.2.2.2.1 (hRng k hk).2.2.2.2.2).1⟩))
+      (Nat.mul_le_mul_right 16384 hK))
+    have b0LL := natAbs_le_to_bounds _ (256 * 16384) (Nat.le_trans
+      (vecDot_sint8_bounds (fun k => subtractiveRadix128Low (zW k)) (fun k => subtractiveRadix128Low (zA0 k)) K
+        (fun k hk => ⟨(hS8 _ (hRng k hk).1 (hRng k hk).2.1).2.1, (hS8 _ (hRng k hk).2.2.1 (hRng k hk).2.2.2.1).2.1⟩))
+      (Nat.mul_le_mul_right 16384 hK))
+    have b1LL := natAbs_le_to_bounds _ (256 * 16384) (Nat.le_trans
+      (vecDot_sint8_bounds (fun k => subtractiveRadix128Low (zW k)) (fun k => subtractiveRadix128Low (zA1 k)) K
+        (fun k hk => ⟨(hS8 _ (hRng k hk).1 (hRng k hk).2.1).2.1, (hS8 _ (hRng k hk).2.2.2.2.1 (hRng k hk).2.2.2.2.2).2.1⟩))
+      (Nat.mul_le_mul_right 16384 hK))
+    have b0HL := natAbs_le_to_bounds _ (256 * 16384) (Nat.le_trans
+      (vecDot_sint8_bounds (fun k => subtractiveRadix128High (zW k)) (fun k => subtractiveRadix128Low (zA0 k)) K
+        (fun k hk => ⟨(hS8 _ (hRng k hk).1 (hRng k hk).2.1).1, (hS8 _ (hRng k hk).2.2.1 (hRng k hk).2.2.2.1).2.1⟩))
+      (Nat.mul_le_mul_right 16384 hK))
+    have b0LH := natAbs_le_to_bounds _ (256 * 16384) (Nat.le_trans
+      (vecDot_sint8_bounds (fun k => subtractiveRadix128Low (zW k)) (fun k => subtractiveRadix128High (zA0 k)) K
+        (fun k hk => ⟨(hS8 _ (hRng k hk).1 (hRng k hk).2.1).2.1, (hS8 _ (hRng k hk).2.2.1 (hRng k hk).2.2.2.1).1⟩))
+      (Nat.mul_le_mul_right 16384 hK))
+    have b1HL := natAbs_le_to_bounds _ (256 * 16384) (Nat.le_trans
+      (vecDot_sint8_bounds (fun k => subtractiveRadix128High (zW k)) (fun k => subtractiveRadix128Low (zA1 k)) K
+        (fun k hk => ⟨(hS8 _ (hRng k hk).1 (hRng k hk).2.1).1, (hS8 _ (hRng k hk).2.2.2.2.1 (hRng k hk).2.2.2.2.2).2.1⟩))
+      (Nat.mul_le_mul_right 16384 hK))
+    have b1LH := natAbs_le_to_bounds _ (256 * 16384) (Nat.le_trans
+      (vecDot_sint8_bounds (fun k => subtractiveRadix128Low (zW k)) (fun k => subtractiveRadix128High (zA1 k)) K
+        (fun k hk => ⟨(hS8 _ (hRng k hk).1 (hRng k hk).2.1).2.1, (hS8 _ (hRng k hk).2.2.2.2.1 (hRng k hk).2.2.2.2.2).1⟩))
+      (Nat.mul_le_mul_right 16384 hK))
+    have hD0 := hDirect zW zA0 K
+    have hD1 := hDirect zW zA1 K
+    have hLin : vecDot zW (fun k => 128 * zA0 k + zA1 k) K = 128 * vecDot zW zA0 K + vecDot zW zA1 K := by
+      rw [vecDot_add_right, show vecDot zW (fun k => 128 * zA0 k) K = 128 * vecDot zW zA0 K by
+        simpa using vecDot_scale_pair 1 128 zW zA0 K]
+    have h48 : (2 ^ 48 : Int) = 281474976710656 := by decide
+    unfold InSint32
+    refine ⟨by omega, by omega, by omega, by omega, by omega, ⟨by omega, by omega⟩, ?_⟩
+    rw [hLin, ← hD0, ← hD1]; omega
+
 /-! ## Theorem 3: Exhaustive `7`-Octave (`delta 0..6`) + `2`-Adic `ctz` (`delta 7..13`) `BF16` Bijection -/
 
 def bf16SevenOctCtzInt (sgn : Bool) (delta m7 : Nat) : Int :=

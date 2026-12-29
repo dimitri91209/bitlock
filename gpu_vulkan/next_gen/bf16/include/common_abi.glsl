@@ -47,18 +47,18 @@ layout(push_constant) uniform MatrixPushConstants {
     uint moe_expert_desc_u32;
 
     uint num_m_tiles;
-    uint recip_num_blk64_mul;
-    uint recip_num_blk64_shift;
+    uint recip_num_blk64_mul;   // unused legacy slot retained to preserve 112 B offset alignment across 7-dtype ABIs
+    uint recip_num_blk64_shift; // unused legacy slot retained to preserve 112 B offset alignment across 7-dtype ABIs
     uint tensor_scale_exp_bias;
 
     uint funnel_norms_word_off;
     uint aux_word_offset;
     uint token_offset;
-    uint reserved_pad; // Stage A: group_k_blocks; BitNest-1R Pass 1/2: weight super-block G in {1, 2, 4}
+    uint group_k_blocks;
 } pc;
 
-// Stage A slot accessors (keep Stage A shaders free of raw legacy push-constant slot names)
-uint pc_stage_a_group_k_blocks()        { return max(pc.reserved_pad, 1u); }
+// Stage A super-block width accessor
+uint pc_stage_a_group_k_blocks()        { return max(pc.group_k_blocks, 1u); }
 #endif
 
 // Push-constant `flags` bitfields
@@ -82,6 +82,7 @@ const uint PC_FLAG_SUBTRACTIVE_RAGGED_ZERO_PAD      = 1u << 27u; // valid when p
 const uint PC_FLAG_BITNEST_1R                       = 1u << 28u;
 const uint PC_FLAG_W0_B6_TIGHT                      = 1u << 29u;
 const uint PC_FLAG_SUBTRACTIVE_HAS_NON_PRIMARY_MODES = 1u << 29u; // valid when pc_format_id() == FMT_BF16_SUBTRACTIVE_SEVEN_OCTAVE
+const uint PC_FLAG_KULISCH_SLOT_1                    = 1u << 29u; // valid when pc_format_id() == FMT_PASSTHROUGH
 const uint PC_FLAG_ACT_LAYOUT_MODE_SHIFT            = 30u;
 const uint PC_ACT_LAYOUT_MODE_STANDARD       = 0u;
 const uint PC_ACT_LAYOUT_MODE_DUAL_COLPACK   = 1u;

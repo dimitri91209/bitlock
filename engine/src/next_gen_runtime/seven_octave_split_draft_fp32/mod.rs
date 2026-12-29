@@ -18,7 +18,7 @@ use crate::next_gen_runtime::abi::{
 use crate::next_gen_runtime::buffer_arena::LoadedNextGenWeight;
 use crate::next_gen_runtime::dispatch_matrix::ctx_has_int_dot;
 use crate::next_gen_runtime::vulkan_context::{
-    BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
+    align_workgroup_local_size_x, BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
 };
 
 /// `BUF1_FLAG_HAS_MULTIMODE_SUPERBLOCKS = 1 << 19` from `binary_format.rs`.
@@ -120,7 +120,7 @@ fn build_fp32_push_constants(
         funnel_norms_word_off: 0,
         aux_word_offset: mode_dir_off,
         token_offset,
-        reserved_pad: group_k_blocks.max(1),
+        group_k_blocks: group_k_blocks.max(1),
     }
 }
 
@@ -139,12 +139,13 @@ fn record_fp32_seven_octave_draft_nobarrier(
     let pc = build_fp32_push_constants(weight, n_tokens, true, bias_bind.is_some(), out_dtype, 0);
     let sg = ctx.base_spec.subgroup_size;
     let has_dot = ctx_has_int_dot(ctx);
-    let (shader_name, local_x) = if sg == 32 && has_dot {
-        ("gemv_fp32_draft_seven_octave", 128u32)
-    } else if has_dot {
-        ("gemv_fp32_draft_seven_octave_sdot", 64u32)
+    let (shader_name, local_x) = if has_dot {
+        (
+            "gemv_fp32_draft_seven_octave_sdot",
+            if sg == 32 { 128u32 } else { 64u32 },
+        )
     } else {
-        ("gemv_fp32_draft_seven_octave_swar", 64u32)
+        ("gemv_fp32_draft_seven_octave_core13", 64u32)
     };
     let pipe = ctx.load_pipeline(shader_name, NextGenLayoutKind::LayoutB, Some(local_x))?;
     let dummy = ctx.dummy_binding();
@@ -212,9 +213,9 @@ fn record_fp32_seven_octave_verify_nobarrier(
         .map(BufferBinding::whole)
         .ok_or_else(|| "FormatId 12 Verify requires weight_buf2".to_string())?;
     let b_bind = bias_bind.unwrap_or(dummy);
-    if n_tokens <= 4 {
+    if n_tokens == 1 {
         let pipe = ctx.load_pipeline(
-            "gemv_fp32_exact_n1",
+            "gemv_fp32_exact_n1_core13",
             NextGenLayoutKind::LayoutB,
             Some(256),
         )?;
@@ -234,9 +235,21 @@ fn record_fp32_seven_octave_verify_nobarrier(
             n_tokens,
         )?;
     } else {
-        let local_x = if n_tokens <= 8 { 128u32 } else { 256u32 };
+        let desired_local_x = if n_tokens <= 4 {
+            128u32
+        } else if n_tokens <= 8 {
+            128u32
+        } else {
+            256u32
+        };
+        let local_x = align_workgroup_local_size_x(
+            desired_local_x,
+            ctx.base_spec.subgroup_size,
+            ctx.caps.max_compute_work_group_invocations,
+            ctx.caps.max_compute_work_group_size[0],
+        );
         let pipe = ctx.load_pipeline(
-            "gemm_fp32_seven_octave_verify_swar",
+            "gemm_fp32_seven_octave_verify_core13",
             NextGenLayoutKind::LayoutB,
             Some(local_x),
         )?;
@@ -293,7 +306,7 @@ pub fn record_fp32_seven_octave_verify(
                 .ok_or_else(|| "FormatId 12 Verify requires weight_buf2".to_string())?;
             let b_bind = bias_bind.unwrap_or(dummy);
             let ep_pipe = ctx.load_pipeline(
-                "epilogue_fp32_seven_octave_nonfinite",
+                "epilogue_fp32_seven_octave_nonfinite_core13",
                 NextGenLayoutKind::LayoutB,
                 Some(64),
             )?;
@@ -319,12 +332,102 @@ pub fn record_fp32_seven_octave_verify(
     Ok(())
 }
 
-/// Dispatch sibling FP32 projections (`Q, K, V` or `Gate, Up`) concurrently on the GPU with ONE shared
-/// barrier instead of 3/2 serial barriers (eliminates `k_proj`/`v_proj` 16-WG CU starvation!).
+/// Deferred cold-Kulisch indirect dispatch descriptor for `FP32` Passthrough (`gemv_fp32_passthrough_core13`).
+struct PendingFp32PassthroughCold {
+    weight_binding: BufferBinding,
+    act_binding: BufferBinding,
+    bias_binding: BufferBinding,
+    out_binding: BufferBinding,
+    push_constants: MatrixPushConstants,
+    lease: crate::next_gen_runtime::dispatch_matrix::KulischLaneLease,
+}
+
+/// Record the producer pass for verbatim `FP32` Passthrough GEMV (`FormatId = 0`) on `lane_index`.
+#[allow(clippy::too_many_arguments)]
+fn record_fp32_passthrough_producer(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut crate::next_gen_runtime::dispatch_matrix::MatrixDispatchScratch,
+    weight: &LoadedNextGenWeight,
+    act_bind: BufferBinding,
+    bias_bind: Option<BufferBinding>,
+    out_bind: BufferBinding,
+    n_tokens: u32,
+    out_dtype: NextGenDtype,
+    lane_index: usize,
+) -> Result<PendingFp32PassthroughCold, String> {
+    let lease = scratch.lease_kulisch_lane(lane_index);
+    let mut pc =
+        build_fp32_push_constants(weight, n_tokens, false, bias_bind.is_some(), out_dtype, 0);
+    pc.flags |= lease.slot_flag(crate::next_gen_runtime::abi::PC_FLAG_KULISCH_SLOT_1);
+    let pipe = ctx.load_pipeline(
+        "gemv_fp32_passthrough_core13",
+        NextGenLayoutKind::LayoutB,
+        Some(256),
+    )?;
+    let dummy = ctx.dummy_binding();
+    let weight_binding = BufferBinding::whole(&weight.weight_buf1);
+    let bias_binding = bias_bind.unwrap_or(dummy);
+    rec.dispatch_raw_pc(
+        &pipe,
+        &[
+            weight_binding,
+            lease.producer_binding,
+            act_bind,
+            bias_binding,
+            out_bind,
+            dummy,
+        ],
+        bytemuck::bytes_of(&pc),
+        pc.num_m_tiles,
+        1,
+        n_tokens,
+    )?;
+    Ok(PendingFp32PassthroughCold {
+        weight_binding,
+        act_binding: act_bind,
+        bias_binding,
+        out_binding: out_bind,
+        push_constants: pc,
+        lease,
+    })
+}
+
+/// Record one deferred cold-Kulisch indirect dispatch for verbatim `FP32` Passthrough GEMV.
+fn record_fp32_passthrough_cold_indirect(
+    ctx: &NextGenVulkanContext,
+    rec: &mut NextGenCommandRecorder<'_>,
+    pending: &PendingFp32PassthroughCold,
+) -> Result<(), String> {
+    let cold_pipe = ctx.load_pipeline(
+        "epilogue_fp32_kulisch_cold_passthrough_core13",
+        NextGenLayoutKind::LayoutB,
+        Some(64),
+    )?;
+    let dummy = ctx.dummy_binding();
+    rec.dispatch_indirect_raw_pc(
+        &cold_pipe,
+        &[
+            pending.weight_binding,
+            pending.lease.worklist_binding,
+            pending.act_binding,
+            pending.bias_binding,
+            pending.out_binding,
+            dummy,
+        ],
+        bytemuck::bytes_of(&pending.push_constants),
+        pending.lease.indirect_buffer,
+        pending.lease.indirect_offset,
+    )
+}
+
+/// Dispatch sibling FP32 projections (`Q, K, V` or `Gate, Up`) concurrently on the GPU with batched
+/// cold-Kulisch lanes (`chunks(KULISCH_COLD_LANES)`) and ONE shared barrier per chunk.
 #[allow(clippy::too_many_arguments)]
 pub fn record_fp32_seven_octave_siblings(
     ctx: &NextGenVulkanContext,
     rec: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut crate::next_gen_runtime::dispatch_matrix::MatrixDispatchScratch,
     siblings: &[(&LoadedNextGenWeight, Option<BufferBinding>, BufferBinding)],
     act_bind: BufferBinding,
     n_tokens: u32,
@@ -332,43 +435,56 @@ pub fn record_fp32_seven_octave_siblings(
     out_dtype: NextGenDtype,
 ) -> Result<(), String> {
     let mut nf_indices = Vec::new();
-    for (idx, &(weight, bias_bind, out_bind)) in siblings.iter().enumerate() {
-        if is_fp32_passthrough_weight(weight) {
-            let pc = build_fp32_push_constants(weight, n_tokens, false, bias_bind.is_some(), out_dtype, 0);
-            let pipe = ctx.load_pipeline("gemv_fp32_passthrough", NextGenLayoutKind::LayoutB, Some(256))?;
-            let dummy = ctx.dummy_binding();
-            rec.dispatch_raw_pc(
-                &pipe,
-                &[
-                    BufferBinding::whole(&weight.weight_buf1),
-                    dummy,
+    let mut global_idx = 0usize;
+    for chunk in siblings.chunks(crate::next_gen_runtime::dispatch_matrix::KULISCH_COLD_LANES) {
+        let mut pending_cold = Vec::with_capacity(chunk.len());
+        let mut any_non_passthrough = false;
+        for (lane_index, &(weight, bias_bind, out_bind)) in chunk.iter().enumerate() {
+            let idx = global_idx;
+            global_idx += 1;
+            if is_fp32_passthrough_weight(weight) {
+                pending_cold.push(record_fp32_passthrough_producer(
+                    ctx,
+                    rec,
+                    scratch,
+                    weight,
                     act_bind,
-                    bias_bind.unwrap_or(dummy),
+                    bias_bind,
                     out_bind,
-                    dummy,
-                ],
-                bytemuck::bytes_of(&pc),
-                pc.num_m_tiles,
-                1,
-                n_tokens,
-            )?;
-        } else if is_mode_a_draft && n_tokens == 1 {
-            record_fp32_seven_octave_draft_nobarrier(
-                ctx, rec, weight, act_bind, bias_bind, out_bind, n_tokens, out_dtype,
-            )?;
-        } else {
-            let has_nf = record_fp32_seven_octave_verify_nobarrier(
-                ctx, rec, weight, act_bind, bias_bind, out_bind, n_tokens, out_dtype,
-            )?;
-            if has_nf {
-                nf_indices.push(idx);
+                    n_tokens,
+                    out_dtype,
+                    lane_index,
+                )?);
+            } else {
+                any_non_passthrough = true;
+                if is_mode_a_draft && n_tokens == 1 {
+                    record_fp32_seven_octave_draft_nobarrier(
+                        ctx, rec, weight, act_bind, bias_bind, out_bind, n_tokens, out_dtype,
+                    )?;
+                } else {
+                    let has_nf = record_fp32_seven_octave_verify_nobarrier(
+                        ctx, rec, weight, act_bind, bias_bind, out_bind, n_tokens, out_dtype,
+                    )?;
+                    if has_nf {
+                        nf_indices.push(idx);
+                    }
+                }
             }
         }
+        if !pending_cold.is_empty() {
+            crate::next_gen_runtime::dispatch_matrix::record_batched_kulisch_indirects(
+                rec,
+                &pending_cold,
+                true,
+                |rec, pending| record_fp32_passthrough_cold_indirect(ctx, rec, pending),
+            )?;
+        } else if any_non_passthrough {
+            rec.compute_barrier();
+        }
     }
-    rec.compute_barrier();
     if !nf_indices.is_empty() {
         let ep_pipe = ctx.load_pipeline(
-            "epilogue_fp32_seven_octave_nonfinite",
+            "epilogue_fp32_seven_octave_nonfinite_core13",
             NextGenLayoutKind::LayoutB,
             Some(64),
         )?;
@@ -410,6 +526,7 @@ pub fn record_fp32_seven_octave_siblings(
 pub fn record_fp32_passthrough(
     ctx: &NextGenVulkanContext,
     rec: &mut NextGenCommandRecorder<'_>,
+    scratch: &mut crate::next_gen_runtime::dispatch_matrix::MatrixDispatchScratch,
     weight: &LoadedNextGenWeight,
     act_bind: BufferBinding,
     bias_bind: Option<BufferBinding>,
@@ -417,31 +534,15 @@ pub fn record_fp32_passthrough(
     n_tokens: u32,
     out_dtype: NextGenDtype,
 ) -> Result<(), String> {
-    let pc = build_fp32_push_constants(weight, n_tokens, false, bias_bind.is_some(), out_dtype, 0);
-    let pipe = ctx.load_pipeline(
-        "gemv_fp32_passthrough",
-        NextGenLayoutKind::LayoutB,
-        Some(256),
+    let pending = record_fp32_passthrough_producer(
+        ctx, rec, scratch, weight, act_bind, bias_bind, out_bind, n_tokens, out_dtype, 0,
     )?;
-    let dummy = ctx.dummy_binding();
-    let b_bind = bias_bind.unwrap_or(dummy);
-    rec.dispatch_raw_pc(
-        &pipe,
-        &[
-            BufferBinding::whole(&weight.weight_buf1),
-            dummy,
-            act_bind,
-            b_bind,
-            out_bind,
-            dummy,
-        ],
-        bytemuck::bytes_of(&pc),
-        pc.num_m_tiles,
-        1,
-        n_tokens,
-    )?;
-    rec.compute_barrier();
-    Ok(())
+    crate::next_gen_runtime::dispatch_matrix::record_batched_kulisch_indirects(
+        rec,
+        &[pending],
+        true,
+        |rec, item| record_fp32_passthrough_cold_indirect(ctx, rec, item),
+    )
 }
 
 
@@ -459,7 +560,7 @@ pub fn record_fp32_seven_octave_embed_gather(
     pc.out_row_stride_u32 = pc.k; // embedding output stride is hidden_size = K
     pc.aux_word_offset = aux_word_offset;
     let pipe = ctx.load_pipeline(
-        "embed_gather_fp32_seven_octave",
+        "embed_fp32_gather_seven_octave_core13",
         NextGenLayoutKind::LayoutB,
         Some(64),
     )?;
@@ -468,7 +569,7 @@ pub fn record_fp32_seven_octave_embed_gather(
         .weight_buf2
         .as_deref()
         .map(BufferBinding::whole)
-        .ok_or_else(|| "FormatId 12 embed_gather requires weight_buf2".to_string())?;
+        .ok_or_else(|| "FormatId 12 embed_bf16_chained_popcount_gather_core13 requires weight_buf2".to_string())?;
     rec.dispatch_raw_pc(
         &pipe,
         &[
@@ -613,11 +714,19 @@ mod tests {
             .allocator
             .alloc_device_buffer(n_tokens * rows * 4)
             .unwrap();
+        let mut scratch = crate::next_gen_runtime::dispatch_matrix::MatrixDispatchScratch::allocate(
+            &ctx,
+            n_tokens as u32,
+            cols as u32,
+            rows as u32,
+        )
+        .unwrap();
         {
             let mut rec = ctx.begin_recording(true).unwrap();
             record_fp32_passthrough(
                 &ctx,
                 &mut rec,
+                &mut scratch,
                 &w_pt,
                 BufferBinding::whole(&x_buf),
                 None,
@@ -640,7 +749,7 @@ mod tests {
             out_pt[4 * rows]
         );
 
-        // 2. Check gemv_fp32_exact_n1 (N=1 for token 0 AND N=1 for token 4 with +Inf)
+        // 2. Check gemv_fp32_exact_n1_core13 (N=1 for token 0 AND N=1 for token 4 with +Inf)
         for &tok in &[0usize, 4usize] {
             let x_one = ctx
                 .alloc_and_upload_device(bytemuck::cast_slice(&x_fp32[tok * cols..(tok + 1) * cols]))
@@ -672,7 +781,7 @@ mod tests {
             for r in 0..rows {
                 assert!(
                     fp32_bits_match_or_both_nan(got[r], out_pt[tok * rows + r]),
-                    "gemv_fp32_exact_n1 mismatch at tok={} row={}: got=0x{:08x} expected=0x{:08x}",
+                    "gemv_fp32_exact_n1_core13 mismatch at tok={} row={}: got=0x{:08x} expected=0x{:08x}",
                     tok,
                     r,
                     got[r],
@@ -681,7 +790,7 @@ mod tests {
             }
         }
 
-        // 3. Check gemm_fp32_seven_octave_verify_swar (N=5)
+        // 3. Check gemm_fp32_seven_octave_verify_core13 (N=5)
         let out_swar_buf = ctx
             .allocator
             .alloc_device_buffer(n_tokens * rows * 4)
@@ -717,71 +826,7 @@ mod tests {
             );
         }
 
-        // 4. Check gemm_fp32_seven_octave_verify_coop directly (if CoopMat supported)
-        if ctx.base_spec.cm_k > 0 {
-            let out_coop_buf = ctx
-                .allocator
-                .alloc_device_buffer(n_tokens * rows * 4)
-                .unwrap();
-            let pc = build_fp32_push_constants(
-                &w_f12,
-                n_tokens as u32,
-                false,
-                false,
-                NextGenDtype::Fp32,
-                0,
-            );
-            let dummy = ctx.dummy_binding();
-            let pipe = ctx
-                .load_pipeline(
-                    "gemm_fp32_seven_octave_verify_coop",
-                    NextGenLayoutKind::LayoutB,
-                    Some(64),
-                )
-                .unwrap();
-            let sg = ctx.base_spec.subgroup_size.max(16);
-            let active_sg = (64u32 / sg).clamp(1, 2);
-            let gx = pc.num_m_tiles.div_ceil(active_sg);
-            let gz = (n_tokens as u32).div_ceil(8);
-            {
-                let mut rec = ctx.begin_recording(true).unwrap();
-                rec.dispatch_raw_pc(
-                    &pipe,
-                    &[
-                        BufferBinding::whole(&w_f12.weight_buf1),
-                        BufferBinding::whole(w_f12.weight_buf2.as_deref().unwrap()),
-                        BufferBinding::whole(&x_buf),
-                        dummy,
-                        BufferBinding::whole(&out_coop_buf),
-                        dummy,
-                    ],
-                    bytemuck::bytes_of(&pc),
-                    gx,
-                    1,
-                    gz,
-                )
-                .unwrap();
-                rec.compute_barrier();
-                let cb = rec.finish().unwrap();
-                ctx.submit_and_wait(&cb).unwrap();
-            }
-            let coop_bytes = ctx
-                .download_from_device(&out_coop_buf, 0, n_tokens * rows * 4)
-                .unwrap();
-            let out_coop: &[u32] = bytemuck::cast_slice(&coop_bytes);
-            for idx in 0..(n_tokens * rows) {
-                assert!(
-                    fp32_bits_match_or_both_nan(out_coop[idx], out_pt[idx]),
-                    "verify_coop mismatch at tok={} row={}: got=0x{:08x} expected=0x{:08x}",
-                    idx / rows,
-                    idx % rows,
-                    out_coop[idx],
-                    out_pt[idx]
-                );
-            }
-        }
-
-        // 5. Check embed_gather_fp32_seven_octave on ragged rows (incl. row 0, row 2, row 18)
+        // 5. Check embed_fp32_gather_seven_octave_core13 on ragged rows (incl. row 0, row 2, row 18)
         let tok_ids: [u32; 3] = [0, 2, 18];
         let tok_id_buf = ctx
             .alloc_and_upload_device(bytemuck::cast_slice(&tok_ids))
@@ -815,7 +860,7 @@ mod tests {
                 assert_eq!(
                     emb_got[ti * cols + c],
                     w_fp32[row * cols + c],
-                    "embed_gather ragged+deep_bands mismatch at row={} col={}",
+                    "embed_bf16_chained_popcount_gather_core13 ragged+deep_bands mismatch at row={} col={}",
                     row,
                     c
                 );

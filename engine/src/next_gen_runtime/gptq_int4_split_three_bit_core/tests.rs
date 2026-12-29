@@ -2,10 +2,10 @@
 // Copyright (c) 2026 BitLock Maintainers & Contributors
 //! Real-GPU bit-exactness verification tests for the 4 new `GPTQ INT4 Split 3-Bit Core`
 //! (`FormatId::GptqInt4SplitThreeBitCore = 13`) shaders:
-//! - `gemv_gptq_int4_exact_n1` (vs pure-integer `i128` oracle AND `gemm_gptq_int4_verify_sdot`)
-//! - `moe_gemv_3d_gptq_int4_exact_n1` (vs pure-integer `i128` oracle AND `moe_gemm_3d_gptq_int4_sdot`)
-//! - `moe_gemv_3d_gptq_int4_draft_n1` (with dummy Buffer 2, vs pure-integer `draft_bfp30_merge` oracle)
-//! - `epilogue_gptq_int4_splitk_rne` (synthetic `uvec4` `StickyAccI64` partials + `FP16` bias)
+//! - `gemv_gptq_int4_exact_n1_sdot` (vs pure-integer `i128` oracle AND `gemm_gptq_int4_verify_sdot`)
+//! - `moe_gptq_int4_gemv_3d_exact_n1_sdot` (vs pure-integer `i128` oracle AND `moe_gptq_int4_gemm_3d_sdot`)
+//! - `moe_gptq_int4_gemv_3d_draft_n1_sdot` (with dummy Buffer 2, vs pure-integer `draft_bfp30_merge` oracle)
+//! - `epilogue_gptq_int4_splitk_rne_core13` (synthetic `uvec4` `StickyAccI64` partials + `FP16` bias)
 //!
 //! 100% pure integer oracles (`0` `f32`/`f64` accumulators, `Core Rule 14`).
 
@@ -508,7 +508,7 @@ fn test_gpu_gemv_gptq_int4_exact_n1_all_dtypes() {
         column_shift_buf: Some(perm_buf),
         paired_perm_group: None,
     };
-    let scratch = MatrixDispatchScratch::allocate(&ctx, 16, num_cols as u32, num_rows as u32)
+    let mut scratch = MatrixDispatchScratch::allocate(&ctx, 16, num_cols as u32, num_rows as u32)
         .expect("scratch");
     let out_gpu = ctx.alloc_and_upload_device(&vec![0u8; num_rows * 4]).expect("out_gpu");
     let ref_sdot_gpu = ctx
@@ -530,7 +530,7 @@ fn test_gpu_gemv_gptq_int4_exact_n1_all_dtypes() {
                 &weight,
                 BufferBinding::whole(&in_gpu),
                 BufferBinding::whole(&out_gpu),
-                &scratch,
+                &mut scratch,
                 1,
                 act_dtype,
                 out_dtype,
@@ -707,7 +707,7 @@ fn test_gpu_moe_3d_gptq_int4_exact_n1_and_draft_n1() {
             .expect("in_gpu");
 
         for out_dtype in [NextGenDtype::Bf16, NextGenDtype::Fp16, NextGenDtype::Fp32] {
-            // 1. Exact N=1 3D MoE GEMV (verified vs pure-int oracle AND moe_gemm_3d_gptq_int4_sdot)
+            // 1. Exact N=1 3D MoE GEMV (verified vs pure-int oracle AND moe_gptq_int4_gemm_3d_sdot)
             let mut rec = ctx.begin_recording(true).expect("rec exact");
             record_gptq_int4_moe_3d(
                 &ctx,
@@ -741,7 +741,7 @@ fn test_gpu_moe_3d_gptq_int4_exact_n1_and_draft_n1() {
             )
             .expect("moe pc");
             let sdot_pipe = ctx
-                .load_pipeline("moe_gemm_3d_gptq_int4_sdot", NextGenLayoutKind::LayoutB, Some(128))
+                .load_pipeline("moe_gptq_int4_gemm_3d_sdot", NextGenLayoutKind::LayoutB, Some(128))
                 .expect("moe sdot pipe");
             rec.dispatch_raw_pc(
                 &sdot_pipe,
@@ -917,8 +917,12 @@ fn test_gpu_epilogue_gptq_int4_splitk_rne() {
         let lx = 128u32
             .min(ctx.caps.max_compute_work_group_invocations)
             .max(ctx.base_spec.subgroup_size);
+        let kulisch_gpu = ctx
+            .allocator
+            .alloc_device_buffer(1024)
+            .expect("kulisch gpu");
         let pipe = ctx
-            .load_pipeline("epilogue_gptq_int4_splitk_rne", NextGenLayoutKind::LayoutC, Some(lx))
+            .load_pipeline("epilogue_gptq_int4_splitk_rne_core13", NextGenLayoutKind::LayoutA, Some(lx))
             .expect("epilogue pipe");
         let mut rec = ctx.begin_recording(true).expect("rec");
         rec.dispatch_raw_pc(
@@ -927,6 +931,7 @@ fn test_gpu_epilogue_gptq_int4_splitk_rne() {
                 BufferBinding::whole(&partials_gpu),
                 BufferBinding::whole(&bias_gpu),
                 BufferBinding::whole(&out_gpu),
+                BufferBinding::whole(&kulisch_gpu),
             ],
             bytemuck::bytes_of(&pc),
             (num_rows as u32).div_ceil(lx),
@@ -1056,6 +1061,8 @@ fn test_gpu_gemv_gptq_int4_passthrough_matches_oracle_and_quantized() {
             .alloc_and_upload_device(bytemuck::cast_slice(&x_raw16))
             .expect("x gpu");
 
+        let mut scratch = MatrixDispatchScratch::allocate(&ctx, 1, num_cols as u32, num_rows as u32)
+            .expect("scratch");
         for out_dtype in [NextGenDtype::Bf16, NextGenDtype::Fp16, NextGenDtype::Fp32] {
             let out_bytes_len = if out_dtype == NextGenDtype::Fp32 {
                 num_rows * 4
@@ -1070,6 +1077,7 @@ fn test_gpu_gemv_gptq_int4_passthrough_matches_oracle_and_quantized() {
             record_gptq_int4_passthrough(
                 &ctx,
                 &mut rec,
+                &mut scratch,
                 &passthrough_w,
                 BufferBinding::whole(&x_gpu),
                 BufferBinding::whole(&out_gpu),
