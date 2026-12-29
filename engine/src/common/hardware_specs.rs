@@ -308,12 +308,10 @@ pub fn detect_kfd_sysfs_gfx_arch() -> Option<String> {
 /// Used by: `crate::cli::args::CommonFlags::resolve_disabled_mask`.
 /// Calls: `std::env::var`, `detect_kfd_sysfs_gfx_arch`.
 pub fn detect_host_gpu_arch() -> Option<String> {
-    for key in ["BITLOCK_TARGET_ARCH", "BITLOCK_TARGET_ARCH"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+    if let Ok(val) = std::env::var("BITLOCK_TARGET_ARCH") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
         }
     }
     detect_kfd_sysfs_gfx_arch()

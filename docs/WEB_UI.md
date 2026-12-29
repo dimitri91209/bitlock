@@ -1,6 +1,6 @@
 # BitLock Web UI Tour
 
-Zero-Python, offline web UI served directly by `bitlock --serve` (using pre-vendored `tokenizers` 1.0.0, `minijinja` 3.1.0, and `minijinja-contrib` 3.1.0). Works on desktop browsers and phones over LAN (`--lan`).
+Zero-Python, offline web UI served directly by `bitlock --serve` (using pre-vendored `tokenizers` 1.0.0, `minijinja` 3.1.0, and `minijinja-contrib` 3.1.0; browser tab favicon and the optional desktop launcher [launch_bitlock.py](../launch_bitlock.py) use [assets/bitlock-icon.svg](../assets/bitlock-icon.svg)). Works on desktop browsers and phones over LAN (`--lan`). For first-time setup from zero, see [INSTALL.md](../INSTALL.md).
 
 ```bash
 ./engine/target/release/bitlock --serve --models-dir /path/to/models --compute-units 64 --port 8096 --open
@@ -47,7 +47,7 @@ Offline, data-free quantization in the browser, powered by the same integer code
 Quiet dark workspace built for local interactive inference:
 
 - **Collapsible sidebar:** Lists active conversations with the checkpoint name underneath, search box, Export/Import, one-click New chat, and version footer (`bitlock <version>`).
-- **Top bar:** Sidebar toggle, active model switcher with light-blue dtype badge (`BF16`, `FP16`, `FP8`, `INT8`, `INT4`, `NVFP4`, or `MULTI`), `Load` pill (shown when unloaded), live KV cache occupancy counter (`KV Cache: 651/4K`), clear-chat button, and Settings drawer toggle.
+- **Top bar:** Sidebar toggle, active model switcher with light-blue dtype badge (`BF16`, `FP16`, `FP8`, `INT8`, `INT4`, `NVFP4`, or `MULTI`), `Load` pill (shown when unloaded), live KV cache occupancy counter (`KV Cache: 594/4K`), clear-chat button, and Settings drawer toggle.
 - **Composer chips:**
   - **Attach** attaches text, code, or multimodal files (drag-and-drop supported).
   - **Think / Effort** toggles native reasoning/thinking or effort levels where supported by the model template (hidden otherwise).

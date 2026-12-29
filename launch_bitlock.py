@@ -199,11 +199,71 @@ def draw_bitlock_emblem(canvas, size: int = 72) -> None:
     canvas.create_text(cx, cy, text="BL", fill="#242423", font=("DejaVu Sans", font_px, "bold"))
 
 
+def build_window_icon_photo(tk):
+    """Build a 32x32 weathered limestone BL taskbar/window icon without external packages."""
+    size = 32
+    img = tk.PhotoImage(width=size, height=size)
+    rows: list[str] = []
+    # Minimal 5x7 bitmap glyphs for 'B' and 'L' centered on the 32x32 stone tablet
+    glyph_b = [
+        "11110",
+        "10001",
+        "10001",
+        "11110",
+        "10001",
+        "10001",
+        "11110",
+    ]
+    glyph_l = [
+        "10000",
+        "10000",
+        "10000",
+        "10000",
+        "10000",
+        "10000",
+        "11111",
+    ]
+
+    def is_glyph(px: int, py: int, ox: int, oy: int, glyph: list[str]) -> bool:
+        gx = (px - ox) // 2
+        gy = (py - oy) // 2
+        return 0 <= gy < 7 and 0 <= gx < 5 and glyph[gy][gx] == "1"
+
+    for y in range(size):
+        line: list[str] = []
+        for x in range(size):
+            # Rounded corner mask (radius ~4 px)
+            dx = max(0, 4 - x, x - (size - 5))
+            dy = max(0, 4 - y, y - (size - 5))
+            if dx * dx + dy * dy > 20:
+                line.append("#09090b")
+                continue
+            on_rim = x in (1, size - 2) or y in (1, size - 2) or (dx * dx + dy * dy >= 14)
+            if is_glyph(x, y, 5, 9, glyph_b) or is_glyph(x, y, 17, 9, glyph_l):
+                line.append("#1e1e1d")
+            elif is_glyph(x - 1, y - 1, 5, 9, glyph_b) or is_glyph(x - 1, y - 1, 17, 9, glyph_l):
+                line.append("#cfcfcd")
+            elif on_rim:
+                line.append("#b4b4b2" if (x + y) < size else "#444442")
+            else:
+                shade = 152 - ((x + y) * 44) // (2 * size)
+                line.append(f"#{shade:02x}{shade:02x}{max(0, shade - 2):02x}")
+        rows.append("{" + " ".join(line) + "}")
+    img.put(" ".join(rows))
+    return img
+
+
 def run_gui(tk, args: argparse.Namespace) -> int:
     root = tk.Tk()
     root.title("BitLock Launcher")
     root.configure(bg="#09090b")
     root.resizable(False, False)
+    try:
+        win_icon = build_window_icon_photo(tk)
+        root.iconphoto(True, win_icon)
+        root._bitlock_icon_ref = win_icon  # keep reference alive for Tk
+    except Exception:
+        pass
 
     state = {
         "proc": None,

@@ -1,6 +1,6 @@
 # BitLock CLI, Serving, KV Cache & Build Reference
 
-For the overview and trade-offs, see [README.md](../README.md). For screenshots of the browser UI, see [WEB_UI.md](WEB_UI.md).
+For the overview and trade-offs, see [README.md](../README.md). For beginner step-by-step installation across Linux, Windows, macOS, and Android, see [INSTALL.md](../INSTALL.md). For screenshots of the browser UI, see [WEB_UI.md](WEB_UI.md).
 
 ---
 
@@ -92,7 +92,7 @@ python3 launch_bitlock.py --models-dir ./models --compute-units 64
 | `--max-seq-len <N>` | VRAM-aware auto | Static KV cache size in tokens (`>= 16`; `auto` reserves `max(512 MiB, free_vram / 16)` headroom, divides leftover VRAM by `kv_bytes_per_token`, aligns down to `128`, clamps to `model_max_position_embeddings` or `4096` if unset, and floors at `16`). Returns HTTP 400 `context_length_exceeded` if `prompt_tokens >= max_seq_len`. |
 | `--kv-dtype <dtype>` | `auto` | Native KV-cache precision (`auto`, `bf16`, `fp16`, `fp32`). Quantized options (`fp8`, `int8`, `int4`) are Roadmap Item 2 and currently rejected. |
 | `--backend <name>` | `auto` | Execution backend (`auto`, `vulkan`; `hip` is accepted by the parser only for legacy ABI compatibility while Vulkan `1.3+` is active). |
-| `--compute-units <N\|auto>` | `auto` (`64` discrete / `16` integrated) | Override GPU Compute Unit count (**AMD CU / NVIDIA SM / Intel Xe-Core**, `1..=4096` or `auto`/`0`). Vulkan cannot query CU count directly; setting your GPU's exact count scales Split-K and workgroup planners for peak throughput and can also be updated live in the Web UI Settings drawer (`/api/runtime-config`). |
+| `--compute-units <N\|auto>` / `--compute-units=<N\|auto>` | `auto` (`64` discrete / `16` integrated) | Override GPU Compute Unit count (**AMD CU / NVIDIA SM / Intel Xe-Core**, `1..=4096` or `auto`/`0`). Vulkan cannot query CU count directly; setting your GPU's exact count scales Split-K and workgroup planners for peak throughput and can also be updated live in the Web UI Settings drawer (`/api/runtime-config`). |
 | `--ckpt-dir <dir>` | OS cache dir | Persistent KV disk checkpoint directory (`$XDG_CACHE_HOME/bitlock/kv_checkpoints` on Linux/Android, `~/Library/Caches/bitlock/kv_checkpoints` on macOS, `%LOCALAPPDATA%\bitlock\kv_checkpoints` on Windows). |
 | `--max-slots <N>` | 8 | Maximum LRU conversation slots retained on disk (0 disables KV disk caching). |
 | `--min-tokens <N>` | 4096 | Minimum conversation token count before writing a disk KV checkpoint. |
@@ -100,7 +100,25 @@ python3 launch_bitlock.py --models-dir ./models --compute-units 64
 | `--verify-restore[=bool]` / `--no-verify-restore` | true | Re-gather and CRC32C-verify restored KV bytes against the committed header checksum. |
 | `--password <secret>` | none | Optional server password (checked via `Authorization: Bearer <secret>` for OpenAI clients and Web UI). Not required with `--lan`; can also be set, changed, or cleared live in the Web UI. (Legacy `--api-key` is still accepted as an alias.) |
 | `--open` | false | Open the served UI URL in the default browser. |
+| `--config <path>` | none | Load default `serve.host`, `serve.port`, `backend`, `compute_units`, and `output` from a `bitlock.yaml` file (CLI flags override YAML). |
 | `--report-out <path>` | none | Optional JSON output path for server startup/diagnostic reports. |
+| `-h` / `--help` | false | Print server usage and exit. |
+
+### OS-Agnostic Launcher (`launch_bitlock.py`)
+
+Optional Python 3 GUI/CLI launcher in the repository root that auto-builds `bitlock` in release mode if missing and launches `bitlock --serve` (using the weathered stone `BL` emblem matching [assets/bitlock-icon.svg](../assets/bitlock-icon.svg)):
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--host <addr>` | `127.0.0.1` | Bind address passed to `bitlock --serve`. |
+| `--port <N>` | `8096` | TCP port passed to `bitlock --serve`. |
+| `--lan` | false | Expose BitLock on LAN (`0.0.0.0`). |
+| `--compute-units <N\|auto>` | `auto` | Override GPU Compute Unit count (`1..=4096` or `auto`/`0`); also editable in the launcher window before starting. |
+| `--model <dir>` | none | Pre-load a specific checkpoint directory on startup. |
+| `--models-dir <dir>` | repeatable | Model directory to scan (repeatable). |
+| `--no-open` | false | Do not automatically open the browser when the server starts. |
+| `--no-gui` | false | Run directly in CLI mode without opening the Tkinter window. |
+| `--check` | false | Print resolved binary/icon/URL info and exit without starting. |
 
 ### Updating Pre-Vendored Crates (`bitlock --update`)
 
@@ -116,9 +134,10 @@ Normal builds stay 100% offline using `engine/vendor/` and `engine/.cargo/config
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--update` | n/a | Check and update pre-vendored `tokenizers`, `minijinja`, and `minijinja-contrib`, refresh `engine/vendor/`, and rebuild offline. |
+| `--update` / `update` | n/a | Check and update pre-vendored `tokenizers`, `minijinja`, and `minijinja-contrib`, refresh `engine/vendor/`, and rebuild offline. |
 | `--check` | false | Dry-run only: print the version table and exit 0. |
-| `--yes` | false | Skip the interactive confirmation prompt. |
+| `--yes` / `-y` | false | Skip the interactive confirmation prompt. |
+| `-h` / `--help` | false | Print `--update` usage and exit. |
 
 ### Generating Configs (Native Server, OpenCode, Lemonade)
 
@@ -159,11 +178,11 @@ ExactFunnel Plane-B vocabulary tails stay in GPU VRAM when they fit within `BITL
 
 ## 4. CLI Subcommands & Policies
 
-Precedence order: `BITLOCK_*` env vars < `--config bitlock.yaml` < CLI flags. Global flags: `-h` / `--help` / `help`, `-V` / `--version`, `--config <bitlock.yaml>`, `--compute-units <N|auto>`, `--max-memory` (alias `--mem-max`), `--vram-max`, `--threads`, `--disable-*`, `--report-out`.
+Precedence order: `BITLOCK_*` env vars < `--config bitlock.yaml` < CLI flags. Global flags (both space-separated and `=` forms such as `--config=`, `--threads=`, `--compute-units=`, `--target-arch=`, `--disable-dtypes=`, `--enable-dtypes=` are accepted): `-h` / `--help` / `help`, `-V` / `--version`, `-c` / `--config <bitlock.yaml>`, `--compute-units <N|auto>`, `--target-arch <arch>`, `--max-memory` (alias `--mem-max`), `--vram-max`, `--threads <N|auto>`, `--disable-dtypes <csv>`, `--enable-dtypes <csv>`, `--disable-<dtype>`, `--enable-<dtype>`, `--<dtype>=true|false`, `--report-out`.
 
-- `quantize-model`: quantize a `.safetensors` directory or file (`--input` / `-i`, `--output` / `-o`, `--format safetensors`, `--max-memory`, `--vram-max`, `--threads`, `--roofline-passthrough`, `--disable-*`, `--report-out`).
-- `verify`: bit-for-bit lossless check against the unmodified original `.safetensors` (`--input` / `-i`, `--original`, `--with-inspect`, `--max-memory`, `--threads`, `--report-out`).
-- `inspect`: emit JSON breakdown of per-tensor formats, plane sizes, and compression ratios (`--input` / `-i`, `--max-memory`, `--report-out`).
+- `quantize-model`: quantize a `.safetensors` directory or file (`--input` / `-i`, `--output` / `-o`, `--format safetensors`, `--max-tensors <K>`, `--max-memory`, `--vram-max`, `--threads`, `--roofline-passthrough`, `--disable-*`, `--enable-*`, `--report-out`).
+- `verify`: bit-for-bit lossless check against the unmodified original `.safetensors` (`--input` / `-i` / `--bitlock`, `--original` / `-r` / `--ref` / `--safetensors`, `--with-inspect`, `--max-memory`, `--threads`, `--report-out`).
+- `inspect`: emit JSON breakdown of per-tensor formats, plane sizes, and compression ratios (`--input` / `-i` / `--bitlock`, `--max-memory`, `--report-out`).
 - `dequantize`: reconstruct bit-exact native `.safetensors` shards from a quantized checkpoint (`--input` / `-i`, `--output` / `-o`, `--max-memory`, `--threads`, `--report-out`).
 - `gpu-verify`: run the built-in pure-integer `u32` Vulkan GPU self-test (`--backend vulkan`, `--compute-units <N|auto>`, `--max-memory`, `--vram-max`, `--disable-*`, `--report-out`).
 - `model-bench`: pure-Rust `BitLockModelRunner` greedy generation and throughput benchmark (`--model` / `-m`, `--backend` / `-b` `vulkan`, `--compute-units <N|auto>`, `--graph`, `--prompt`, `--prompt-ids`, `--gen-tokens`, `--iters`, `--warmup-ms`, `--max-seq-len`, `--report-out`).
@@ -171,16 +190,36 @@ Precedence order: `BITLOCK_*` env vars < `--config bitlock.yaml` < CLI flags. Gl
 - `generate`: direct text or token-ID generation on `NextGenTransformerRunner`, inheriting checkpoint sampling defaults when omitted (`--model` / `-m` / `--input` / `-i`, `--compute-units <N|auto>`, `--prompt <text>`, `--prompt-ids 1,2,3`, `--tokens` / `--max-new-tokens`, `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--repetition-penalty`, `--frequency-penalty`, `--presence-penalty`, `--seed`, `--greedy`, `--ignore-eos`, `--max-seq-len`, `--max-batch-n`, `--mode auto|eager|direct|spec`, `--compare-native <orig_dir>`, `--report-out`).
 - `bench`: direct throughput benchmark on `NextGenTransformerRunner` (`--model` / `-m` / `--input` / `-i`, `--compute-units <N|auto>`, `--native` / `--original` `<orig_dir>`, `--prompt-ids`, `--tokens` / `--max-new-tokens`, `--warmup`, `--iters`, `--max-seq-len`, `--max-batch-n`, `--report-out`).
 - `--serve` / `serve`: start the native offline Rust OpenAI-compatible HTTP/SSE server and embedded browser chat UI (see [§2](#2-serving-native-server-opencode-lemonade)).
-- `--update` / `update`: dry-run or update pre-vendored `tokenizers`, `minijinja`, and `minijinja-contrib` crates and rebuild offline.
-- `emit-configs`: generate native `bitlock --serve`, OpenCode, and Lemonade configs (propagates `BITLOCK_COMPUTE_UNITS` when `--compute-units` or `compute_units:` in `bitlock.yaml` is set).
-- `quantize` / `slice-safetensors`: single-file `.safetensors` quantizer and tensor slicing helper (`--max-tensors <K>`).
+- `--update` / `update`: dry-run or update pre-vendored `tokenizers`, `minijinja`, and `minijinja-contrib` crates and rebuild offline (`--check`, `--yes` / `-y`, `--help` / `-h`).
+- `emit-configs`: generate native `bitlock --serve`, OpenCode, and Lemonade configs (`--config` / `-c`, `--model` / `-m`, `--model-id`, `--backend`, `--compute-units`, `--host`, `--port`, `--lemonade-port`, `--out-dir` / `-o`, `--device`, `--dtype`, `--native-serve`; propagates `BITLOCK_COMPUTE_UNITS` when set).
+- `quantize` / `slice-safetensors`: single-file `.safetensors` quantizer (`--format`, `--chunk-elems <N>`, `--max-tensors <K>`) and tensor slicing helper (`--max-tensors <K>`).
+
+### `bitlock.yaml` Configuration Schema (`--config` / `-c`)
+
+| Key (Aliases) | Type / Values | Description |
+| :--- | :--- | :--- |
+| `input` (`model_dir`) | path | Source `.safetensors` directory or file. |
+| `output` (`out_dir`) | path | Output quantized directory or file. |
+| `max_memory` (`mem_max`) | string (`auto`, `32G`, etc.) | Host RAM cap for offline quantization and verification. |
+| `vram_max` | string (`auto`, `16G`, etc.) | GPU VRAM residency cap. |
+| `threads` | `<N>` or `auto` | Offline CPU worker thread override. |
+| `compute_units` (`vulkan_compute_units`, `gpu_compute_units`) | `1..=4096` or `auto`/`0` | Override GPU Compute Unit count (**AMD CU / NVIDIA SM / Intel Xe-Core**). |
+| `target_arch` (`arch`) | string | Override target GPU architecture for FP4 dtype policy. |
+| `backend` | `auto` / `vulkan` | Execution backend selection. |
+| `format` | `safetensors` | Output container format. |
+| `mode` (`accuracy_mode`), `bitwise_strict`, `rocm_path` | legacy compat | Retained for config backward compatibility (single canonical lossless `u32` mode is always used). |
+| `report_out` | path | Default JSON report output path. |
+| `max_tensors` | integer | Optional cap on number of tensors processed. |
+| `disable_dtypes` / `enable_dtypes` | list (`[fp4, fp16]`) | Comma/list dtype disable or enable masks. |
+| `disable:` / `enable:` / top-level dtype booleans | `fp4`, `int4`, `sparse_int4`, `dense_int4`, `fp8`, `int8`, `bf16`, `fp16`, `fp32`, `f64` (`fp64`) | Per-dtype boolean overrides (top-level `true` enables, `false` disables). |
+| `serve:` section | `out_dir`, `model_id`, `host`, `port`, `lemonade_port`, `device`, `dtype` | Defaults consumed by `emit-configs` and `bitlock --serve` (`serve.host`, `serve.port`). |
 
 ### GPU Compute Units (`--compute-units <N|auto>`)
 Vulkan cannot query a GPU's Compute Unit (AMD CU / NVIDIA SM / Intel Xe-Core) count directly, so BitLock estimates `64` for discrete GPUs and `16` for integrated GPUs unless configured. Pass `--compute-units <N|auto>` (`1..=4096` or `auto`/`0`), set `compute_units: <N|auto>` in `bitlock.yaml`, export `BITLOCK_COMPUTE_UNITS=<N>`, or change it live in the Web UI Settings drawer (`POST /api/runtime-config`, which invalidates cached decode graphs immediately without unloading the model).
 
 ### Lossless Mode & Output-Dtype Policies
 - **Single canonical lossless `u32` mode:** BitLock v0.6.0+ uses one bit-exact lossless `u32` format with native IEEE-754 NaN/Inf handling across all 7 input dtypes (legacy `--accuracy-mode` and `--bitwise-strict` flags are silently accepted as compatibility no-ops).
-- `--fp4` and `--disable-*`: FP4 (E2M1) output planes default off on GPUs without native FP4 cores (`--fp4=true` enables them; existing NVFP4 checkpoints always run losslessly). Lock out individual output tiers with `--disable-{fp4,int4,sparse-int4,dense-int4,fp8,int8,bf16,fp16,fp32,f64}`.
+- `--fp4` and `--disable-*` / `--enable-*`: FP4 (E2M1) output planes default off on GPUs without native FP4 cores (`--fp4=true` or `--enable-fp4` enables them; existing NVFP4 checkpoints always run losslessly). Lock out or re-enable individual output tiers with `--disable-{fp4,int4,sparse-int4,dense-int4,fp8,int8,bf16,fp16,fp32,f64}` (`--disable-fp64` alias), `--enable-<dtype>`, `--<dtype>=true|false`, or `--disable-dtypes` / `--enable-dtypes <csv>`.
 
 ### Automatic RAM-Capped Multithreading
 - **Cross-platform RAM probing:** queries live available RAM on Linux/Android (`/proc/meminfo` + cgroup v2), macOS (Mach `host_statistics64` / `sysctlbyname`), and Windows (`GlobalMemoryStatusEx`).
@@ -230,10 +269,17 @@ At runtime, Passthrough tensors execute directly on native pure-integer Vulkan 1
 - `BITLOCK_DISABLE_DTYPES` / `BITLOCK_ENABLE_DTYPES`: comma-separated dtype disable/enable lists (see [§5](#5-disabling-dtypes--passthrough-behavior)).
 - `BITLOCK_MAX_MEMORY` (aliases `BITLOCK_MEM_MAX`, `BITLOCK_MAX_RAM_BYTES`) / `BITLOCK_VRAM_MAX` (default: `auto`): cap host RAM or GPU VRAM residency (~85% free VRAM when `auto`).
 - `BITLOCK_THREADS` (default: `auto`): override offline CPU worker count.
-- `BITLOCK_LIB_PATH` (default: `<repo>/engine/target/release`): locate `libbitlock.so` / `.dylib` / `.dll` for Python integrations.
+- `BITLOCK_LIB_PATH` (legacy alias `LIBBITLOCK_PATH`; default: `<repo>/engine/target/release`): locate `libbitlock.so` / `.dylib` / `.dll` for Python integrations.
+- `BITLOCK_MODELS_DIR`: default model root directory scanned by test harnesses and benchmark scripts (`scripts/run_canonical_benchmark.py`).
+- `BITLOCK_TARGET_ARCH`: override target GPU architecture for offline dtype policy (for example FP4 default gating).
 - `BITLOCK_BENCHMARK_JSON` (default: `benchmarks/canonical_benchmark_results.json`): override the benchmark JSON parsed by `bitlock --serve` for dynamic Rec badges.
 - `BITLOCK_CKPT_ALLOW_SIBLING_MODELS` / `BITLOCK_CKPT_STRICT_MODEL_HASH` (default: per-model isolation): set `BITLOCK_CKPT_ALLOW_SIBLING_MODELS=1` to opt into sibling checkpoint KV disk cache sharing (always overridden by `BITLOCK_CKPT_STRICT_MODEL_HASH=1`).
 - `BITLOCK_VULKAN_FORCE_{TIER,STORAGE}` and `BITLOCK_VULKAN_{SUBGROUP_SIZE,LOCAL_SIZE_X}` (default: `auto`): diagnostic overrides for cross-vendor testing.
+
+### Diagnostic, Benchmark & Experimental Environment Variables
+- **Profiling & speculative diagnostics:** `BITLOCK_NEXTGEN_PROFILE`, `BITLOCK_NEXTGEN_PROFILE_STAGES`, `BITLOCK_NEXTGEN_PROFILE_WIDE_EXP`, `BITLOCK_NEXTGEN_PIN_VERIFY_N`, `BITLOCK_NEXTGEN_SPEC_TRACE`, `BITLOCK_NEXTGEN_CODEC_MAX_GROUP_K`, `BITLOCK_NEXTGEN_GROUP_K_BLOCKS`, `BITLOCK_NEXT_GEN_SUBTRACTIVE_SEVEN_OCTAVE`.
+- **Benchmark harness & test overrides:** `BITLOCK_ROCM_PYTHON` (Python venv used only for native HuggingFace/PyTorch reference baselines), `BITLOCK_OLMOE_QUANTS_DIR`, `BITLOCK_OLMOE_NVFP4_DIR`, `BITLOCK_TEST_TMPDIR`, `BITLOCK_FORCE_ISA`.
+- **Experimental hybrid offload & Qwen4 paths:** `BITLOCK_NVFP4_HYBRID_CPU_GPU`, `BITLOCK_NVFP4_COLD_SDMA`, `BITLOCK_NVFP4_HOT_EXPERTS`, `BITLOCK_QWEN4_{SPEC_N,FORMAT10_BURST,MTP_K,HOT_SLOTS_PER_LAYER,DISABLE_RAM_COMPLEMENT,PROFILE_PATH,CPU_THREADS,MAX_SWAPS_PER_LAYER,HOT_COOP,FORCE_DRAFT,PROFILE_L0,TRACE,TRACE_DIR}`.
 
 ---
 

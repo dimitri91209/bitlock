@@ -176,8 +176,14 @@ impl ServeState {
             let _ = resp.write_to(&mut stream);
             return;
         }
-        if req.method == "GET" && req.path == "/favicon.ico" {
-            let _ = HttpResponse::new(204, "image/x-icon", Vec::new()).write_to(&mut stream);
+        if req.method == "GET"
+            && (req.path == "/favicon.ico"
+                || req.path == "/favicon.svg"
+                || req.path == "/assets/bitlock-icon.svg")
+        {
+            const FAVICON_SVG: &[u8] = include_bytes!("../../../../assets/bitlock-icon.svg");
+            let _ = HttpResponse::new(200, "image/svg+xml; charset=utf-8", FAVICON_SVG.to_vec())
+                .write_to(&mut stream);
             return;
         }
 

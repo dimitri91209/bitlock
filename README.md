@@ -11,7 +11,7 @@ BitLock is a **data-free, bit-exact weight compressor and zero-decompression Vul
 
 It shrinks checkpoints without rounding a single weight bit, then drives the compressed tiles directly on the GPU via Vulkan 1.3+ SPIR-V compute shaders from a pure-Rust host runtime, with effective mantissa reduction via self-speculative decode for near-quantized speeds at full accuracy, plus pre-vendored `tokenizers` and `minijinja` built in for native offline chat templating. No Python, PyTorch, CUDA, or ROCm required.
 
-[Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [CLI & Serving](docs/CLI_AND_SERVING.md) · [Web UI Tour](docs/WEB_UI.md) · [Releases](https://github.com/dimitri91209/bitlock/releases) · [Proofs (846 Lean theorems)](proofs/README.md) · [Known Issues](KNOWN_ISSUES.md) · [DOI](https://doi.org/10.5281/zenodo.24671233) · [Apache-2.0](LICENSE)
+[Install Guide](INSTALL.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [CLI & Serving](docs/CLI_AND_SERVING.md) · [Web UI Tour](docs/WEB_UI.md) · [Releases](https://github.com/dimitri91209/bitlock/releases) · [Proofs (846 Lean theorems)](proofs/README.md) · [Known Issues](KNOWN_ISSUES.md) · [DOI](https://doi.org/10.5281/zenodo.24671233) · [Apache-2.0](LICENSE)
 
 > [!IMPORTANT]
 > **Set `--compute-units <N>` for Peak GPU Throughput:** Vulkan has no standard API to query your GPU's Compute Unit (**AMD CU / NVIDIA SM / Intel Xe-Core**) count directly, so BitLock falls back to an estimate (`64` discrete / `16` integrated) unless configured. Look up your GPU's CU / SM / Xe-Core count and pass `--compute-units <N>` (or set `BITLOCK_COMPUTE_UNITS=<N>`, `compute_units:` in `bitlock.yaml`, or update it **live in the Web UI Settings drawer** without unloading the model):
@@ -112,22 +112,33 @@ BitLock has two parts designed around each other:
 
 ## Quick Start
 
-```bash
-# 1. Build offline (no network required)
-CARGO_BUILD_JOBS=8 cargo build --manifest-path engine/Cargo.toml --release --offline
+> **Starting from zero on Linux (Arch, Fedora, openSUSE, Ubuntu), Windows, macOS, or Android (Termux)?** Follow the complete step-by-step **[Installation Guide (`INSTALL.md`)](INSTALL.md)** — assumes zero prior tools or experience.
 
-# 2. Quantize any HuggingFace .safetensors checkpoint (data-free)
+**Ubuntu / Debian quick install:**
+
+```bash
+sudo apt update && sudo apt install -y git curl build-essential libvulkan1 mesa-vulkan-drivers vulkan-tools
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && source "$HOME/.cargo/env"
+git clone https://github.com/dimitri91209/bitlock.git && cd bitlock
+CARGO_BUILD_JOBS=8 cargo build --manifest-path engine/Cargo.toml --release --offline
+./engine/target/release/bitlock --serve --models-dir ./models --compute-units 64 --port 8096 --open
+```
+
+**Core commands (all platforms):**
+
+```bash
+# 1. Quantize any HuggingFace .safetensors checkpoint (data-free)
 ./engine/target/release/bitlock quantize-model \
   --input ./models/OLMoE-1B-7B-0924-Instruct \
   --output ./models/OLMoE-1B-7B-0924-Instruct-bitlock \
   --max-memory 32G
 
-# 3. Verify bit-exact weight reconstruction against the original
+# 2. Verify bit-exact weight reconstruction against the original
 ./engine/target/release/bitlock verify \
   --input ./models/OLMoE-1B-7B-0924-Instruct-bitlock \
   --original ./models/OLMoE-1B-7B-0924-Instruct --with-inspect
 
-# 4. Run GPU self-test, single-model benchmark, or the full canonical suite
+# 3. Run GPU self-test, single-model benchmark, or the full canonical suite
 ./engine/target/release/bitlock gpu-verify --backend vulkan
 
 ./engine/target/release/bitlock model-bench \
@@ -136,7 +147,7 @@ CARGO_BUILD_JOBS=8 cargo build --manifest-path engine/Cargo.toml --release --off
 
 python3 scripts/run_canonical_benchmark.py --output benchmarks/canonical_benchmark_results.json
 
-# 5. Start the offline OpenAI-compatible server + web UI (add --lan for phone/LAN access; pass your GPU's CU/SM/Xe-Core count via --compute-units)
+# 4. Start the offline OpenAI-compatible server + web UI (add --lan for phone/LAN access; pass your GPU's CU/SM/Xe-Core count via --compute-units)
 ./engine/target/release/bitlock --serve \
   --models-dir ./models --compute-units 64 --port 8096 --open
 
