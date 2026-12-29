@@ -34,9 +34,9 @@ BitLock has two parts designed around each other:
 
 **Runtime (GPU, Vulkan 1.3+)**
 - **Stream compressed tiles directly from VRAM.** Tiles execute directly on integer dot-product (`OpSDot`) and cooperative-matrix (`SINT8 CoopMat`) hardware with no dense weight unpacking, no per-token host syncs, and no steady-state allocations.
-- **Effective mantissa reduction via self-speculative decode (greedy & stochastic).** Where enabled (dense models and BF16 MoE), BitLock drafts tokens using only the narrow high-order mantissa plane (no separate draft model) and verifies the burst in parallel against the exact remaining planes—supporting both deterministic greedy argmax and GPU-resident stochastic rejection sampling (`temperature`, `top_p`, `top_k`, `min_p`, `repetition`/`frequency`/`presence` penalties, `logit_bias`, `seed`, dynamically defaulting to each checkpoint's sampling metadata via exact base-10 `SamplingDecimal` configs). *(NVFP4 and pre-quantized INT8 checkpoints currently run direct.)*
-- **Standalone and cross-vendor.** Ships as a single Rust binary (`bitlock`) with pre-vendored `tokenizers` and `minijinja` (`bitlock --update` refreshes them from crates.io when you want), a built-in OpenAI-compatible server and web UI, and a lightweight Python `ctypes` wrapper (`integrations/bitlock/`).
-- **Exact integer accumulation in matmuls.** Dot products accumulate in Lean-proved narrow sticky-LSB integer windows (32, 64, or 128 bits instead of 4,288-bit Kulisch superaccumulators) with a single final IEEE-754 round-to-nearest-even cast.
+- **Effective mantissa reduction via self-speculative decode (greedy & stochastic).** Where enabled (dense models and BF16 MoE), BitLock drafts tokens using only the narrow high-order mantissa plane (no separate draft model) and verifies the burst in parallel against the exact remaining planes—supporting both deterministic greedy argmax and GPU-resident stochastic rejection sampling (`temperature`, `top_p`, `top_k`, `min_p`, `repetition`/`frequency`/`presence` penalties, `logit_bias`, `seed`, dynamically defaulting to each checkpoint's sampling metadata via exact base-10 `SamplingDecimal` configs). *(NVFP4 runs direct; pre-quantized INT8 uses self-speculative decode in greedy mode and direct `N=1` in stochastic mode.)*
+- **Standalone and cross-vendor.** Ships as a single Rust binary (`bitlock`) with pre-vendored `tokenizers` and `minijinja` (`bitlock --update` refreshes them from crates.io when you want), a built-in OpenAI-compatible server and web UI, an optional OS-agnostic launcher (`launch_bitlock.py`), and a lightweight Python `ctypes` wrapper (`integrations/bitlock/`).
+- **Exact integer accumulation in matmuls.** Dot products accumulate in Lean-proved narrow sticky-LSB integer windows (32, 64, or 128 bits instead of 4,288-bit Kulisch superaccumulators) with a single final IEEE-754 round-to-nearest-even cast, backed by `0`-D2H cold `640`-bit LDS Kulisch failover for unconditional Kulisch-equivalent exactness.
 
 ---
 
@@ -139,6 +139,9 @@ python3 scripts/run_canonical_benchmark.py --output benchmarks/canonical_benchma
 # 5. Start the offline OpenAI-compatible server + web UI (add --lan for phone/LAN access; pass your GPU's CU/SM/Xe-Core count via --compute-units)
 ./engine/target/release/bitlock --serve \
   --models-dir ./models --compute-units 64 --port 8096 --open
+
+# Or use the OS-agnostic launcher (auto-builds if needed, supports GUI & --compute-units <N|auto>):
+python3 launch_bitlock.py --models-dir ./models --compute-units 64
 ```
 
 For OpenCode/Lemonade configs, KV-cache sizing, CLI flags, environment variables, and shader/Lean rebuild steps, see [docs/CLI_AND_SERVING.md](docs/CLI_AND_SERVING.md).
@@ -151,7 +154,7 @@ Zero-Python, offline web interface served directly by `bitlock --serve`:
 
 ![BitLock Chat Workspace](assets/ui_chat.png)
 
-*Chat workspace: OLED dark UI, model-grouped history, live KV cache indicator, and Think/Cache chips.*
+*Chat workspace: OLED dark UI, conversation history, `BF16`/`MULTI` dtype badges, live KV cache indicator, collapsible Thinking blocks, and `Attach`/`Think`/`Cache` chips.*
 
 ![BitLock Quantize View](assets/ui_quantize.png)
 
@@ -183,7 +186,7 @@ Offline `quantize-model`, `verify`, `inspect`, and `dequantize` run natively on 
 2. **Quantized KV-cache dtypes:** optional FP8, INT8, and INT4 KV caches alongside native BF16/FP16/FP32.
 3. **Architecture ports:** native AMD Instinct CDNA 3/4 (Wave64 MFMA), host CPU (Zen 4 AVX-512 VNNI), and hybrid GPU/host-RAM MoE expert offload *(experimental NVFP4 hybrid engine included in the repository)*.
 4. **Archived AMD RDNA 4 HIP kernels (`gpu_amd/`):** kept paused on disk while Vulkan 1.3+ is the active runtime; see [Known Issues](KNOWN_ISSUES.md) for the 4 frozen HIP rounding/CSR items.
-5. **Shader auditor consolidation & prefill tuning:** fold per-dtype `build_and_audit.py` wrappers into one auditor and close remaining Pythia-410M FP16 graph / Qwen3-8B prefill gaps.
+5. **Shader auditor consolidation & prefill tuning:** fold per-dtype `build_and_audit.py` wrappers into one auditor, split remaining legacy non-FP16 `> 32 KB` backbone shaders, and close remaining prefill and stochastic graph gaps.
 
 ---
 

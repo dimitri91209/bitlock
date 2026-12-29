@@ -72,6 +72,9 @@ BITLOCK_VULKAN_BIN_DIR="$PWD/gpu_vulkan/bin" \
   ./engine/target/release/bitlock --serve \
   --models-dir ./models \
   --lan --port 8096
+
+# OS-agnostic desktop/CLI launcher (Linux, macOS, Windows; auto-builds release if missing, supports --compute-units <N|auto> and --no-gui)
+python3 launch_bitlock.py --models-dir ./models --compute-units 64
 ```
 
 **Endpoints:** `GET /` and `GET /index.html` (embedded web UI), `OPTIONS *` (CORS), `GET /health`, `GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions`, `POST /v1/completions`, `GET /api/models`, `GET /api/status` (lock-free, includes `runtime_config` GPU Compute Units snapshot), `GET /api/runtime-config` and `POST /api/runtime-config` (live GPU Compute Units override, persisted to `serve_defaults.json`, invalidating cached decode graphs without unloading the active model), `GET /api/access` and `POST /api/access` (live LAN toggle and server password without unloading models), `GET /api/browse-dirs` (cross-OS server folder picker), `GET /api/ckpt-config`, `POST /api/ckpt-config` (persists server-wide Disk KV Cache defaults in `$XDG_CONFIG_HOME/bitlock/serve_defaults.json` on Linux/Android, `~/Library/Application Support/bitlock/serve_defaults.json` on macOS, or `%APPDATA%\bitlock\serve_defaults.json` on Windows), `GET /api/model-dirs`, `POST /api/model-dirs`, `GET /api/quant-options` (excludes already-quantized checkpoints and surfaces dynamic Rec badges), `POST /api/quantize`, `GET /api/quantize/status`, `POST /api/quantize/cancel`, `POST /api/load`, `POST /api/unload`, and `POST /api/stop` (cancels the active turn in place).
