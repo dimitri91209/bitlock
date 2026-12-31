@@ -63,10 +63,10 @@ mod tests {
 
     /// Low-launch roofline profile for compact `49 KB` L1 unit-test fixtures so the
     /// encoder/decoder/rollback/multi-shard paths are exercised without allocating multi-MB fixtures,
-    /// while `l1_d09_posrat10fs_rejects_tiny_shrink_under_stage_a_overhead` tests `RooflineProfile::default()`.
+    /// while `l1_d09_roofline_rejects_tiny_shrink_under_stage_a_overhead` tests `RooflineProfile::default()`.
     fn l1_fixture_roofline() -> RooflineProfile {
         RooflineProfile {
-            stage_a_launch_10fs: 200_000, // 2 ns (still nonzero PosRat10fs gate for 16 KB toy fixtures)
+            stage_a_launch_10fs: 200_000, // 2 ns (still nonzero PositiveRationalTenFemtoseconds gate for 16 KB toy fixtures)
             ..RooflineProfile::default()
         }
     }
@@ -857,10 +857,10 @@ mod tests {
     }
 
     #[test]
-    fn l1_d09_posrat10fs_rejects_tiny_shrink_under_stage_a_overhead() {
+    fn l1_d09_roofline_rejects_tiny_shrink_under_stage_a_overhead() {
         let profile = RooflineProfile::default();
         // Matches Lean witness in `posrat10fs_roofline_gate_sound`:
-        // 3840 B < 4096 B shrinks bytes, yet 1.5 us Stage-A overhead fails PosRat10fs at 540 GB/s!
+        // 3840 B < 4096 B shrinks bytes, yet 1.5 us Stage-A overhead fails PositiveRationalTenFemtoseconds at 540 GB/s!
         assert!(!profile.accept_compressed(4096, 3840, profile.stage_a_launch_10fs));
         // Even a 64 KiB tensor saving 20 KiB only saves 38 ns < 1.5 us -> rejected honestly!
         assert!(!profile.accept_compressed(65536, 45056, profile.stage_a_launch_10fs));

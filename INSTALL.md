@@ -344,3 +344,19 @@ BitLock will print a URL such as `http://192.168.1.42:8096` that you can open on
 ---
 
 For all CLI flags, `bitlock.yaml` options, and environment variables, see [docs/CLI_AND_SERVING.md](docs/CLI_AND_SERVING.md). For a visual tour of the Web UI, see [docs/WEB_UI.md](docs/WEB_UI.md).
+
+## Community Benchmarks (Optional)
+
+Want to test your GPU and share a reproducible report? If you have **Python 3** installed, you can run the zero-dependency community benchmark script (Python 3 standard library only, `0` `pip install`, automatic HuggingFace downloads, automatic cleanup of temporary quantized files):
+
+**Linux, macOS, and Android (Termux):**
+```bash
+python3 scripts/community_benchmark.py --preset quick --compute-units <N>
+```
+
+**Windows (PowerShell):**
+```powershell
+py -3 scripts\community_benchmark.py --preset quick --compute-units <N>
+```
+
+Replace `<N>` with your GPU's compute unit count from [Step B: Find Your GPU Compute Units](#step-b-find-your-gpu-compute-units) (or omit `--compute-units` to use `auto`). When the run finishes, paste the printed Markdown report directly into a GitHub Issue. For all presets (`quick`, `standard`, `full`) and CLI flags, see [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-community-benchmarks-zero-dependency-any-vulkan-13-gpu).

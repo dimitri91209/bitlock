@@ -3,92 +3,106 @@
 //! OS-agnostic host CPU and RAM budget auto-detection (`80%` target, pure-integer `u64`/`usize`,
 //! zero floats, zero `unsafe`, zero new crates).
 //!
-//! Respects explicit environment overrides:
-//! - `BITLOCK_MAX_CPU_THREADS` or `RAYON_NUM_THREADS` for CPU worker count.
-//! - `BITLOCK_MAX_RAM_BYTES` for RAM budget in bytes.
+//! Respects explicit environment overrides (delegated to `crate::common::memory_budget`):
+//! - `BITLOCK_THREADS`, `BITLOCK_MAX_CPU_THREADS`, or `RAYON_NUM_THREADS` for CPU worker count.
+//! - `BITLOCK_MAX_MEMORY`, `BITLOCK_MEM_MAX`, or `BITLOCK_MAX_RAM_BYTES` for RAM budget.
 //!
-//! Used by: `engine/src/main.rs`, `engine/src/bin/bitlock.rs`, `next_gen_codec::verify_lossless`,
-//! `next_gen_codec::quantize_model`, and `next_gen_codec::nvfp4_e2m1_delta4_scales::streaming_ingest`.
-//! Calls: Rust `std::thread::available_parallelism`, `std::env`, and `std::fs` (Linux `/proc/meminfo`
-//! with clean cross-OS fallback).
+//! Used by: `engine/src/main.rs`, `engine/src/bin/bitlock.rs`, `common::memory_budget`,
+//! `next_gen_codec::quantize_model`, `next_gen_codec::nvfp4_e2m1_delta4_scales::streaming_ingest`,
+//! and `next_gen_runtime::{nvfp4_hybrid_cpu_gpu::host_memory_guard, qwen4_hybrid_moe::vram_and_ram_loader}`.
+//! Calls: `crate::common::memory_budget`, `rayon::ThreadPoolBuilder`.
 
-/// Compute `80%` of `total` using exact pure-integer arithmetic (zero floats, floor rounding, >= 1 when `total > 0`).
+/// Compute `80%` of `total` using exact pure-`u64` integer arithmetic (zero floats, zero `u128`,
+/// floor rounding, `>= 1` when `total > 0`).
+///
+/// Exactness: Writing `total = 5 * quotient + remainder` (`0 <= remainder <= 4`),
+/// `floor(4 * total / 5) = 4 * quotient + floor(4 * remainder / 5)` with zero `u64` overflow.
 pub fn compute_eighty_percent_u64(total: u64) -> u64 {
     if total == 0 {
         return 0;
     }
-    let scaled = ((total as u128) * 80u128 / 100u128) as u64;
-    scaled.max(1)
+    let quotient = total / 5;
+    let remainder = total % 5;
+    quotient
+        .saturating_mul(4)
+        .saturating_add((remainder * 4) / 5)
+        .max(1)
 }
 
 /// Detect the target CPU worker thread count (`80%` of logical CPUs, minimum `1`).
 ///
-/// Precedence:
-/// 1. `BITLOCK_MAX_CPU_THREADS` (positive decimal integer)
-/// 2. `RAYON_NUM_THREADS` (positive decimal integer)
-/// 3. `max(1, (available_parallelism() * 80) / 100)`
+/// Precedence (via `crate::common::memory_budget::resolve_threads_override_from_env`):
+/// 1. `BITLOCK_THREADS` (`"auto"` stops fallback and uses `80%` cap)
+/// 2. `BITLOCK_MAX_CPU_THREADS`
+/// 3. `RAYON_NUM_THREADS`
+/// 4. `max(1, floor(4 * available_parallelism() / 5))`
 pub fn detect_target_cpu_threads() -> usize {
-    for var_name in ["BITLOCK_MAX_CPU_THREADS", "RAYON_NUM_THREADS"] {
-        if let Ok(raw) = std::env::var(var_name) {
-            if let Ok(parsed) = raw.trim().parse::<usize>() {
-                if parsed >= 1 {
-                    return parsed;
-                }
-            }
-        }
+    if let Ok(Some(override_threads)) =
+        crate::common::memory_budget::resolve_threads_override_from_env()
+    {
+        return override_threads.max(1);
     }
-    let logical_cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    compute_eighty_percent_u64(logical_cpus as u64) as usize
+    crate::common::memory_budget::compute_cpu_thread_cap_80pct(
+        crate::common::memory_budget::detect_available_cpus(),
+    )
+}
+
+/// Parse a `Key: <value> [kB]` entry from Linux `/proc/meminfo`-formatted text in pure `std`.
+/// Returns `0` when the key is absent or malformed.
+pub fn parse_meminfo_bytes(meminfo_text: &str, key: &str) -> u64 {
+    for line in meminfo_text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(raw_key) = fields.next() else {
+            continue;
+        };
+        if raw_key.len() != key.len() + 1 || !raw_key.starts_with(key) || !raw_key.ends_with(':') {
+            continue;
+        }
+        let Some(raw_val) = fields.next() else {
+            return 0;
+        };
+        let Ok(value) = raw_val.parse::<u64>() else {
+            return 0;
+        };
+        return match fields.next() {
+            Some("kB") => value.saturating_mul(1024),
+            None | Some("B") => value,
+            _ => 0,
+        };
+    }
+    0
 }
 
 /// Parse Linux `/proc/meminfo` text for `MemAvailable` (falling back to `MemFree` if absent),
 /// returning exact available RAM in bytes (`0` if unparseable).
 pub fn parse_proc_meminfo_available_bytes(text: &str) -> u64 {
-    let mut mem_free_bytes = 0u64;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            if let Some(kib) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
-                return kib.saturating_mul(1024);
-            }
-        } else if let Some(rest) = line.strip_prefix("MemFree:") {
-            if let Some(kib) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
-                mem_free_bytes = kib.saturating_mul(1024);
-            }
-        }
+    let available_bytes = parse_meminfo_bytes(text, "MemAvailable");
+    if available_bytes > 0 {
+        available_bytes
+    } else {
+        parse_meminfo_bytes(text, "MemFree")
     }
-    mem_free_bytes
 }
 
-/// Detect available system RAM in bytes using pure `std` (Linux `/proc/meminfo`, safe `8 GiB`
-/// fallback on platforms without `/proc/meminfo`).
+/// Detect available system RAM in bytes via `crate::common::memory_budget::detect_mem_available_bytes`
+/// (Linux/Android `/proc/meminfo`, macOS Mach VM stats, Windows `GlobalMemoryStatusEx`, safe `8 GiB`
+/// fallback on unsupported platforms).
 pub fn detect_available_ram_bytes() -> u64 {
     const FALLBACK_AVAILABLE_RAM_BYTES: u64 = 8u64 * 1024 * 1024 * 1024;
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-            let avail = parse_proc_meminfo_available_bytes(&text);
-            if avail > 0 {
-                return avail;
-            }
-        }
-    }
-    FALLBACK_AVAILABLE_RAM_BYTES
+    crate::common::memory_budget::detect_mem_available_bytes()
+        .unwrap_or(FALLBACK_AVAILABLE_RAM_BYTES)
 }
 
-/// Detect the target RAM budget in bytes (`80%` of available system RAM).
+/// Detect the target RAM budget in bytes (`80%` of available system RAM, or explicit env ceiling).
 ///
-/// Precedence:
-/// 1. `BITLOCK_MAX_RAM_BYTES` (positive decimal integer in bytes)
-/// 2. `(detect_available_ram_bytes() * 80) / 100`
+/// Precedence (via `crate::common::memory_budget::resolve_explicit_ram_limit_bytes`):
+/// 1. `BITLOCK_MAX_MEMORY`, `BITLOCK_MEM_MAX`, or `BITLOCK_MAX_RAM_BYTES` (clamped to `75%` of `cgroup v2` `memory.max`)
+/// 2. `compute_eighty_percent_u64(detect_available_ram_bytes())`
 pub fn detect_target_ram_budget_bytes() -> u64 {
-    if let Ok(raw) = std::env::var("BITLOCK_MAX_RAM_BYTES") {
-        if let Ok(parsed) = raw.trim().parse::<u64>() {
-            if parsed >= 1 {
-                return parsed;
-            }
-        }
+    if let Some(explicit_limit) =
+        crate::common::memory_budget::resolve_explicit_ram_limit_bytes()
+    {
+        return explicit_limit;
     }
     compute_eighty_percent_u64(detect_available_ram_bytes())
 }
@@ -116,6 +130,10 @@ mod tests {
         assert_eq!(compute_eighty_percent_u64(32), 25);
         assert_eq!(compute_eighty_percent_u64(64), 51);
         assert_eq!(compute_eighty_percent_u64(100), 80);
+        assert_eq!(
+            compute_eighty_percent_u64(u64::MAX),
+            14_757_395_258_967_641_292
+        );
 
         let gib = 1024u64 * 1024 * 1024;
         assert_eq!(compute_eighty_percent_u64(100 * gib), 80 * gib);
@@ -126,6 +144,12 @@ mod tests {
         let fallback_meminfo = "MemTotal:       16777216 kB\nMemFree:         2097152 kB\n";
         assert_eq!(parse_proc_meminfo_available_bytes(fallback_meminfo), 2 * gib);
         assert_eq!(parse_proc_meminfo_available_bytes(""), 0);
+
+        let key_meminfo = "MemAvailable:   1234 kB\nCached:  567 kB\nSwapFree: 0 kB\nRawBytes: 42 B\n";
+        assert_eq!(parse_meminfo_bytes(key_meminfo, "MemAvailable"), 1234 * 1024);
+        assert_eq!(parse_meminfo_bytes(key_meminfo, "Cached"), 567 * 1024);
+        assert_eq!(parse_meminfo_bytes(key_meminfo, "RawBytes"), 42);
+        assert_eq!(parse_meminfo_bytes(key_meminfo, "Missing"), 0);
 
         assert!(detect_target_cpu_threads() >= 1);
         assert!(detect_target_ram_budget_bytes() >= 1);

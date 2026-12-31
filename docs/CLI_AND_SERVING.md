@@ -178,13 +178,13 @@ ExactFunnel Plane-B vocabulary tails stay in GPU VRAM when they fit within `BITL
 
 ## 4. CLI Subcommands & Policies
 
-Precedence order: `BITLOCK_*` env vars < `--config bitlock.yaml` < CLI flags. Global flags (both space-separated and `=` forms such as `--config=`, `--threads=`, `--compute-units=`, `--target-arch=`, `--disable-dtypes=`, `--enable-dtypes=` are accepted): `-h` / `--help` / `help`, `-V` / `--version`, `-c` / `--config <bitlock.yaml>`, `--compute-units <N|auto>`, `--target-arch <arch>`, `--max-memory` (alias `--mem-max`), `--vram-max`, `--threads <N|auto>`, `--disable-dtypes <csv>`, `--enable-dtypes <csv>`, `--disable-<dtype>`, `--enable-<dtype>`, `--<dtype>=true|false`, `--report-out`.
+Precedence order: `BITLOCK_*` env vars < `--config bitlock.yaml` < CLI flags. Global flags (both space-separated and `=` forms such as `--config=`, `--threads=`, `--compute-units=`, `--target-arch=` are accepted): `-h` / `--help` / `help`, `-V` / `--version`, `-c` / `--config <bitlock.yaml>`, `--compute-units <N|auto>`, `--target-arch <arch>`, `--max-memory` (alias `--mem-max`), `--vram-max`, `--threads <N|auto>`, `--report-out`. *(Legacy `--disable-dtypes <csv>`, `--enable-dtypes <csv>`, `--disable-<dtype>`, `--enable-<dtype>`, and `--<dtype>=true|false` are accepted only as deprecated compatibility no-ops for locked integration tests; see [§5](#5-disabling-dtypes--passthrough-behavior).)*
 
-- `quantize-model`: quantize a `.safetensors` directory or file (`--input` / `-i`, `--output` / `-o`, `--format safetensors`, `--max-tensors <K>`, `--max-memory`, `--vram-max`, `--threads`, `--roofline-passthrough`, `--disable-*`, `--enable-*`, `--report-out`).
+- `quantize-model`: quantize a `.safetensors` directory or file (`--input` / `-i`, `--output` / `-o`, `--format safetensors`, `--max-tensors <K>`, `--max-memory`, `--vram-max`, `--threads`, `--report-out`; deprecated `--disable-*`/`--enable-*` compatibility no-ops ignored by the codec).
 - `verify`: bit-for-bit lossless check against the unmodified original `.safetensors` (`--input` / `-i` / `--bitlock`, `--original` / `-r` / `--ref` / `--safetensors`, `--with-inspect`, `--max-memory`, `--threads`, `--report-out`).
-- `inspect`: emit JSON breakdown of per-tensor formats, plane sizes, and compression ratios (`--input` / `-i` / `--bitlock`, `--max-memory`, `--report-out`).
+- `inspect`: emit JSON breakdown of per-tensor formats, plane sizes, and compression ratios (`--input` / `-i`, `--max-memory`, `--threads`, `--report-out`).
 - `dequantize`: reconstruct bit-exact native `.safetensors` shards from a quantized checkpoint (`--input` / `-i`, `--output` / `-o`, `--max-memory`, `--threads`, `--report-out`).
-- `gpu-verify`: run the built-in pure-integer `u32` Vulkan GPU self-test (`--backend vulkan`, `--compute-units <N|auto>`, `--max-memory`, `--vram-max`, `--disable-*`, `--report-out`).
+- `gpu-verify`: run the built-in pure-integer `u32` Vulkan GPU self-test (`--backend vulkan`, `--compute-units <N|auto>`, `--max-memory`, `--vram-max`, `--report-out`; deprecated `--disable-*` compatibility no-ops ignored by the runtime).
 - `model-bench`: pure-Rust `BitLockModelRunner` greedy generation and throughput benchmark (`--model` / `-m`, `--backend` / `-b` `vulkan`, `--compute-units <N|auto>`, `--graph`, `--prompt`, `--prompt-ids`, `--gen-tokens`, `--iters`, `--warmup-ms`, `--max-seq-len`, `--report-out`).
 - `roundtrip`: shard-by-shard in-RAM quantize and bit-exact lossless verify (`--input` / `-i`, `--mode`).
 - `generate`: direct text or token-ID generation on `NextGenTransformerRunner`, inheriting checkpoint sampling defaults when omitted (`--model` / `-m` / `--input` / `-i`, `--compute-units <N|auto>`, `--prompt <text>`, `--prompt-ids 1,2,3`, `--tokens` / `--max-new-tokens`, `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--repetition-penalty`, `--frequency-penalty`, `--presence-penalty`, `--seed`, `--greedy`, `--ignore-eos`, `--max-seq-len`, `--max-batch-n`, `--mode auto|eager|direct|spec`, `--compare-native <orig_dir>`, `--report-out`).
@@ -200,7 +200,7 @@ Precedence order: `BITLOCK_*` env vars < `--config bitlock.yaml` < CLI flags. Gl
 | :--- | :--- | :--- |
 | `input` (`model_dir`) | path | Source `.safetensors` directory or file. |
 | `output` (`out_dir`) | path | Output quantized directory or file. |
-| `max_memory` (`mem_max`) | string (`auto`, `32G`, etc.) | Host RAM cap for offline quantization and verification. |
+| `max_memory` (`mem_max`) | string (`auto`, `32G`, etc.) | Host RAM cap for offline `quantize-model`, `quantize`, `verify`, `dequantize`, `inspect` validation, and server quantize jobs. |
 | `vram_max` | string (`auto`, `16G`, etc.) | GPU VRAM residency cap. |
 | `threads` | `<N>` or `auto` | Offline CPU worker thread override. |
 | `compute_units` (`vulkan_compute_units`, `gpu_compute_units`) | `1..=4096` or `auto`/`0` | Override GPU Compute Unit count (**AMD CU / NVIDIA SM / Intel Xe-Core**). |
@@ -210,8 +210,8 @@ Precedence order: `BITLOCK_*` env vars < `--config bitlock.yaml` < CLI flags. Gl
 | `mode` (`accuracy_mode`), `bitwise_strict`, `rocm_path` | legacy compat | Retained for config backward compatibility (single canonical lossless `u32` mode is always used). |
 | `report_out` | path | Default JSON report output path. |
 | `max_tensors` | integer | Optional cap on number of tensors processed. |
-| `disable_dtypes` / `enable_dtypes` | list (`[fp4, fp16]`) | Comma/list dtype disable or enable masks. |
-| `disable:` / `enable:` / top-level dtype booleans | `fp4`, `int4`, `sparse_int4`, `dense_int4`, `fp8`, `int8`, `bf16`, `fp16`, `fp32`, `f64` (`fp64`) | Per-dtype boolean overrides (top-level `true` enables, `false` disables). |
+| `disable_dtypes` / `enable_dtypes` | list (`[fp4, fp16]`) | Deprecated compatibility no-op retained only for locked integration tests (not consumed by the codec or runtime). |
+| `disable:` / `enable:` / top-level dtype booleans | `fp4`, `int4`, `sparse_int4`, `dense_int4`, `fp8`, `int8`, `bf16`, `fp16`, `fp32`, `f64` (`fp64`) | Deprecated compatibility no-ops retained only for locked integration tests (not consumed by the codec or runtime). |
 | `serve:` section | `out_dir`, `model_id`, `host`, `port`, `lemonade_port`, `device`, `dtype` | Defaults consumed by `emit-configs` and `bitlock --serve` (`serve.host`, `serve.port`). |
 
 ### GPU Compute Units (`--compute-units <N|auto>`)
@@ -219,40 +219,38 @@ Vulkan cannot query a GPU's Compute Unit (AMD CU / NVIDIA SM / Intel Xe-Core) co
 
 ### Lossless Mode & Output-Dtype Policies
 - **Single canonical lossless `u32` mode:** BitLock v0.6.0+ uses one bit-exact lossless `u32` format with native IEEE-754 NaN/Inf handling across all 7 input dtypes (legacy `--accuracy-mode` and `--bitwise-strict` flags are silently accepted as compatibility no-ops).
-- `--fp4` and `--disable-*` / `--enable-*`: FP4 (E2M1) output planes default off on GPUs without native FP4 cores (`--fp4=true` or `--enable-fp4` enables them; existing NVFP4 checkpoints always run losslessly). Lock out or re-enable individual output tiers with `--disable-{fp4,int4,sparse-int4,dense-int4,fp8,int8,bf16,fp16,fp32,f64}` (`--disable-fp64` alias), `--enable-<dtype>`, `--<dtype>=true|false`, or `--disable-dtypes` / `--enable-dtypes <csv>`.
+- `--fp4` and `--disable-*` / `--enable-*`: **Deprecated compatibility no-ops** retained only for locked integration tests. BitLock v0.6.0+ automatically selects the best lossless codec or verbatim `Passthrough` without manual dtype filtering.
 
 ### Automatic RAM-Capped Multithreading
-- **Cross-platform RAM probing:** queries live available RAM on Linux/Android (`/proc/meminfo` + cgroup v2), macOS (Mach `host_statistics64` / `sysctlbyname`), and Windows (`GlobalMemoryStatusEx`).
+- **Cross-platform RAM probing:** queries live available RAM on Linux/Android (`/proc/meminfo` + cgroup v2), macOS (Mach `host_statistics64` / `sysctlbyname`), and Windows (`GlobalMemoryStatusEx`), enforced across `quantize-model`, `quantize`, `verify`, `dequantize`, `inspect` validation, and server quantize jobs.
 - **Exact integer worker cap:** by default (`--threads auto`), BitLock sizes a scoped `rayon` pool up to 80% of logical CPUs while keeping peak RSS within `min(live_avail_ram, --max-memory)` without mutating Rayon's global pool.
-- **Explicit override and determinism:** pass `--threads <N>`, `BITLOCK_THREADS=<N>`, or `threads: <N>` in `bitlock.yaml` (still clamped to the RAM-safe ceiling). Outputs are written in deterministic tensor/tile order so N-thread and 1-thread results are byte-identical.
+- **Explicit override and determinism:** pass `--threads <N>`, `BITLOCK_THREADS=<N>` (with `BITLOCK_MAX_CPU_THREADS` / `RAYON_NUM_THREADS` fallback), or `threads: <N>` in `bitlock.yaml` (still clamped to the RAM-safe ceiling). Outputs are written in deterministic tensor/tile order so N-thread and 1-thread results are byte-identical.
 
 ---
 
 ## 5. Disabling Dtypes & Passthrough Behavior
 
-BitLock uses one canonical 9-bit `DisabledDtypesMask` (`engine/src/common/disable_flags.rs`) shared across the CLI, `bitlock.yaml`, C-ABI, Python integrations, offline quantizer, and GPU runtime:
+**Deprecated compatibility notice:** All `--disable-*` / `--enable-*` CLI flags, `disable:` / `enable:` YAML keys, and `BITLOCK_DISABLE_DTYPES` / `BITLOCK_ENABLE_DTYPES` environment variables are deprecated compatibility no-ops retained only for locked integration tests. The active BitLock v0.6.0+ codec and Vulkan runtime never filter on them; `Passthrough` is determined strictly by lossless byte-shrink and latency.
 
-| Bit | Flag / Name | Affected Output Encodings |
+BitLock retains the legacy 9-bit `DisabledDtypesMask` parser (`engine/src/common/disable_flags.rs`) solely for locked CLI/ABI test compatibility:
+
+| Bit | Flag / Name | Legacy Bit Assignment (Compatibility No-Op) |
 | :---: | :--- | :--- |
-| 0 | `fp4` (`--disable-fp4`) | NVFP4 / E2M1 / NF4 output planes (default off unless GPU has native FP4 cores or `--fp4=true`) |
+| 0 | `fp4` (`--disable-fp4`) | NVFP4 / E2M1 / NF4 output planes |
 | 1 | `sparse_int4` (`--disable-sparse-int4`) | 2:4 structured sparse INT4 output planes |
 | 2 | `dense_int4` (`--disable-dense-int4`) | Dense / dual INT4 output planes (`--disable-int4` sets both bits 1 and 2) |
-| 3 | `fp8` (`--disable-fp8`) | FP8 (E4M3 / E5M2) output planes |
+| 3 | `fp8` (`--disable-fp8`) | FP8 E4M3 (verbatim E5M2 passthrough) output planes |
 | 4 | `int8` (`--disable-int8`) | INT8 / UINT8 output planes |
 | 5 | `bf16` (`--disable-bf16`) | BF16 compressed output planes |
 | 6 | `fp16` (`--disable-fp16`) | FP16 compressed output planes |
 | 7 | `fp32` (`--disable-fp32`) | FP32 compressed output planes |
 | 8 | `f64` (`--disable-f64`) | FP64 compressed output planes |
 
-- **Offline (`quantize-model --disable-<dtype>`, recommended):** the quantizer skips disabled candidate encodings. If no allowed compressed format beats native size and latency, the tensor stays verbatim Passthrough (`stored_bytes == native_bytes`).
-- **Runtime (`BITLOCK_DISABLE_DTYPES`):** bitwise-ORed with active runtime dtype policies. Disabling a candidate compressed format keeps execution on the verbatim pure-integer Passthrough path, still 100% bit-exact.
-
 ### How Passthrough Works
 A tensor stays verbatim Passthrough (`stored_bytes <= native_bytes`) when:
-1. Its dtype was excluded via `--disable-*` at offline quantization time (or FP4 remained off on non-FP4 GPUs).
-2. No allowed compressed tile format simultaneously shrinks bytes and beats native GPU latency.
-3. Preserving exact bits (such as high-entropy patterns) would grow past native bytes.
-4. Policy keeps small 1D norms, MoE router gates, and tiny metadata unquantized because compressing them adds dispatch overhead with negligible byte savings.
+1. No compressed tile format simultaneously shrinks bytes and beats native GPU latency.
+2. Preserving exact bits (such as high-entropy patterns) would grow past native bytes.
+3. Policy keeps small 1D norms, MoE router gates, and tiny metadata unquantized because compressing them adds dispatch overhead with negligible byte savings.
 
 At runtime, Passthrough tensors execute directly on native pure-integer Vulkan 1.3+ shaders with zero scratch unpack buffers.
 
@@ -266,9 +264,9 @@ At runtime, Passthrough tensors execute directly on native pure-integer Vulkan 1
 - `BITLOCK_VULKAN_LIB` (default: system `libvulkan` + Homebrew / `$VULKAN_SDK`): custom `libvulkan.so.1` / `vulkan-1.dll` / `libMoltenVK.dylib` path.
 - `BITLOCK_BACKEND` (default: `auto`): select the Vulkan 1.3+ backend (`auto` or `vulkan` / `vk`).
 - `BITLOCK_SELF_SPEC` (default: `1` where Mode-A speculative decode is supported): set `BITLOCK_SELF_SPEC=0` to force direct `N=1` decode when `use_self_spec` is not explicitly overridden per request.
-- `BITLOCK_DISABLE_DTYPES` / `BITLOCK_ENABLE_DTYPES`: comma-separated dtype disable/enable lists (see [§5](#5-disabling-dtypes--passthrough-behavior)).
+- `BITLOCK_DISABLE_DTYPES` / `BITLOCK_ENABLE_DTYPES`: deprecated compatibility no-ops retained only for locked integration tests (see [§5](#5-disabling-dtypes--passthrough-behavior)).
 - `BITLOCK_MAX_MEMORY` (aliases `BITLOCK_MEM_MAX`, `BITLOCK_MAX_RAM_BYTES`) / `BITLOCK_VRAM_MAX` (default: `auto`): cap host RAM or GPU VRAM residency (~85% free VRAM when `auto`).
-- `BITLOCK_THREADS` (default: `auto`): override offline CPU worker count.
+- `BITLOCK_THREADS` (default: `auto`; fallback: `BITLOCK_MAX_CPU_THREADS`, `RAYON_NUM_THREADS`): override offline CPU worker count.
 - `BITLOCK_LIB_PATH` (legacy alias `LIBBITLOCK_PATH`; default: `<repo>/engine/target/release`): locate `libbitlock.so` / `.dylib` / `.dll` for Python integrations.
 - `BITLOCK_MODELS_DIR`: default model root directory scanned by test harnesses and benchmark scripts (`scripts/run_canonical_benchmark.py`).
 - `BITLOCK_TARGET_ARCH`: override target GPU architecture for offline dtype policy (for example FP4 default gating).

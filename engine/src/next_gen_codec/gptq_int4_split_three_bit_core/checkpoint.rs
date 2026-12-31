@@ -11,8 +11,8 @@
 
 use crate::next_gen_codec::anchor_and_pack::{encode_bf16_tensor, Bf16EncodeOptions};
 use crate::next_gen_codec::binary_format::{
-    le_bytes_to_u16_vec, le_bytes_to_u32_vec, u16_slice_to_le_bytes, u32_slice_to_le_bytes,
-    FormatId, SourceLayout, TensorDescriptor, TensorDescriptorMap,
+    align_up_256, le_bytes_to_u16_vec, le_bytes_to_u32_vec, u16_slice_to_le_bytes,
+    u32_slice_to_le_bytes, FormatId, SourceLayout, TensorDescriptor, TensorDescriptorMap,
 };
 use crate::next_gen_codec::gptq_int4_split_three_bit_core::{
     compute_gidx_column_permutation, decode_gptq_int4_moe_3d_slab, decode_gptq_int4_split_core,
@@ -716,7 +716,6 @@ fn quantize_gptq_int4_safetensors_file_with_stamp(
                     has_column_shift: false,
                 }]
             };
-            let align_up_256 = |n: usize| (n + 255) & !255;
             let mut chosen = None;
             for opts in candidate_opts {
                 let enc = encode_bf16_tensor(&w_u16, num_experts, m, k, &[], opts)?;

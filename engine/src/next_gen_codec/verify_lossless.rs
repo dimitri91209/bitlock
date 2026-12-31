@@ -22,7 +22,7 @@
 //!
 //! Used by: `bitlock` CLI `verify`, `next_gen_codec::inspect_and_dequantize`, L1/L3 unit tests.
 //! Calls: `verify_lossless::{bf16_decoder, indexed_shard_verify, loaded_shard_verify, shared_helpers}`,
-//! `common::host_resources`, `next_gen_codec::safetensors_io`.
+//! `common::memory_budget`, `next_gen_codec::safetensors_io`, `rayon`.
 
 mod bf16_decoder;
 mod indexed_shard_verify;
@@ -32,12 +32,13 @@ mod shared_helpers;
 pub(crate) use bf16_decoder::decode_described_bf16;
 pub(crate) use shared_helpers::is_companion_tensor_key;
 
+use crate::common::memory_budget::MemBudget;
+use crate::next_gen_codec::safetensors_io::{LoadedSafetensors, SafetensorsHeaderIndex};
 use indexed_shard_verify::verify_one_quant_shard_indexed;
 use loaded_shard_verify::verify_one_quant_shard;
-use crate::next_gen_codec::safetensors_io::{LoadedSafetensors, SafetensorsHeaderIndex};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Structured report from `verify_quantized_safetensors`, `verify_quantized_dir`, and
 /// `verify_loaded_pair`.
@@ -81,18 +82,33 @@ pub fn verify_quantized_safetensors(
 }
 
 /// Verify a quantized checkpoint directory (single-shard or multi-shard with cross-shard tied
-/// heads / colocated MoE & MLP families) against its unmodified original directory (`D-08`, `D-16`).
+/// heads / colocated MoE & MLP families) against its unmodified original directory (`D-08`, `D-16`)
+/// using auto-resolved [`MemBudget`].
 ///
-/// Uses bounded `std::thread::scope` shard parallelism (`0` `mmap`, `0` float math, worker-local
-/// `File` caches) and folds results deterministically in sorted shard order.
-///
-/// Used by: `cli::commands_verify_inspect`, `next_gen_codec` multi-shard tests.
-/// Calls: `collect_sorted_safetensors_shards`, `resolve_verify_worker_count`,
-/// `SafetensorsHeaderIndex::open_header_only`, `verify_one_quant_shard_indexed`.
+/// Used by: `next_gen_codec` multi-shard tests and default directory-verify callers.
+/// Calls: `MemBudget::resolve`, `verify_quantized_dir_with_budget`.
 pub fn verify_quantized_dir(
     orig_dir: &Path,
     quant_dir: &Path,
 ) -> Result<LosslessVerifyReport, String> {
+    let budget = MemBudget::resolve("auto")?;
+    verify_quantized_dir_with_budget(orig_dir, quant_dir, &budget)
+}
+
+/// Verify a quantized checkpoint directory against its unmodified original directory inside a
+/// scoped `rayon` pool bounded by `budget` (`512 MiB`/worker shard cap, `0` `mmap`, `0` float math),
+/// folding per-shard outcomes deterministically in sorted shard order.
+///
+/// Used by: `cli::commands_verify_inspect`, `verify_quantized_dir`.
+/// Calls: `collect_sorted_safetensors_shards`, `MemBudget::install_in_pool`,
+/// `SafetensorsHeaderIndex::open_header_only`, `verify_one_quant_shard_indexed`.
+pub fn verify_quantized_dir_with_budget(
+    orig_dir: &Path,
+    quant_dir: &Path,
+    budget: &MemBudget,
+) -> Result<LosslessVerifyReport, String> {
+    const VERIFY_SHARD_RAM_PER_WORKER_BYTES: u64 = 512 * 1024 * 1024;
+
     let orig_shards = collect_sorted_safetensors_shards(orig_dir)?;
     let quant_shards = collect_sorted_safetensors_shards(quant_dir)?;
 
@@ -109,48 +125,44 @@ pub fn verify_quantized_dir(
         orig_indices.push(header_index);
     }
 
-    let num_workers = resolve_verify_worker_count(quant_shards.len());
-    let next_idx = AtomicUsize::new(0);
-    let slot_results: Vec<std::sync::Mutex<Option<Result<ShardVerifyOutcome, String>>>> =
-        (0..quant_shards.len())
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
+    let shard_worker_cap = (budget.effective_ram_budget_bytes / VERIFY_SHARD_RAM_PER_WORKER_BYTES)
+        .max(1)
+        .min(usize::MAX as u64) as usize;
+    let mut shard_budget = budget.clone();
+    shard_budget.resolved_threads = budget
+        .resolved_threads
+        .min(shard_worker_cap)
+        .min(quant_shards.len())
+        .max(1);
 
-    std::thread::scope(|scope| {
-        for _ in 0..num_workers {
-            scope.spawn(|| loop {
-                let shard_idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                if shard_idx >= quant_shards.len() {
-                    break;
-                }
-                let res = (|| -> Result<ShardVerifyOutcome, String> {
-                    let quant = SafetensorsHeaderIndex::open_header_only(
-                        &quant_dir.join(&quant_shards[shard_idx]),
-                    )?;
-                    let mut outcome = ShardVerifyOutcome {
-                        quantized_bytes: quant.file_len,
-                        verified_orig_keys: BTreeSet::new(),
-                        encoded_tensors: 0,
-                        passthrough_tensors: 0,
-                        aligned_256_ok: true,
-                        mismatches: Vec::new(),
-                    };
-                    verify_one_quant_shard_indexed(
-                        &quant,
-                        &orig_indices,
-                        &orig_owner,
-                        &mut outcome.verified_orig_keys,
-                        &mut outcome.encoded_tensors,
-                        &mut outcome.passthrough_tensors,
-                        &mut outcome.aligned_256_ok,
-                        &mut outcome.mismatches,
-                    )?;
-                    Ok(outcome)
-                })();
-                *slot_results[shard_idx].lock().unwrap() = Some(res);
-            });
-        }
-    });
+    let shard_outcomes: Vec<Result<ShardVerifyOutcome, String>> = shard_budget.install_in_pool(|| {
+        quant_shards
+            .par_iter()
+            .map(|shard_name| {
+                let quant =
+                    SafetensorsHeaderIndex::open_header_only(&quant_dir.join(shard_name))?;
+                let mut outcome = ShardVerifyOutcome {
+                    quantized_bytes: quant.file_len,
+                    verified_orig_keys: BTreeSet::new(),
+                    encoded_tensors: 0,
+                    passthrough_tensors: 0,
+                    aligned_256_ok: true,
+                    mismatches: Vec::new(),
+                };
+                verify_one_quant_shard_indexed(
+                    &quant,
+                    &orig_indices,
+                    &orig_owner,
+                    &mut outcome.verified_orig_keys,
+                    &mut outcome.encoded_tensors,
+                    &mut outcome.passthrough_tensors,
+                    &mut outcome.aligned_256_ok,
+                    &mut outcome.mismatches,
+                )?;
+                Ok(outcome)
+            })
+            .collect()
+    })?;
 
     let mut mismatches = Vec::new();
     let mut aligned_256_ok = true;
@@ -159,13 +171,8 @@ pub fn verify_quantized_dir(
     let mut encoded_tensors = 0usize;
     let mut passthrough_tensors = 0usize;
 
-    for (shard_idx, slot) in slot_results.into_iter().enumerate() {
-        let outcome = slot.into_inner().unwrap().ok_or_else(|| {
-            format!(
-                "Internal verifier error: shard {} missing result",
-                quant_shards[shard_idx]
-            )
-        })??;
+    for outcome in shard_outcomes {
+        let outcome = outcome?;
         quantized_bytes += outcome.quantized_bytes;
         encoded_tensors += outcome.encoded_tensors;
         passthrough_tensors += outcome.passthrough_tensors;
@@ -261,7 +268,7 @@ pub fn verify_loaded_pair(
 
 /// Collect and lexicographically sort all `.safetensors` filenames directly inside `dir`.
 ///
-/// Used by: `verify_quantized_dir`.
+/// Used by: `verify_quantized_dir_with_budget`.
 /// Calls: `std::fs::read_dir`.
 fn collect_sorted_safetensors_shards(dir: &Path) -> Result<Vec<String>, String> {
     let mut shards = Vec::new();
@@ -279,29 +286,4 @@ fn collect_sorted_safetensors_shards(dir: &Path) -> Result<Vec<String>, String> 
         return Err(format!("No .safetensors shards found in {}", dir.display()));
     }
     Ok(shards)
-}
-
-/// Resolve bounded worker count for parallel shard verification using auto-detected `80%` CPU
-/// and `80%` available RAM budgets (`crate::common::host_resources`, pure `std`, `~512 MiB`/worker
-/// bound across concurrent NVFP4 slabs).
-///
-/// Used by: `verify_quantized_dir`.
-/// Calls: `crate::common::host_resources::{detect_target_cpu_threads, detect_target_ram_budget_bytes}`.
-fn resolve_verify_worker_count(num_shards: usize) -> usize {
-    if num_shards <= 1 {
-        return 1;
-    }
-    const ESTIMATED_RAM_PER_WORKER_BYTES: u64 = 512u64 * 1024 * 1024;
-    let env_threads = std::env::var("BITLOCK_THREADS")
-        .ok()
-        .and_then(|raw| raw.parse::<usize>().ok())
-        .filter(|&count| count >= 1);
-    let target_cpu = crate::common::host_resources::detect_target_cpu_threads();
-    let target_ram = crate::common::host_resources::detect_target_ram_budget_bytes();
-    let ram_capped_workers = (target_ram / ESTIMATED_RAM_PER_WORKER_BYTES).max(1) as usize;
-    env_threads
-        .unwrap_or(target_cpu)
-        .min(ram_capped_workers)
-        .min(num_shards)
-        .max(1)
 }

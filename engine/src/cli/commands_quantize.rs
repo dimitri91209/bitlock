@@ -7,10 +7,12 @@
 //!
 //! Used by: `crate::cli::run_cli_from_args`.
 //! Calls: `crate::cli::args::{CommonFlags, emit_json, load_optional_config, print_usage}`,
-//! `crate::common::binary_io::read_proc_self_rss_kib`, and `crate::next_gen_codec`.
+//! `crate::common::binary_io::read_proc_self_rss_kib`, `crate::common::memory_budget::MemBudget`,
+//! and `crate::next_gen_codec`.
 
 use crate::cli::args::{emit_json, load_optional_config, print_usage, CommonFlags};
 use crate::common::binary_io::read_proc_self_rss_kib;
+use crate::common::memory_budget::MemBudget;
 use crate::next_gen_codec::inspect_and_dequantize::{
     dequantize_safetensors_path, slice_safetensors_file,
 };
@@ -107,6 +109,8 @@ pub fn run_quantize_model(rest: &[String]) -> Result<(), String> {
     let in_p = input.ok_or("quantize-model requires --input <model_dir|in.safetensors>")?;
     let out_p = output.ok_or("quantize-model requires --output <out_dir|out.safetensors>")?;
     let disabled_mask = common.resolve_disabled_mask()?;
+    let budget = MemBudget::resolve_with_threads(&common.mem_max, common.threads)?;
+    common.propagate_runtime_env(disabled_mask);
     let _ = max_tensors;
     let in_path = std::path::Path::new(&in_p);
     let out_path = std::path::Path::new(&out_p);
@@ -114,7 +118,7 @@ pub fn run_quantize_model(rest: &[String]) -> Result<(), String> {
         in_path,
         out_path,
         disabled_mask,
-        &common.mem_max,
+        &budget,
         "quantize-model",
         &common.report_out,
     )
@@ -124,7 +128,7 @@ fn quantize_next_gen_path(
     in_path: &std::path::Path,
     out_path: &std::path::Path,
     disabled_mask: u32,
-    mem_max: &str,
+    budget: &MemBudget,
     command_name: &str,
     report_out: &Option<String>,
 ) -> Result<(), String> {
@@ -175,6 +179,8 @@ fn quantize_next_gen_path(
         crate::next_gen_codec::quantize_model::QuantizeConfig::default_fp32()
     } else if is_pure_fp16 {
         crate::next_gen_codec::quantize_model::QuantizeConfig::default_fp16()
+    } else if is_w8a8_int8 {
+        crate::next_gen_codec::quantize_model::QuantizeConfig::default_int8()
     } else {
         crate::next_gen_codec::quantize_model::QuantizeConfig::default()
     };
@@ -182,8 +188,6 @@ fn quantize_next_gen_path(
         "nvfp4_e2m1_delta4_scales"
     } else if is_gptq_int4 {
         "gptq_int4_split_three_bit_core"
-    } else if is_w8a8_int8 {
-        "int8_split_draft"
     } else if is_fp8_e4m3 {
         "fp8_seven_octave"
     } else {
@@ -198,65 +202,67 @@ fn quantize_next_gen_path(
     } else {
         None
     };
-    let summary = if is_nvfp4 {
-        if in_path.is_dir() {
-            crate::next_gen_codec::nvfp4_e2m1_delta4_scales::quantize_nvfp4_checkpoint_dir(
-                in_path, out_path,
-            )?
-        } else {
-            crate::next_gen_codec::nvfp4_e2m1_delta4_scales::quantize_nvfp4_safetensors_file(
-                in_path, out_path,
-            )?
-        }
-    } else if is_fp8_e4m3 {
-        if in_path.is_dir() {
-            crate::next_gen_codec::fp8_seven_octave::quantize_fp8_checkpoint_dir(
-                in_path, out_path, &cfg,
-            )?
-        } else {
-            crate::next_gen_codec::fp8_seven_octave::quantize_fp8_safetensors_file(
-                in_path, out_path, &cfg,
-            )?
-        }
-    } else if is_gptq_int4 {
-        if in_path.is_dir() {
-            crate::next_gen_codec::gptq_int4_split_three_bit_core::quantize_gptq_int4_checkpoint_dir(
-                in_path, out_path,
-            )?
-        } else {
-            crate::next_gen_codec::gptq_int4_split_three_bit_core::quantize_gptq_int4_safetensors_file(
-                in_path, out_path,
-            )?
-        }
-    } else if is_pure_fp32 {
-        if in_path.is_dir() {
-            crate::next_gen_codec::quantize_model::quantize_fp32_checkpoint_dir(
+    let summary = budget.install_in_pool(|| -> Result<_, String> {
+        Ok(if is_nvfp4 {
+            if in_path.is_dir() {
+                crate::next_gen_codec::nvfp4_e2m1_delta4_scales::quantize_nvfp4_checkpoint_dir(
+                    in_path, out_path,
+                )?
+            } else {
+                crate::next_gen_codec::nvfp4_e2m1_delta4_scales::quantize_nvfp4_safetensors_file(
+                    in_path, out_path,
+                )?
+            }
+        } else if is_fp8_e4m3 {
+            if in_path.is_dir() {
+                crate::next_gen_codec::fp8_seven_octave::quantize_fp8_checkpoint_dir(
+                    in_path, out_path, &cfg,
+                )?
+            } else {
+                crate::next_gen_codec::fp8_seven_octave::quantize_fp8_safetensors_file(
+                    in_path, out_path, &cfg,
+                )?
+            }
+        } else if is_gptq_int4 {
+            if in_path.is_dir() {
+                crate::next_gen_codec::gptq_int4_split_three_bit_core::quantize_gptq_int4_checkpoint_dir(
+                    in_path, out_path,
+                )?
+            } else {
+                crate::next_gen_codec::gptq_int4_split_three_bit_core::quantize_gptq_int4_safetensors_file(
+                    in_path, out_path,
+                )?
+            }
+        } else if is_pure_fp32 {
+            if in_path.is_dir() {
+                crate::next_gen_codec::quantize_model::quantize_fp32_checkpoint_dir(
+                    in_path, out_path, cfg,
+                )?
+            } else {
+                crate::next_gen_codec::quantize_model::quantize_fp32_safetensors_file(
+                    in_path, out_path, &cfg,
+                )?
+            }
+        } else if is_pure_fp16 {
+            if in_path.is_dir() {
+                crate::next_gen_codec::quantize_model::quantize_fp16_checkpoint_dir(
+                    in_path, out_path, cfg,
+                )?
+            } else {
+                crate::next_gen_codec::quantize_model::quantize_fp16_safetensors_file(
+                    in_path, out_path, &cfg,
+                )?
+            }
+        } else if in_path.is_dir() {
+            crate::next_gen_codec::quantize_model::quantize_bf16_checkpoint_dir(
                 in_path, out_path, cfg,
             )?
         } else {
-            crate::next_gen_codec::quantize_model::quantize_fp32_safetensors_file(
+            crate::next_gen_codec::quantize_model::quantize_bf16_safetensors_file(
                 in_path, out_path, &cfg,
             )?
-        }
-    } else if is_pure_fp16 {
-        if in_path.is_dir() {
-            crate::next_gen_codec::quantize_model::quantize_fp16_checkpoint_dir(
-                in_path, out_path, cfg,
-            )?
-        } else {
-            crate::next_gen_codec::quantize_model::quantize_fp16_safetensors_file(
-                in_path, out_path, &cfg,
-            )?
-        }
-    } else if in_path.is_dir() {
-        crate::next_gen_codec::quantize_model::quantize_bf16_checkpoint_dir(
-            in_path, out_path, cfg,
-        )?
-    } else {
-        crate::next_gen_codec::quantize_model::quantize_bf16_safetensors_file(
-            in_path, out_path, &cfg,
-        )?
-    };
+        })
+    })??;
     if in_path.is_dir() {
         stamp_bitlock_quantization_config(
             &out_path.join("config.json"),
@@ -269,7 +275,13 @@ fn quantize_next_gen_path(
         "command": command_name,
         "codec_family": "lossless_dyadic_integer_v1",
         "speculative_mode": mode_str,
-        "mem_max": mem_max,
+        "mem_max": budget.spec,
+        "max_memory": budget.spec,
+        "ram_limit_bytes": budget.limit_bytes,
+        "effective_ram_budget_bytes": budget.effective_ram_budget_bytes,
+        "resolved_threads": budget.resolved_threads,
+        "cpu_thread_cap": budget.cpu_thread_cap,
+        "ram_thread_cap": budget.ram_thread_cap,
         "disabled_dtypes_mask": disabled_mask,
         "orig_bytes": summary.original_bytes,
         "out_safetensors_bytes": summary.quantized_bytes,
@@ -371,12 +383,14 @@ pub fn run_quantize(rest: &[String]) -> Result<(), String> {
     let in_p = input.ok_or("quantize requires --input <in.safetensors>")?;
     let out_p = output.ok_or("quantize requires --output <out.safetensors>")?;
     let disabled_mask = common.resolve_disabled_mask()?;
+    let budget = MemBudget::resolve_with_threads(&common.mem_max, common.threads)?;
+    common.propagate_runtime_env(disabled_mask);
     let _ = (chunk_elems, format_ver, max_tensors);
     quantize_next_gen_path(
         std::path::Path::new(&in_p),
         std::path::Path::new(&out_p),
         disabled_mask,
-        &common.mem_max,
+        &budget,
         "quantize",
         &common.report_out,
     )
@@ -431,11 +445,12 @@ pub fn run_dequantize(rest: &[String]) -> Result<(), String> {
     let in_p = input.ok_or("dequantize requires --input <in.bitlock|in.safetensors|in_dir|->")?;
     let out_p = output.ok_or("dequantize requires --output <out.safetensors|out_dir|->")?;
     let mask = common.resolve_disabled_mask()?;
+    let budget = MemBudget::resolve_with_threads(&common.mem_max, common.threads)?;
     common.propagate_runtime_env(mask);
     let in_path = std::path::Path::new(&in_p);
     let out_path = std::path::Path::new(&out_p);
     let summary = if is_next_gen_quantized_checkpoint(in_path) {
-        dequantize_safetensors_path(in_path, out_path)?
+        budget.install_in_pool(|| dequantize_safetensors_path(in_path, out_path))??
     } else {
         return Err(format!(
             "unsupported input '{}' for dequantize: legacy pre-v0.6.0 .bitlock containers are retired; expected a BitLock v0.6.0 quantized .safetensors file or checkpoint directory",
@@ -590,8 +605,16 @@ fn stamp_bitlock_quantization_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_quantization_activation_dtype, stamp_bitlock_quantization_config};
+    use super::{
+        quantize_next_gen_path, resolve_quantization_activation_dtype,
+        stamp_bitlock_quantization_config,
+    };
+    use crate::common::memory_budget::MemBudget;
+    use crate::next_gen_codec::safetensors_io::{
+        write_aligned_safetensors, OutputTensor, SafetensorsHeaderIndex,
+    };
     use serde_json::json;
+    use std::collections::BTreeMap;
 
     #[test]
     fn resolve_activation_dtype_reads_config_for_prequantized_checkpoints() {
@@ -669,5 +692,106 @@ mod tests {
             json!("gptq")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct EphemeralDirGuard(std::path::PathBuf);
+
+    impl Drop for EphemeralDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn w8a8_int8_checkpoint_speculative_mode_matches_across_safetensors_and_config() {
+        let base_dir = std::path::PathBuf::from(format!(
+            "/dev/shm/bitlock_ephemeral_w8a8_meta_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let _guard = EphemeralDirGuard(base_dir.clone());
+        let in_dir = base_dir.join("in_model");
+        let out_dir = base_dir.join("out_model");
+        let report_path = base_dir.join("report.json");
+        std::fs::create_dir_all(&in_dir).expect("mkdir in_dir");
+
+        std::fs::write(
+            in_dir.join("config.json"),
+            serde_json::to_string_pretty(&json!({
+                "model_type": "llama",
+                "torch_dtype": "bfloat16"
+            }))
+            .unwrap(),
+        )
+        .expect("write config.json");
+
+        // Satisfies `is_w8a8_int8_checkpoint` (`safetensors_io.rs:1043-1085`):
+        // (a) >= 1 2D+ `I8` weight matrix, (b) a `.weight_scale` tensor, (c) zero 2D+ `F16`/`F32` tensors.
+        let i8_weights: Vec<u8> = (0..(64 * 64))
+            .map(|idx| (((idx * 17) % 127) as i8 - 63) as u8)
+            .collect();
+        let weight_scale_bytes: Vec<u8> = (0..64)
+            .flat_map(|_| 0x3C00_0000u32.to_le_bytes())
+            .collect();
+        let norm_bf16_bytes: Vec<u8> = (0..64)
+            .flat_map(|_| 0x3F80u16.to_le_bytes())
+            .collect();
+        let tensors = vec![
+            OutputTensor {
+                name: "model.layers.0.self_attn.q_proj.weight".to_string(),
+                dtype: "I8".to_string(),
+                shape: vec![64, 64],
+                data: i8_weights,
+            },
+            OutputTensor {
+                name: "model.layers.0.self_attn.q_proj.weight_scale".to_string(),
+                dtype: "F32".to_string(),
+                shape: vec![64],
+                data: weight_scale_bytes,
+            },
+            OutputTensor {
+                name: "model.norm.weight".to_string(),
+                dtype: "BF16".to_string(),
+                shape: vec![64],
+                data: norm_bf16_bytes,
+            },
+        ];
+        write_aligned_safetensors(&in_dir.join("model.safetensors"), &BTreeMap::new(), &tensors)
+            .expect("write synthetic W8A8 INT8 shard");
+
+        let budget = MemBudget::resolve_with_threads("auto", Some(1)).expect("resolve MemBudget");
+        quantize_next_gen_path(
+            &in_dir,
+            &out_dir,
+            0,
+            &budget,
+            "quantize-model",
+            &Some(report_path.to_string_lossy().to_string()),
+        )
+        .expect("quantize synthetic W8A8 INT8 checkpoint");
+
+        let shard_header =
+            SafetensorsHeaderIndex::open_header_only(&out_dir.join("model.safetensors"))
+                .expect("read quantized shard header");
+        let shard_mode = shard_header
+            .metadata
+            .get("speculative_mode")
+            .map(String::as_str);
+        assert_eq!(shard_mode, Some("int8_split_draft"));
+
+        let out_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out_dir.join("config.json")).unwrap())
+                .expect("parse output config.json");
+        assert_eq!(
+            out_cfg["quantization_config"]["speculative_mode"],
+            json!("int8_split_draft")
+        );
+
+        let report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap())
+                .expect("parse report.json");
+        assert_eq!(report["speculative_mode"], json!("int8_split_draft"));
+        assert_eq!(report["mem_max"], json!(budget.spec));
+        assert_eq!(report["resolved_threads"], json!(1));
     }
 }

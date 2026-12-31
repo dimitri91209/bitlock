@@ -1300,6 +1300,7 @@ impl ResolvedModelWeights {
                     arena.speculative_mode.as_str(),
                     "mode_a_split_draft"
                         | "subtractive_seven_octave"
+                        | "int8_split_draft"
                         | "subtractive_four_octave"
                         | "seven_octave_split_draft_fp32"
                         | "gptq_int4_split_three_bit_core"

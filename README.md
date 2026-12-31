@@ -7,7 +7,7 @@
 > [!WARNING]
 > **Pre-alpha software.** Runtime APIs, shader sets, tile layouts, and supported architectures may change. GitHub Releases are cut periodically and generally lag behind `main`. Benchmarks from non-RDNA-4 GPUs (NVIDIA, Intel Arc, Apple Silicon, AMD RDNA 2/3, mobile) are welcome via GitHub Issues.
 
-BitLock is a **data-free, bit-exact weight compressor and zero-decompression Vulkan 1.3+ GPU runtime** for `.safetensors` models across FP32, FP16, BF16, FP8 (E4M3/E5M2), INT8, GPTQ/AWQ INT4, and NVFP4.
+BitLock is a **data-free, bit-exact weight compressor and zero-decompression Vulkan 1.3+ GPU runtime** for `.safetensors` models across FP32, FP16, BF16, FP8 E4M3, INT8, GPTQ INT4, and NVFP4 (plus verbatim pure-integer FP8 E5M2 passthrough).
 
 It shrinks checkpoints without rounding a single weight bit, then drives the compressed tiles directly on the GPU via Vulkan 1.3+ SPIR-V compute shaders from a pure-Rust host runtime, with effective mantissa reduction via self-speculative decode for near-quantized speeds at full accuracy, plus pre-vendored `tokenizers` and `minijinja` built in for native offline chat templating. No Python, PyTorch, CUDA, or ROCm required.
 
@@ -34,7 +34,7 @@ BitLock has two parts designed around each other:
 
 **Runtime (GPU, Vulkan 1.3+)**
 - **Stream compressed tiles directly from VRAM.** Tiles execute directly on integer dot-product (`OpSDot`) and cooperative-matrix (`SINT8 CoopMat`) hardware with no dense weight unpacking, no per-token host syncs, and no steady-state allocations.
-- **Effective mantissa reduction via self-speculative decode (greedy & stochastic).** Where enabled (dense models and BF16 MoE), BitLock drafts tokens using only the narrow high-order mantissa plane (no separate draft model) and verifies the burst in parallel against the exact remaining planes—supporting both deterministic greedy argmax and GPU-resident stochastic rejection sampling (`temperature`, `top_p`, `top_k`, `min_p`, `repetition`/`frequency`/`presence` penalties, `logit_bias`, `seed`, dynamically defaulting to each checkpoint's sampling metadata via exact base-10 `SamplingDecimal` configs). *(NVFP4 runs direct; pre-quantized INT8 uses self-speculative decode in greedy mode and direct `N=1` in stochastic mode.)*
+- **Effective mantissa reduction via self-speculative decode (greedy & stochastic).** Where enabled (dense models and BF16 MoE), BitLock drafts tokens using only the narrow high-order mantissa plane (no separate draft model) and verifies the burst in parallel against the exact remaining planes—supporting both deterministic greedy argmax and GPU-resident stochastic rejection sampling (`temperature`, `top_p`, `top_k`, `min_p`, `repetition`/`frequency`/`presence` penalties, `logit_bias`, `seed`, dynamically defaulting to each checkpoint's sampling metadata via exact base-10 `SamplingDecimal` configs). *(NVFP4 runs direct; pre-quantized INT8 uses self-speculative decode in both greedy and stochastic modes.)*
 - **Standalone and cross-vendor.** Ships as a single Rust binary (`bitlock`) with pre-vendored `tokenizers` and `minijinja` (`bitlock --update` refreshes them from crates.io when you want), a built-in OpenAI-compatible server and web UI, an optional OS-agnostic launcher (`launch_bitlock.py`), and a lightweight Python `ctypes` wrapper (`integrations/bitlock/`).
 - **Exact integer accumulation in matmuls.** Dot products accumulate in Lean-proved narrow sticky-LSB integer windows (32, 64, or 128 bits instead of 4,288-bit Kulisch superaccumulators) with a single final IEEE-754 round-to-nearest-even cast, backed by `0`-D2H cold `640`-bit LDS Kulisch failover for unconditional Kulisch-equivalent exactness.
 
@@ -106,7 +106,9 @@ BitLock has two parts designed around each other:
 
 *9/9 canonical checkpoints pass 3 × 192 free-running greedy tokens (0/5,184 flips, 0 ties, max first logit diff 0.0, Eager & Graph) against pure-integer unquantized Vulkan and beat both native HF Eager and HF Graph across every HF-supported dtype. TinyLlama-Chat checkpoints use the native chat template across all engines so decode runs the full 256 tokens. Native HF/ROCm uses rocBLAS on FP32, `torch._scaled_mm` on FP8, and `torch._int_mm` on INT8.*
 
-**Static & stochastic verification:** 846 Lean 4.35.0 theorems across 37 imported proof modules / 42 files (0 `sorryAx`, `leanchecker --fresh` passes), 294 compiled Vulkan SPIR-V shaders (110 in `gpu_vulkan/bin/` + 184 in `gpu_vulkan/next_gen/` across 7 dtypes, 0 GPU LUTs, tracked in `gpu_vulkan/shader_manifest.json`), and 9/9 non-greedy stochastic models verified (0/64 seeded `N=1` flips on all 9/9, 0/32 self-speculative penalty-argmax flips on all 7/7 Mode-A checkpoints while INT8 and NVFP4 run direct `N=1`; faster than native HF/ROCm eager across all 7/7 HF-supported checkpoints and HF graph on 4/6 graph-supported checkpoints, with GPTQ INT4 and NVFP4 `N/A` on HF/ROCm in [benchmarks/canonical_stochastic_benchmark_results.json](benchmarks/canonical_stochastic_benchmark_results.json)).
+> **Submit community benchmarks from any Vulkan 1.3+ GPU:** Run `python3 scripts/community_benchmark.py --preset quick --compute-units <N>` (Python 3 stdlib only, zero `pip install`, automatic HuggingFace downloads) to quantize, verify bit-exact weights and `0`-flip parity, benchmark 256-token decode, and print a copy-paste GitHub Issue report. See [docs/BENCHMARKS.md §6](docs/BENCHMARKS.md#6-community-benchmarks-zero-dependency-any-vulkan-13-gpu) for presets, flags, and Windows/macOS/Termux commands.
+
+**Static & stochastic verification:** 846 Lean 4.35.0 theorems across 37 imported proof modules / 42 files (0 `sorryAx`, `leanchecker --fresh` passes), 294 compiled Vulkan SPIR-V shaders (110 in `gpu_vulkan/bin/` + 184 in `gpu_vulkan/next_gen/` across 7 dtypes, 0 GPU LUTs, tracked in `gpu_vulkan/shader_manifest.json`), and 9/9 non-greedy stochastic models verified (0/64 seeded `N=1` flips on all 9/9, 0/32 self-speculative penalty-argmax flips on all 7/7 Mode-A checkpoints while NVFP4 runs direct `N=1` and INT8 runs self-speculative decode with penalty-argmax parity skipped in the harness (`format_id` 7); faster than native HF/ROCm eager across all 7/7 HF-supported checkpoints and HF graph on 4/6 graph-supported checkpoints, with GPTQ INT4 and NVFP4 `N/A` on HF/ROCm in [benchmarks/canonical_stochastic_benchmark_results.json](benchmarks/canonical_stochastic_benchmark_results.json)).
 
 ---
 
@@ -146,6 +148,9 @@ CARGO_BUILD_JOBS=8 cargo build --manifest-path engine/Cargo.toml --release --off
   --backend vulkan --compute-units 64 --graph --gen-tokens 256 --max-seq-len 1024
 
 python3 scripts/run_canonical_benchmark.py --output benchmarks/canonical_benchmark_results.json
+
+# Community benchmark on any Vulkan 1.3+ GPU (Python 3 stdlib only, zero pip install)
+python3 scripts/community_benchmark.py --preset quick --compute-units 64
 
 # 4. Start the offline OpenAI-compatible server + web UI (add --lan for phone/LAN access; pass your GPU's CU/SM/Xe-Core count via --compute-units)
 ./engine/target/release/bitlock --serve \

@@ -1,0 +1,42 @@
+name: Bug / Driver Compatibility Report
+description: Report a crash, Vulkan validation/driver error, build failure, or exactness mismatch.
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: input
+    id: bitlock_version
+    attributes:
+      label: BitLock Version
+      description: Output of `bitlock --version` (or commit SHA).
+      placeholder: "bitlock 0.6.10"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware_os
+    attributes:
+      label: GPU, Driver & OS
+      description: Include GPU model, Vulkan driver version, and OS/architecture.
+      placeholder: "e.g. RTX 4090 (566.36), Windows 11 x86_64 — or Apple M3 Max (MoltenVK 1.2.10), macOS 15 arm64"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Exact Command & Reproduction Steps
+      description: Paste the exact command you ran and what happened vs. what you expected.
+      placeholder: |
+        ./bitlock gpu-verify --backend vulkan
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Full Error Output / `gpu-verify` Output
+      description: Paste stdout/stderr (feel free to redact any local paths).
+      render: text
+    validations:
+      required: true

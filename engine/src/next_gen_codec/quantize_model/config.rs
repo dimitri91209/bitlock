@@ -23,6 +23,9 @@ pub enum SpeculativeMode {
     SubtractiveFourOctave,
     /// Lossless `8 + 19`-bit Seven-Octave / `DualDense` `14`-Octave Split-Draft (`Format 12`) for `FP32`.
     SevenOctaveSplitDraftFp32,
+    /// Lossless centered `7`-bit SWAR `W8A8 INT8` Split-Draft (`Format 7`) with companion `BF16`
+    /// `SubtractiveSevenOctave` (`Format 10`) tensors.
+    Int8SplitDraft,
 }
 
 impl SpeculativeMode {
@@ -31,6 +34,7 @@ impl SpeculativeMode {
             Self::SubtractiveSevenOctave => "subtractive_seven_octave",
             Self::SubtractiveFourOctave => "subtractive_four_octave",
             Self::SevenOctaveSplitDraftFp32 => "seven_octave_split_draft_fp32",
+            Self::Int8SplitDraft => "int8_split_draft",
         }
     }
 }
@@ -133,6 +137,19 @@ impl QuantizeConfig {
             enable_paired_copermute: false,
             enable_column_shift: false,
             enable_moe_3d_fusion: false,
+            arch_hints: ModelArchHints::default(),
+            roofline: RooflineProfile::default(),
+        }
+    }
+
+    /// Default configuration for `W8A8 INT8` checkpoints (`FormatId::Int8Centered7BitSwarTile = 7`
+    /// with companion `BF16` `FormatId::Bf16SubtractiveSevenOctave = 10`).
+    pub fn default_int8() -> Self {
+        Self {
+            speculative_mode: SpeculativeMode::Int8SplitDraft,
+            enable_paired_copermute: true,
+            enable_column_shift: true,
+            enable_moe_3d_fusion: true,
             arch_hints: ModelArchHints::default(),
             roofline: RooflineProfile::default(),
         }

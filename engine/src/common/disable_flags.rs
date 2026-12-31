@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 BitLock Maintainers & Contributors
-//! Canonical disabled output data-type bitmask, CLI/YAML boolean flags, and environment parsers.
+//! Compatibility-only disabled output data-type bitmask, CLI/YAML boolean flags, and environment parsers.
 //!
-//! Defines the 9-bit `DisabledDtypesMask` shared bit-for-bit across the Rust quantizer, runtime
-//! execution engine, C application binary interface (`include/bitlock_runtime.h::BitLockDisabledDtypeBits`),
-//! YAML configuration files (`bitlock.yaml`), and Python integrations, honoring all 10 CLI `--disable-*`
-//! flags (`--disable-fp4`, `--disable-int4`, `--disable-sparse-int4`, `--disable-dense-int4`,
-//! `--disable-fp8`, `--disable-int8`, `--disable-bf16`, `--disable-fp16`, `--disable-fp32`, `--disable-f64`).
+//! Retained solely for locked integration test harnesses (`engine/tests/cli_and_abi_integration.rs`
+//! and `scripts/common/engine_runner_cli.py`). Active BitLock v0.6.0 codecs and the Vulkan runtime
+//! do not filter on `DisabledDtypesMask` — they automatically select the best lossless codec or
+//! verbatim `Passthrough`.
 //!
-//! Used by: `crate::cli::{yaml_config, args, commands_quantize, commands_serve, commands_bench,
-//! commands_emit_configs}` and `crate::common`.
+//! Defines the 9-bit `DisabledDtypesMask` shared across the CLI flag parser, YAML parser, and
+//! Python compatibility mirror (`integrations/bitlock/options.py`), honoring all 10 legacy CLI
+//! `--disable-*` flags (`--disable-fp4`, `--disable-int4`, `--disable-sparse-int4`,
+//! `--disable-dense-int4`, `--disable-fp8`, `--disable-int8`, `--disable-bf16`, `--disable-fp16`,
+//! `--disable-fp32`, `--disable-f64`).
+//!
+//! Used by: `crate::cli::{yaml_config, args, commands_quantize, commands_bench, commands_emit_configs}`,
+//! `crate::common`, and locked `engine/tests/cli_and_abi_integration.rs`.
 //! Calls: `crate::common::hardware_specs::arch_has_native_fp4_tensor_cores` and standard library
 //! string/environment utilities.
 
@@ -67,15 +72,14 @@ pub const DISABLE_FP32: u32 = 1 << 7;
 /// Calls: None (constant).
 pub const DISABLE_F64: u32 = 1 << 8;
 
-/// Transparent `u32` bitmask controlling individual disabled output data types.
+/// Transparent `u32` compatibility bitmask for legacy disabled output data-type flags.
 ///
-/// Matches `BitLockDisabledDtypeBits` in `include/bitlock_runtime.h` and `TensorRuntimeDesc.disabled_dtypes_mask`
-/// at byte offset `+28`. Notice `SPARSE_INT4` (`1 << 1`) and `DENSE_INT4` (`1 << 2`) are independent
-/// bits so users can disable 2-of-4 sparse INT4 while keeping dense INT4 enabled (or vice versa), while
-/// `INT4` sets both bits simultaneously.
+/// Notice `SPARSE_INT4` (`1 << 1`) and `DENSE_INT4` (`1 << 2`) are independent bits so callers
+/// can represent sparse INT4 and dense INT4 separately, while `INT4` sets both bits simultaneously.
+/// Compatibility-only: active codecs and the Vulkan runtime do not filter on this mask.
 ///
-/// Used by: Quantization cascade tier filters, runtime plane filters, CLI flag resolvers, and tests.
-/// Calls: `DtypeCode` matchers and `std::env::var`.
+/// Used by: Compatibility CLI flag resolvers, YAML parsers, and locked integration tests.
+/// Calls: `std::env::var`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Pod, Zeroable)]
 pub struct DisabledDtypesMask(pub u32);
@@ -504,7 +508,7 @@ pub fn parse_disabled_dtypes_csv_lossy(csv: &str) -> u32 {
     DisabledDtypesMask::from_csv(csv).map(|m| m.0).unwrap_or(0)
 }
 
-/// Combine process environment variables (`BITLOCK_DISABLE_DTYPES` / `BITLOCK_DISABLE_DTYPES`), optional
+/// Combine process environment variable (`BITLOCK_DISABLE_DTYPES`), optional
 /// `--disable-dtypes <csv>`, and individual `--disable-*` booleans into a validated `u32` bitmask.
 ///
 /// Used by: `crate::cli::args::CommonFlags::resolve_disabled_mask` and `cli_and_abi_integration.rs`.
@@ -525,9 +529,9 @@ pub fn parse_disabled_dtypes_flags(
     Ok(mask)
 }
 
-/// Compute the effective runtime `u32` disable bitmask by optionally ORing `BITLOCK_DISABLE_DTYPES` into `explicit_mask`.
+/// Compute the effective compatibility `u32` disable bitmask by optionally ORing `BITLOCK_DISABLE_DTYPES` into `explicit_mask`.
 ///
-/// Used by: Runtime context initialization and C-ABI `bitlock_effective_disabled_dtypes`.
+/// Used by: Locked integration tests and compatibility callers.
 /// Calls: `parse_disabled_dtypes_csv_lossy`.
 pub fn effective_disabled_dtypes_mask(explicit_mask: u32, honor_env: bool) -> u32 {
     let mut mask = explicit_mask;

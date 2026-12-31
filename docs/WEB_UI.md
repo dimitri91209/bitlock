@@ -30,13 +30,12 @@ Offline, data-free quantization in the browser, powered by the same integer code
 
 - **Architecture badge** (for example, `arch: gfx1201`) in the top-right shows live hardware detection.
 - **Source and output directories:** Browse or enter any local folder on Linux, macOS, Windows, or Android (via `/api/browse-dirs`); already-quantized checkpoints are filtered out of the source picker automatically, and `<model>-bitlock` is suggested as the output path (using the saved default output directory when set).
-- **Container and memory:** Uses canonical lossless `u32` `safetensors` output and configurable `Max memory` (`auto` probes live RAM and caps worker threads safely).
-- **Output data types:** Toggle individual encodings (`FP4`, `INT4`, `SPARSE-INT4`, `DENSE-INT4`, `FP8`, `INT8`, `BF16`, `FP16`, `FP32`, `F64`) with a warning icon whenever a selection disables a recommended path. `FP4` defaults off on GPUs without native FP4 tensor cores, and non-applicable dtypes (such as `FP16`, `FP32`, and `F64` on pure BF16 checkpoints) are disabled automatically.
+- **Container, memory, and threads:** Uses canonical lossless `u32` `safetensors` output with configurable `Max memory` and optional `Threads` (`auto` probes live RAM and caps worker threads safely).
+- **Automatic codec selection:** BitLock v0.6.0 automatically selects the best lossless codec or verbatim `Passthrough` for each tensor (no manual output-dtype toggles needed).
 - **Codec formats and Rec badges:** Lists registered next-gen `FormatId` codecs (`2, 7, 9–14`, excluding `Passthrough`). Per-format checkboxes are currently read-only in the UI until per-format CLI overrides are exposed in `quantize-model`. The blue `Rec` badge comes dynamically from verified 0-flip entries in [benchmarks/canonical_benchmark_results.json](../benchmarks/canonical_benchmark_results.json), with `stale` or `unbenchmarked` status tags shown when outdated or missing.
-- **Quantization modes:**
+- **Quantization mode:**
   - **Lossless u32 (canonical)** (default): bit-exact lossless `u32` encoding with native IEEE-754 `NaN`/`Inf` handling across all dtypes.
-  - **Roofline passthrough gate** (optional, `--roofline-passthrough`): keeps tensors verbatim as `Passthrough` when compression cannot shrink bytes and beat native latency.
-- **Reference guides below the fold:** Explains how each output data type affects size and speed, plus the recommended format per input dtype.
+- **Reference guides below the fold:** Two side-by-side panels—**How Automatic Lossless Quantization Works** (explaining automatic lossless selection, verbatim `Passthrough`, and `Rec` badges) and **Recommended Format by Input Dtype** (dynamically populated from `/api/quant-options` / [benchmarks/canonical_benchmark_results.json](../benchmarks/canonical_benchmark_results.json) with per-dtype format, size savings, and speed).
 
 ---
 

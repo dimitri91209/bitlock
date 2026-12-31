@@ -42,34 +42,8 @@ format: "safetensors"
 # Runtime execution backend: `"auto"` or `"vulkan"` (universal Vulkan 1.3+ GPU compute).
 backend: "auto"
 
-# Architecture-aware default `fp4` (`NVFP4` / `E2M1` / `NF4`) output policy:
-#   - By default, `fp4` output planes are DISABLED (`DISABLE_FP4 = 1`) on AMD RDNA 4 `gfx120x`
-#     (`gfx1200`, `gfx1201`), AMD Instinct CDNA 3 (`gfx942`), CPU (`x86_64`, `aarch64`), Vulkan,
-#     and every other target that lacks native `FP4` Tensor or Matrix Cores.
-#   - `fp4` output planes default to ENABLED (`0`) ONLY on compiler-verified native-`FP4`
-#     Matrix/Tensor-Core architectures: AMD Instinct CDNA 4 (`gfx950`), `gfx1250` / `gfx1251`,
-#     and NVIDIA Blackwell (`sm_100`, `sm_120`).
-#   - To explicitly override this default and enable `fp4` output planes on `gfx120x`, `gfx942`,
-#     or CPU, set `fp4: true` under `enable:` below (or pass `--fp4=true` / `--enable-fp4` on the
-#     command line). Keeping `disable.fp4: false` and `enable.fp4: false` leaves the architecture
-#     default unchanged (neutral).
-enable:
-  fp4: false          # Set `true` (or pass `--fp4=true` / `--enable-fp4`) to force-enable `NVFP4` / `NF4` output planes
-
-# Optionally lock out any individual output quantization dtype (`true` disables that format;
-# `false` is neutral; any tensor whose candidate integer Matrix-Core formats are disabled or
-# slower/larger than native stays verbatim in its original `.safetensors` dtype):
-disable:
-  fp4: false          # Set `true` (or `--disable-fp4` / `--fp4=false`) to disable `NVFP4` / `NF4` even on native-`FP4` targets
-  int4: false         # All `INT4` (`sparse_int4` and `dense_int4`) output planes
-  sparse_int4: false  # 2-of-4 structured sparse `INT4` output planes
-  dense_int4: false   # Dense and multi-slice `INT4` output planes
-  fp8: false          # `FP8` (`E4M3` / `E5M2`) output planes
-  int8: false         # `INT8` output planes
-  bf16: false         # `BF16` output planes
-  fp16: false         # `FP16` output planes
-  fp32: false         # `FP32` output planes
-  f64: false          # `FP64` output planes
+# BitLock v0.6.0 automatically selects the best lossless codec or verbatim `Passthrough` for every
+# tensor (no manual dtype enable/disable toggles are needed).
 
 # Optional OpenAI-compatible HTTP serving parameters consumed by `bitlock emit-configs --config bitlock.yaml`.
 serve:

@@ -2,8 +2,9 @@
 // Copyright (c) 2026 BitLock Maintainers & Contributors
 //! Shared CLI usage text, common option flags (`CommonFlags`), `--config` loader, and JSON report emitter.
 //!
-//! Centralizes parsing of `--max-memory` / `--mem-max`, `--vram-max`, `--bitwise-strict`,
-//! `--accuracy-mode`, `--disable-*` / `--disable-dtypes`, `--config`, and `--report-out` so every
+//! Centralizes parsing of `--max-memory` / `--mem-max`, `--vram-max`, `--threads`, `--compute-units`,
+//! `--bitwise-strict`, `--accuracy-mode`, `--config`, `--report-out`, and compatibility-only
+//! `--disable-*` / `--disable-dtypes` flags (retained for locked integration tests) so every
 //! `bitlock` subcommand applies identical YAML -> CLI precedence and environment propagation.
 //!
 //! Used by: `crate::cli::{mod, commands_quantize, commands_verify_inspect, commands_emit_configs, commands_bench}`.
@@ -69,14 +70,12 @@ pub fn print_usage() {
 USAGE:
   bitlock --config bitlock.yaml
   bitlock quantize-model [--config bitlock.yaml] --input <model_dir|in.safetensors> --output <out_dir|out.safetensors>
-                      [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [--threads <N|auto>]
-                      [--roofline-passthrough] [DTYPE_DISABLE_FLAGS] [--report-out <json>]
+                      [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
   bitlock quantize       [--config bitlock.yaml] --input <in.safetensors> --output <out.safetensors>
-                      [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [--threads <N|auto>]
-                      [DTYPE_DISABLE_FLAGS] [--report-out <json>]
+                      [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
   bitlock dequantize     [--config bitlock.yaml] --input <in.safetensors|in_dir|-> --output <out.safetensors|out_dir|-> [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
   bitlock verify         [--config bitlock.yaml] --input <in.safetensors|in_dir|-> --original <orig.safetensors|orig_dir> [--with-inspect] [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
-  bitlock inspect        [--config bitlock.yaml] --input <in.safetensors|in_dir|-> [--max-memory <SIZE|auto>] [--report-out <json>]
+  bitlock inspect        [--config bitlock.yaml] --input <in.safetensors|in_dir|-> [--max-memory <SIZE|auto>] [--threads <N|auto>] [--report-out <json>]
   bitlock roundtrip      --input <model_dir|in.safetensors> [--mode format10]
   bitlock generate       --model <model_dir> [--prompt <text> | --prompt-ids 1,2,3] [--tokens 64]
                       [--temperature <dec>] [--top-p <dec>] [--top-k <u32>] [--min-p <dec>]
@@ -87,11 +86,11 @@ USAGE:
                       [--warmup 4] [--iters 3] [--max-seq-len 512] [--max-batch-n 64] [--compute-units <N|auto>] [--report-out <json>]
   bitlock model-bench    --model <model_dir> [--backend vulkan] [--graph] [--prompt <text> | --prompt-ids 1,2,3,4]
                       [--gen-tokens 32] [--iters 8] [--warmup-ms 250] [--max-seq-len 256] [--compute-units <N|auto>] [--report-out <json>]
-  bitlock gpu-verify     [--backend vulkan] [--compute-units <N|auto>] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [DTYPE_DISABLE_FLAGS] [--report-out <json>]
+  bitlock gpu-verify     [--backend vulkan] [--compute-units <N|auto>] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>] [--report-out <json>]
   bitlock emit-configs   [--config bitlock.yaml] [--model <quant_dir>] [--out-dir runtime_configs] [--model-id <name>]
                       [--host 127.0.0.1] [--port 8096] [--lemonade-port 13306] [--device auto] [--dtype auto]
                       [--backend auto|vulkan] [--native-serve] [--compute-units <N|auto>] [--max-memory <SIZE|auto>] [--vram-max <SIZE|auto>]
-                      [DTYPE_DISABLE_FLAGS] [--report-out <json>]
+                      [--report-out <json>]
   bitlock --serve        [--model <model_dir>] [--models-dir <dir>]... [--host 127.0.0.1] [--port 8096] [--lan]
                       [--max-seq-len <N>] [--kv-dtype auto|bf16|fp16|fp32] [--backend auto|vulkan]
                       [--compute-units <N|auto>] [--ckpt-dir <dir>] [--max-slots 8] [--min-tokens 4096] [--restore-threads 5]
@@ -106,12 +105,6 @@ USAGE:
   so BitLock falls back to an estimate (64 discrete / 16 integrated) unless set.
   Look up your GPU's Compute Unit / SM / Xe-Core count and pass --compute-units <N> (1..=4096, or auto)
   for optimal decode throughput — or update it live in the Web UI Settings drawer without unloading the model.
-
-DTYPE_DISABLE_FLAGS (also honors env BITLOCK_DISABLE_DTYPES and BITLOCK_ENABLE_DTYPES):
-  --disable-fp4  --disable-int4  --disable-sparse-int4  --disable-dense-int4
-  --disable-fp8  --disable-int8  --disable-bf16  --disable-fp16  --disable-fp32  --disable-f64
-  --disable-dtypes <csv>  --enable-dtypes <csv>  --enable-fp4  --fp4=true|false  --target-arch <arch>
-  (Note: FP4/NVFP4 output is disabled by default on gfx120x, gfx942, CPU, and Vulkan; pass --fp4=true or enable.fp4: true in bitlock.yaml to override.)
 "
     );
 }
@@ -133,7 +126,6 @@ pub struct CommonFlags {
     pub target_arch: Option<String>,
     pub bitwise_strict: bool,
     explicit_bitwise_strict: bool,
-    pub roofline_passthrough: bool,
     pub accuracy_mode: Option<u8>,
     pub disable: DisableConfig,
     yaml_disable_mask: u32,
@@ -143,19 +135,18 @@ pub struct CommonFlags {
 }
 
 impl CommonFlags {
-    /// Initialize `CommonFlags` honoring `BITLOCK_MAX_MEMORY`/`BITLOCK_MEM_MAX`
-    /// and `BITLOCK_VRAM_MAX` (defaulting to `"auto"`).
+    /// Initialize `CommonFlags` honoring `BITLOCK_MAX_MEMORY`/`BITLOCK_MEM_MAX`/`BITLOCK_MAX_RAM_BYTES`,
+    /// `BITLOCK_THREADS`/`BITLOCK_MAX_CPU_THREADS`/`RAYON_NUM_THREADS`, and `BITLOCK_VRAM_MAX`
+    /// (defaulting to `"auto"`).
     ///
     /// Used by: Every CLI subcommand handler.
-    /// Calls: `env::var`.
+    /// Calls: `crate::common::memory_budget::{resolve_max_memory_spec, resolve_threads_override_from_env}`, `env::var`.
     pub fn new() -> Self {
-        let env_threads = env::var("BITLOCK_THREADS")
+        let env_threads = crate::common::memory_budget::resolve_threads_override_from_env()
             .ok()
-            .and_then(|v| parse_threads_spec(&v).ok().flatten());
+            .flatten();
         Self {
-            mem_max: env::var("BITLOCK_MAX_MEMORY")
-                .or_else(|_| env::var("BITLOCK_MEM_MAX"))
-                .unwrap_or_else(|_| "auto".to_string()),
+            mem_max: crate::common::memory_budget::resolve_max_memory_spec("auto"),
             vram_max: env::var("BITLOCK_VRAM_MAX")
                 .unwrap_or_else(|_| "auto".to_string()),
             threads: env_threads,
@@ -254,6 +245,8 @@ impl CommonFlags {
             self.compute_units = Some(parse_compute_units_spec(val)?);
             return Ok(true);
         }
+        // Compatibility-only dtype disable/enable flags retained solely for locked
+        // `cli_and_abi_integration.rs` and `engine_runner_cli.py` (no codec/runtime consumer).
         if let Some(val) = flag.strip_prefix("--disable-dtypes=") {
             let bits = DisabledDtypesMask::from_csv(val)?.0;
             self.cli_ops.push((false, bits));
@@ -336,9 +329,6 @@ impl CommonFlags {
                 self.bitwise_strict = true;
                 self.explicit_bitwise_strict = true;
             }
-            "--roofline-passthrough" => {
-                self.roofline_passthrough = true;
-            }
             "--accuracy-mode" => {
                 *i += 1;
                 let v = rest.get(*i).ok_or("missing --accuracy-mode value")?;
@@ -386,23 +376,18 @@ impl CommonFlags {
             || self.disable.to_mask() != 0
     }
 
-    /// Resolve the combined `u32` disabled-dtype bitmask from target architecture defaults (`DISABLE_FP4` on
-    /// `gfx120x`, `gfx942`, CPU, and Vulkan; `0` on native-`FP4` targets `gfx950`, `gfx1250`, `sm_100`),
-    /// overlaid in increasing precedence by environment variables, `bitlock.yaml`, and left-to-right CLI flags.
+    /// Resolve the combined `u32` compatibility disabled-dtype bitmask from target architecture defaults
+    /// (`DISABLE_FP4` on `gfx120x`, `gfx942`, CPU, and Vulkan; `0` on native-`FP4` targets `gfx950`,
+    /// `gfx1250`, `sm_100`), overlaid in increasing precedence by environment variables, `bitlock.yaml`,
+    /// and left-to-right CLI flags.
+    ///
+    /// Compatibility-only: retained solely for locked `cli_and_abi_integration.rs` and
+    /// `engine_runner_cli.py` (no active codec or runtime path filters on this mask).
     ///
     /// Used by: Subcommand handlers prior to quantization, verification, config emission, or benchmarking.
-    /// Calls: `detect_host_gpu_arch`, `DisabledDtypesMask::{from_env, from_enable_env, from_csv}`,
+    /// Calls: `detect_host_gpu_arch`, `DisabledDtypesMask::{from_env, from_enable_env}`,
     /// `resolve_disabled_mask_for_arch`.
     pub fn resolve_disabled_mask(&self) -> Result<u32, String> {
-        if let Ok(b_env) = env::var("BITLOCK_DISABLE_DTYPES") {
-            if !b_env.trim().is_empty()
-                && env::var("BITLOCK_DISABLE_DTYPES")
-                    .map(|s| s.trim().is_empty())
-                    .unwrap_or(true)
-            {
-                env::set_var("BITLOCK_DISABLE_DTYPES", b_env);
-            }
-        }
         let env_disable = DisabledDtypesMask::from_env()?.0;
         let env_enable = DisabledDtypesMask::from_enable_env()?.0;
         let mut cli_disable = self.disable.to_mask();

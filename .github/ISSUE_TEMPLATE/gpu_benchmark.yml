@@ -1,0 +1,40 @@
+name: GPU Benchmark Report (Vulkan 1.3+)
+description: Submit hardware benchmark and 0-flip exactness results from scripts/community_benchmark.py.
+title: "[Benchmark] <GPU Model> (<OS / Driver>)"
+labels:
+  - benchmark
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for benchmarking **BitLock** on your GPU!
+
+        Run the zero-dependency Python 3 stdlib script (no `pip install`, no PyTorch/CUDA/ROCm required):
+        ```bash
+        # Linux / macOS / Android Termux
+        python3 scripts/community_benchmark.py --preset quick --compute-units <YOUR_GPU_CUS>
+
+        # Windows PowerShell
+        py -3 scripts/community_benchmark.py --preset quick --compute-units <YOUR_GPU_CUS>
+        ```
+        Then paste the printed Markdown block below.
+
+  - type: textarea
+    id: benchmark_report
+    attributes:
+      label: Community Benchmark Report (Markdown)
+      description: Paste the full `### BitLock Community Benchmark Report` output printed by `scripts/community_benchmark.py`.
+      placeholder: |
+        ### BitLock Community Benchmark Report
+        ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes / Observations (Optional)
+      description: Anything notable (e.g., VRAM pressure, driver warnings, `--preset standard` / `--preset full`, MoltenVK/Windows quirks).
+      placeholder: "Optional notes..."
+    validations:
+      required: false

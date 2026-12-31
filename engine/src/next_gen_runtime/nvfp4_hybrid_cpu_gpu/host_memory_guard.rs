@@ -127,31 +127,9 @@ pub fn numa_pin_free_bytes(global_free_bytes: u64, node_free_bytes: &[u64]) -> u
     global_free_bytes.min(balanced_cap)
 }
 
-/// Parse a `Key: <value> [kB]` entry from Linux `/proc/meminfo`-formatted text in pure `std`.
-/// Returns `0` when the key is absent or malformed.
-pub fn parse_meminfo_bytes(meminfo_text: &str, key: &str) -> u64 {
-    for line in meminfo_text.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(raw_key) = fields.next() else {
-            continue;
-        };
-        if raw_key.len() != key.len() + 1 || !raw_key.starts_with(key) || !raw_key.ends_with(':') {
-            continue;
-        }
-        let Some(raw_val) = fields.next() else {
-            return 0;
-        };
-        let Ok(value) = raw_val.parse::<u64>() else {
-            return 0;
-        };
-        return match fields.next() {
-            Some("kB") => value.saturating_mul(1024),
-            None | Some("B") => value,
-            _ => 0,
-        };
-    }
-    0
-}
+/// Re-export the single canonical `/proc/meminfo` parser from `crate::common::host_resources`
+/// (Core Rule 2: define once, import everywhere).
+pub use crate::common::host_resources::parse_meminfo_bytes;
 
 #[cfg(test)]
 mod tests {

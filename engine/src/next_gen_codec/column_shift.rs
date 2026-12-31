@@ -5,7 +5,7 @@
 //! - `{Gate, Up}` & MoE `{experts[0..E-1].{gate, up}}`: Strict 2-candidate rule
 //!   (`zero_shift` vs. ONE joint `shared_shift[K]`) guaranteeing `1` Stage-A launch.
 //! - `{Q, K, V}`: Data-driven 3-way rule (`zero_shift`, ONE joint `{Q,K,V} shared_shift`,
-//!   or `{Q,K} shared_shift + {V} zero_shift` only when saving `> 0.15 bpw` + `PosRat10fs`).
+//!   or `{Q,K} shared_shift + {V} zero_shift` only when saving `> 0.15 bpw` + `PositiveRationalTenFemtoseconds`).
 //! - Standalone (`o_proj`, `down_proj`, `embed_tokens`, tied `lm_head`): individual A/B test.
 //!
 //! 100% pure integer (`0` hardware float math).
@@ -17,7 +17,7 @@ use crate::next_gen_codec::anchor_and_pack::{encode_bf16_tensor, Bf16EncodeOptio
 use crate::next_gen_codec::binary_format::{
     align_up_256, bf16_unpack, ceil_div, subtractive_seven_octave_env_enabled, FormatId, TILE_COLS,
 };
-use crate::next_gen_codec::roofline_gate::{PosRat10fs, RooflineProfile};
+use crate::next_gen_codec::roofline_gate::{PositiveRationalTenFemtoseconds, RooflineProfile};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 
@@ -80,7 +80,7 @@ pub fn count_b1_firing_blocks(calib: &CalibrationActExponents<'_>, shifts: &[i8]
     (b1_blocks, total_blocks)
 }
 
-/// Exact `PosRat10fs` latency adjusted for extra calibration activation `B1`-window firing:
+/// Exact `PositiveRationalTenFemtoseconds` latency adjusted for extra calibration activation `B1`-window firing:
 /// scales base byte-transfer latency by `(total_blocks + extra_b1_blocks) / total_blocks`
 /// (`0` floats; identical to `bytes_to_latency_10fs` when `extra_b1_blocks == 0`).
 ///
@@ -90,17 +90,18 @@ pub fn calib_b1_adjusted_latency_10fs(
     bytes: usize,
     extra_b1_blocks: usize,
     total_blocks: usize,
-) -> PosRat10fs {
+) -> PositiveRationalTenFemtoseconds {
     let base = profile.bytes_to_latency_10fs(bytes);
     if extra_b1_blocks == 0 || total_blocks == 0 {
         return base;
     }
     let total_u = total_blocks as u128;
     let extra_u = extra_b1_blocks as u128;
-    PosRat10fs::new(
+    PositiveRationalTenFemtoseconds::new(
         base.num.saturating_mul(total_u.saturating_add(extra_u)),
         base.den.saturating_mul(total_u),
     )
+    .reduced()
 }
 
 /// Exact rational Mode-A Draft squared-error ceiling: accept candidate `column_shift_i8` if
@@ -675,7 +676,7 @@ fn encoded_aligned_bytes(
 /// Strict 2-candidate sibling rule for `{Gate, Up}` (or standalone single matrix):
 /// returns `Some(shared_shift)` iff total aligned bytes (including `align_256(k_pad)`)
 /// strictly shrink compared to `zero_shift` AND pass calibration activation `B1`-window firing +
-/// `PosRat10fs` latency (`D-12`, `NEXT_GEN_LOSSLESS_IMPLEMENTATION_PLAN.md` §1.2).
+/// `PositiveRationalTenFemtoseconds` latency (`D-12`, `NEXT_GEN_LOSSLESS_IMPLEMENTATION_PLAN.md` §1.2).
 pub fn select_two_way_shared_shift_bf16(
     matrices: &[(&[u16], usize)],
     k: usize,
@@ -816,7 +817,7 @@ pub enum QkvShiftSelection {
 /// - `(a)` `zero_shift` (`1` Stage-A)
 /// - `(b)` ONE joint `{Q,K,V}` `shared_shift` (`1` Stage-A)
 /// - `(c)` `{Q,K}` `shared_shift` + `{V}` `zero_shift` (`2` Stage-As — never `3`), selected
-///   ONLY if it saves `> 0.15 bpw` over `(b)` AND passes `PosRat10fs` against the extra Stage-A launch.
+///   ONLY if it saves `> 0.15 bpw` over `(b)` AND passes `PositiveRationalTenFemtoseconds` against the extra Stage-A launch.
 pub fn select_qkv_three_way_shift_bf16(
     q: (&[u16], usize),
     k_proj: (&[u16], usize),
@@ -916,7 +917,7 @@ pub fn select_qkv_three_way_shift_bf16_with_calib(
                 None => 0,
             };
             let lat_c = calib_b1_adjusted_latency_10fs(profile, total_c, extra_b1_c, total_blocks)
-                .add(PosRat10fs::new(
+                .add(PositiveRationalTenFemtoseconds::new(
                     profile.stage_a_launch_10fs.saturating_mul(16),
                     1,
                 ));
@@ -975,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn test_calibration_b1_window_firing_posrat10fs_gate() {
+    fn test_calibration_b1_window_firing_roofline_gate() {
         let m = 256usize;
         let k = 128usize;
         let mode_a_opts = Bf16EncodeOptions {
@@ -1012,7 +1013,7 @@ mod tests {
         // Calibration A (hostile activations): spike cols ALREADY have high activation exponent
         // (131) while non-spike cols have 125 (span = 6 < 8 -> 0 B1 blocks at zero_shift).
         // Adding s_k = +3 on spike cols & -1 on non-spike cols pushes span to (131+3)-(125-1) = 10 >= 8
-        // -> 100% B1 firing -> PosRat10fs MUST REJECT!
+        // -> 100% B1 firing -> PositiveRationalTenFemtoseconds MUST REJECT!
         let mut bad_exps = vec![125i16; 4 * k];
         for s in 0..4 {
             for c in 0..k {
@@ -1039,12 +1040,12 @@ mod tests {
         .expect("calib_bad selection should succeed");
         assert!(
             sel_bad.is_none(),
-            "calibration B1 firing explosion must reject shift under PosRat10fs"
+            "calibration B1 firing explosion must reject shift under PositiveRationalTenFemtoseconds"
         );
 
         // Calibration B (aligned activations): spike cols have LOWER activation exponent (122)
         // vs non-spike (127), so +3 shift pulls them UP to 125 (span 127-125 = 2 < 8 -> 0 B1 firing)
-        // -> PosRat10fs MUST ACCEPT!
+        // -> PositiveRationalTenFemtoseconds MUST ACCEPT!
         let mut good_exps = vec![127i16; 4 * k];
         for s in 0..4 {
             for c in 0..k {
@@ -1259,5 +1260,43 @@ mod tests {
                 decode_bf16_tensor(&enc.buf1_u32, enc.buf2_u32.as_deref(), &sh).expect("decode");
             assert_eq!(dec, weights);
         }
+    }
+
+    #[test]
+    fn test_qkv_calibration_no_u128_saturation() {
+        let profile = RooflineProfile::default();
+        let total_blocks = 1024usize;
+
+        // Case 1 (same-denominator & zero-vs-nonzero B1 firing at 1 GiB):
+        // Previously unreduced cross-products exceeded u128::MAX and clamped both sides.
+        let one_gib = 1usize << 30;
+        let latency_zero_extra = calib_b1_adjusted_latency_10fs(&profile, one_gib, 0, total_blocks);
+        let latency_one_extra = calib_b1_adjusted_latency_10fs(&profile, one_gib, 1, total_blocks);
+        let latency_two_extra = calib_b1_adjusted_latency_10fs(&profile, one_gib, 2, total_blocks);
+        assert!(
+            latency_zero_extra.lt(latency_one_extra),
+            "1 GiB calibration latency with 0 extra B1 blocks must be strictly less than 1 extra B1 block"
+        );
+        assert!(
+            latency_one_extra.lt(latency_two_extra),
+            "1 GiB calibration latency with 1 extra B1 block must be strictly less than 2 extra B1 blocks"
+        );
+
+        // Case 2 (mixed-denominator QKV candidate (c) vs baseline (a) at 8 GiB):
+        // Compare reduced candidate (c) latency (smaller byte payload + 16x Stage-A launch + 1 extra B1)
+        // against baseline (a) byte-transfer latency across different denominators without u128 saturation.
+        let eight_gib = 8usize << 30;
+        let candidate_split_qk_bytes = eight_gib - (64usize << 20);
+        let baseline_latency = profile.bytes_to_latency_10fs(eight_gib);
+        let candidate_split_qk_latency =
+            calib_b1_adjusted_latency_10fs(&profile, candidate_split_qk_bytes, 1, total_blocks)
+                .add(PositiveRationalTenFemtoseconds::new(
+                    profile.stage_a_launch_10fs.saturating_mul(16),
+                    1,
+                ));
+        assert!(
+            candidate_split_qk_latency.lt(baseline_latency),
+            "8 GiB QKV SplitQkOnly saving 64 MiB must beat baseline without u128 saturation"
+        );
     }
 }

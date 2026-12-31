@@ -607,9 +607,6 @@ def apply_runtime_env_defaults(
     """
     os.environ["BITLOCK_MAX_MEMORY"] = max_memory
     os.environ["BITLOCK_MEM_MAX"] = max_memory
-    if max_memory != "auto":
-        os.environ["BITLOCK_MAX_MEMORY"] = max_memory
-        os.environ["BITLOCK_MEM_MAX"] = max_memory
     if vram_max:
         os.environ["BITLOCK_VRAM_MAX"] = vram_max
     if backend:
@@ -617,14 +614,11 @@ def apply_runtime_env_defaults(
     if target_arch and str(target_arch).strip() and str(target_arch).strip().lower() != "auto":
         arch_clean = str(target_arch).strip()
         os.environ["BITLOCK_TARGET_ARCH"] = arch_clean
-        os.environ["BITLOCK_TARGET_ARCH"] = arch_clean
     if enabled_dtypes:
         csv_enabled = ",".join(enabled_dtypes)
         os.environ["BITLOCK_ENABLE_DTYPES"] = csv_enabled
-        os.environ["BITLOCK_ENABLE_DTYPES"] = csv_enabled
     if disabled_dtypes:
         csv_disabled = ",".join(disabled_dtypes)
-        os.environ["BITLOCK_DISABLE_DTYPES"] = csv_disabled
         os.environ["BITLOCK_DISABLE_DTYPES"] = csv_disabled
 
 

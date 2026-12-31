@@ -10,16 +10,20 @@
 //! `crate::next_gen_codec::{inspect_and_dequantize, safetensors_io, verify_lossless}`.
 
 use crate::cli::args::{emit_json, load_optional_config, print_usage, CommonFlags};
+use crate::common::memory_budget::MemBudget;
 use crate::next_gen_codec::inspect_and_dequantize::inspect_safetensors_path;
 use crate::next_gen_codec::safetensors_io::is_next_gen_quantized_checkpoint;
-use crate::next_gen_codec::verify_lossless::{verify_quantized_dir, verify_quantized_safetensors};
+use crate::next_gen_codec::verify_lossless::{
+    verify_quantized_dir_with_budget, verify_quantized_safetensors,
+};
 use serde_json::json;
 use std::path::Path;
 
 /// Execute `bitlock verify` to compare a quantized file or directory against an original `.safetensors` checkpoint.
 ///
 /// Used by: `crate::cli::run_cli_from_args`.
-/// Calls: `load_optional_config`, `CommonFlags`, `verify_quantized_dir`, `verify_quantized_safetensors`, `emit_json`.
+/// Calls: `load_optional_config`, `CommonFlags`, `MemBudget::resolve_with_threads`,
+/// `verify_quantized_dir_with_budget`, `verify_quantized_safetensors`, `emit_json`.
 pub fn run_verify(rest: &[String]) -> Result<(), String> {
     let mut input: Option<String> = None;
     let mut orig: Option<String> = None;
@@ -70,20 +74,24 @@ pub fn run_verify(rest: &[String]) -> Result<(), String> {
     let in_p = input.ok_or("verify requires --input <in.bitlock|in.safetensors|in_dir|->")?;
     let orig_p = orig.ok_or("verify requires --original <orig.safetensors|orig_dir>")?;
     let mask = common.resolve_disabled_mask()?;
+    let budget = MemBudget::resolve_with_threads(&common.mem_max, common.threads)?;
     common.propagate_runtime_env(mask);
     let in_path = Path::new(&in_p);
     let orig_path = Path::new(&orig_p);
     let _ = with_inspect;
     if is_next_gen_quantized_checkpoint(in_path) {
         let rep = if orig_path.is_dir() && in_path.is_dir() {
-            verify_quantized_dir(orig_path, in_path)?
+            verify_quantized_dir_with_budget(orig_path, in_path, &budget)?
         } else {
-            verify_quantized_safetensors(orig_path, in_path)?
+            budget.install_in_pool(|| verify_quantized_safetensors(orig_path, in_path))??
         };
         let strict_shrink_ok = rep.quantized_bytes < rep.original_bytes;
         let payload = json!({
             "command": "verify",
             "codec_family": "lossless_dyadic_integer_v1",
+            "mem_max": budget.spec,
+            "ram_limit_bytes": budget.limit_bytes,
+            "resolved_threads": budget.resolved_threads,
             "outcome_lossless_match": rep.outcome_lossless_match,
             "bit_exact_match": rep.outcome_lossless_match,
             "aligned_256_ok": rep.aligned_256_ok,
@@ -152,6 +160,7 @@ pub fn run_inspect(rest: &[String]) -> Result<(), String> {
     }
     let in_p = input.ok_or("inspect requires --input <in.safetensors|in_dir>")?;
     let mask = common.resolve_disabled_mask()?;
+    let _budget = MemBudget::resolve_with_threads(&common.mem_max, common.threads)?;
     common.propagate_runtime_env(mask);
     let in_path = Path::new(&in_p);
     let is_safetensors_target = is_next_gen_quantized_checkpoint(in_path)

@@ -125,7 +125,7 @@ The following five concrete counterexamples were machine-checked in `Init`-only 
 
 ## 5. Verification & Cross-Reference Index
 
-- **Lean 4.35.0 Formal Suite (`proofs/README.md`):** `825` audited theorems (`806` `{propext, Classical.choice, Quot.sound}` + `19` zero-axiom) across `36` imported modules in `BitLock.lean` (`40` `.lean` files under `proofs/BitLock/` excluding `AxiomAudit.lean`), `Init`-only, `0` `sorryAx`:
+- **Lean 4.35.0 Formal Suite (`proofs/README.md`):** `846` audited theorems (`826` `{propext, Classical.choice, Quot.sound}` + `20` zero-axiom) across `37` imported modules in `BitLock.lean` (`41` `.lean` files under `proofs/BitLock/` excluding `AxiomAudit.lean`), `Init`-only, `0` `sorryAx`:
   - `rdna4_sticky_acc_i32_no_overflow_and_single_final_rne_exact`: `proofs/BitLock/Rdna4VdotAndFloatTrees.lean:8617`
   - `noncontracted_pairwise_tree_schedule_deterministic_exact`: `proofs/BitLock/Rdna4VdotAndFloatTrees.lean:1120`
   - `sticky_i64_dtype_matched_rne_exact`: `proofs/BitLock/DirectMatrixCoreAndSuperacc.lean:1443`

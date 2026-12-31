@@ -301,14 +301,29 @@ pub fn parse_threads_spec(raw: &str) -> Result<Option<usize>, String> {
     Ok(Some(count))
 }
 
-/// Resolve an optional explicit worker-thread override from `BITLOCK_THREADS`.
+/// Resolve an optional explicit worker-thread override from environment variables in priority order:
+/// `BITLOCK_THREADS` -> `BITLOCK_MAX_CPU_THREADS` -> `RAYON_NUM_THREADS`.
 ///
-/// Used by: `MemBudget::resolve_with_threads`.
+/// Setting a higher-priority variable to `"auto"` stops the search and returns `Ok(None)`.
+///
+/// Used by: `MemBudget::resolve_with_threads`, `crate::common::host_resources::detect_target_cpu_threads`,
+/// and `crate::cli::args::CommonFlags`.
 /// Calls: `std::env::var`, `parse_threads_spec`.
 pub fn resolve_threads_override_from_env() -> Result<Option<usize>, String> {
-    if let Ok(val) = std::env::var("BITLOCK_THREADS") {
-        if let Some(count) = parse_threads_spec(&val)? {
-            return Ok(Some(count));
+    for env_key in [
+        "BITLOCK_THREADS",
+        "BITLOCK_MAX_CPU_THREADS",
+        "RAYON_NUM_THREADS",
+    ] {
+        if let Ok(raw_value) = std::env::var(env_key) {
+            let trimmed = raw_value.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if env_key == "RAYON_NUM_THREADS" && trimmed == "0" {
+                return Ok(None);
+            }
+            return parse_threads_spec(trimmed).map_err(|err| format!("{}: {}", env_key, err));
         }
     }
     Ok(None)
@@ -343,31 +358,92 @@ pub fn compute_worker_thread_budget(
 
 /// Resolve the effective user memory-ceiling specification string from `--max-memory` / `--mem-max`
 /// command-line arguments, falling back in priority order to `BITLOCK_MAX_MEMORY`,
-/// `BITLOCK_MEM_MAX`, or `"auto"`.
+/// `BITLOCK_MEM_MAX`, `BITLOCK_MAX_RAM_BYTES`, or `"auto"`.
 ///
-/// Used by: `MemBudget::resolve_with_threads`.
+/// Setting a higher-priority environment variable explicitly to `"auto"` stops the search and
+/// returns `"auto"` without falling back to lower-priority variables.
+///
+/// Used by: `MemBudget::resolve_with_threads`, `resolve_explicit_ram_limit_bytes`, and `crate::cli::args::CommonFlags`.
 /// Calls: `std::env::var`.
 pub fn resolve_max_memory_spec(cli_spec: &str) -> String {
     let trimmed = cli_spec.trim();
     if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
         return trimmed.to_string();
     }
-    for key in ["BITLOCK_MAX_MEMORY", "BITLOCK_MEM_MAX"] {
-        if let Ok(val) = std::env::var(key) {
-            let env_trimmed = val.trim();
-            if !env_trimmed.is_empty() && !env_trimmed.eq_ignore_ascii_case("auto") {
-                return env_trimmed.to_string();
+    for env_key in [
+        "BITLOCK_MAX_MEMORY",
+        "BITLOCK_MEM_MAX",
+        "BITLOCK_MAX_RAM_BYTES",
+    ] {
+        if let Ok(raw_value) = std::env::var(env_key) {
+            let env_trimmed = raw_value.trim();
+            if env_trimmed.is_empty() {
+                continue;
             }
+            if env_trimmed.eq_ignore_ascii_case("auto") {
+                return "auto".to_string();
+            }
+            return env_trimmed.to_string();
         }
     }
     "auto".to_string()
+}
+
+/// Compute exact `floor(3 * total_bytes / 4)` in pure `u64` (`0` overflow up to `u64::MAX`, `0` floats).
+///
+/// Used by: `clamp_explicit_ram_bytes_with_cgroup` and `MemBudget::resolve_with_threads`.
+/// Calls: None.
+#[inline]
+pub fn compute_seventy_five_percent_u64(total_bytes: u64) -> u64 {
+    let quotient = total_bytes / 4;
+    let remainder = total_bytes % 4;
+    quotient.saturating_mul(3).saturating_add((remainder * 3) / 4)
+}
+
+/// Clamp an explicit non-zero RAM limit to `[8 MiB, 75% of cgroup memory.max]` using exact `u64` math.
+///
+/// Used by: `resolve_explicit_ram_limit_bytes`, `MemBudget::resolve_with_threads`, and unit tests.
+/// Calls: `compute_seventy_five_percent_u64`.
+#[inline]
+fn clamp_explicit_ram_bytes_with_cgroup(
+    requested_bytes: u64,
+    cgroup_max_bytes: Option<u64>,
+) -> u64 {
+    const MIN_EXPLICIT_RAM_BYTES: u64 = 8 * 1024 * 1024;
+    let mut limit_bytes = requested_bytes.max(MIN_EXPLICIT_RAM_BYTES);
+    if let Some(cgroup_limit) = cgroup_max_bytes {
+        let cgroup_cap = compute_seventy_five_percent_u64(cgroup_limit).max(MIN_EXPLICIT_RAM_BYTES);
+        limit_bytes = limit_bytes.min(cgroup_cap);
+    }
+    limit_bytes
+}
+
+/// Return the explicit user RAM ceiling in bytes when `BITLOCK_MAX_MEMORY`,
+/// `BITLOCK_MEM_MAX`, or `BITLOCK_MAX_RAM_BYTES` is set to a non-zero finite size (clamped to `75%`
+/// of any active Linux `cgroup v2` `memory.max`), or `None` when `"auto"` or `"0"`.
+///
+/// Used by: `crate::common::host_resources::detect_target_ram_budget_bytes` and
+/// `crate::next_gen_runtime::qwen4_hybrid_moe::vram_and_ram_loader`.
+/// Calls: `resolve_max_memory_spec`, `parse_size_spec`, `detect_cgroup_memory_max_bytes`,
+/// `clamp_explicit_ram_bytes_with_cgroup`.
+pub fn resolve_explicit_ram_limit_bytes() -> Option<u64> {
+    let spec = resolve_max_memory_spec("auto");
+    let parsed_bytes = parse_size_spec(&spec).ok().flatten()?;
+    if parsed_bytes == 0 {
+        return None;
+    }
+    Some(clamp_explicit_ram_bytes_with_cgroup(
+        parsed_bytes,
+        detect_cgroup_memory_max_bytes(),
+    ))
 }
 
 /// Adaptive host RAM and CPU worker-thread budget (`--max-memory <SIZE|auto>`, `--threads <N|auto>`)
 /// honoring native OS live available RAM and Linux `cgroup v2` `memory.max` limits so offline tasks
 /// utilize up to `80%` of CPU threads while staying strictly inside the allotted RAM ceiling.
 ///
-/// Used by: `crate::common::memory_budget` unit tests and future memory-bounded CLI/codec tasks.
+/// Used by: `crate::cli::{commands_quantize, commands_verify_inspect}`,
+/// `crate::next_gen_codec::verify_lossless`, and unit tests.
 /// Calls: `detect_mem_available_bytes`, `detect_cgroup_memory_max_bytes`, `parse_size_spec`,
 /// `compute_worker_thread_budget`, `rayon::ThreadPoolBuilder`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,19 +503,13 @@ impl MemBudget {
                 cap = cap.min((avail.saturating_mul(45) / 100).max(16 * 1024 * 1024));
             }
             if let Some(cg) = cg_max {
-                cap = cap.min((cg.saturating_mul(3) / 4).max(16 * 1024 * 1024));
+                cap = cap.min(compute_seventy_five_percent_u64(cg).max(16 * 1024 * 1024));
             }
             cap
         };
         let limit_bytes = match parsed {
-            None => auto_cap,
-            Some(requested) => {
-                let mut cap = requested.max(8 * 1024 * 1024);
-                if let Some(cg) = cg_max {
-                    cap = cap.min((cg.saturating_mul(3) / 4).max(8 * 1024 * 1024));
-                }
-                cap
-            }
+            None | Some(0) => auto_cap,
+            Some(requested) => clamp_explicit_ram_bytes_with_cgroup(requested, cg_max),
         };
 
         let effective_ram_budget_bytes = match mem_avail {
@@ -486,33 +556,24 @@ impl MemBudget {
     }
 
     /// Execute closure `f` inside a scoped `rayon::ThreadPool` sized to `self.resolved_threads`
-    /// without mutating or lazily initializing Rayon's global thread pool.
+    /// (even when `self.resolved_threads <= 1`) so inner `par_iter()` calls never leak onto
+    /// Rayon's global thread pool.
     ///
-    /// Used by: `memory_budget::tests` and memory-bounded parallel workers.
+    /// Used by: `memory_budget::tests`, `crate::cli::{commands_quantize, commands_verify_inspect}`,
+    /// and `crate::next_gen_codec::verify_lossless`.
     /// Calls: `rayon::ThreadPoolBuilder::build`, `rayon::ThreadPool::install`.
     pub fn install_in_pool<R: Send, F: FnOnce() -> R + Send>(&self, f: F) -> Result<R, String> {
         const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
-        if self.resolved_threads <= 1 {
-            if rayon::current_thread_index().is_some() {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(1)
-                    .stack_size(WORKER_STACK_BYTES)
-                    .thread_name(|idx| format!("bitlock-worker-{}", idx))
-                    .build()
-                    .map_err(|err| format!("failed building 1-thread rayon pool: {}", err))?;
-                return Ok(pool.install(f));
-            }
-            return Ok(f());
-        }
+        let num_threads = self.resolved_threads.max(1);
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(self.resolved_threads)
+            .num_threads(num_threads)
             .stack_size(WORKER_STACK_BYTES)
             .thread_name(|idx| format!("bitlock-worker-{}", idx))
             .build()
             .map_err(|err| {
                 format!(
                     "failed building {}-thread scoped rayon pool: {}",
-                    self.resolved_threads, err
+                    num_threads, err
                 )
             })?;
         Ok(pool.install(f))
@@ -699,9 +760,14 @@ mod tests {
         assert!(parse_threads_spec("abc").is_err());
 
         let budget_one = MemBudget::resolve_with_threads("512M", Some(1)).unwrap();
+        assert_eq!(budget_one.spec, "512M");
         assert_eq!(budget_one.resolved_threads, 1);
         let in_par_one = budget_one.install_in_pool(in_scoped_parallel_pool).unwrap();
         assert!(!in_par_one);
+        assert_eq!(
+            budget_one.install_in_pool(|| rayon::current_num_threads()),
+            Ok(1)
+        );
 
         let budget_two = MemBudget::resolve_with_threads("512M", Some(2)).unwrap();
         assert_eq!(budget_two.resolved_threads, 2);
@@ -710,5 +776,26 @@ mod tests {
             .unwrap();
         assert!(in_par_two);
         assert_eq!(num_threads_two, 2);
+
+        // Exact 75% pure-u64 math (zero overflow even at u64::MAX) and cgroup clamping:
+        assert_eq!(compute_seventy_five_percent_u64(0), 0);
+        assert_eq!(compute_seventy_five_percent_u64(100), 75);
+        assert_eq!(
+            compute_seventy_five_percent_u64(u64::MAX),
+            ((u64::MAX as u128 * 3) / 4) as u64
+        );
+        assert_eq!(
+            clamp_explicit_ram_bytes_with_cgroup(64 * 1024 * 1024 * 1024, Some(4 * 1024 * 1024 * 1024)),
+            3 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            clamp_explicit_ram_bytes_with_cgroup(1024, None),
+            8 * 1024 * 1024
+        );
+        // "0" resolves identically to "auto" (auto_cap) instead of clamping to 8 MiB:
+        let budget_zero = MemBudget::resolve_with_threads("0", Some(1)).unwrap();
+        let budget_auto = MemBudget::resolve_with_threads("auto", Some(1)).unwrap();
+        assert_eq!(budget_zero.limit_bytes, budget_auto.limit_bytes);
+        assert!(MemBudget::resolve_with_threads("not-a-size", Some(1)).is_err());
     }
 }

@@ -10,7 +10,7 @@
 //! - Sibling-group `column_shift_u32` (`{Gate, Up}` 2-way, `{Q, K, V}` 3-way, standalone A/B)
 //! - Canonical tied-embedding deduplication (`embed_tokens`, `language_model.lm_head`, `proj_out`)
 //! - `16`-sub-block `lm_head` `funnel_norms_u32` (`20 B/row`) & `8+2` `PLANE_A_IS_8BIT`
-//! - Mandatory `PosRat10fs` + `256 B`-aligned byte-shrink Passthrough gate (`Rule #1`)
+//! - Mandatory `PositiveRationalTenFemtoseconds` + `256 B`-aligned byte-shrink Passthrough gate (`Rule #1`)
 //!
 //! 100% pure integer (`0` hardware float math).
 //!
@@ -71,9 +71,10 @@ pub fn quantize_loaded_safetensors_to_parts(
     let mut fused_moe_slabs = 0usize;
     let mut conv_lowered_count = 0usize;
 
-    let use_subtractive_seven_octave =
-        cfg.speculative_mode == SpeculativeMode::SubtractiveSevenOctave
-            || subtractive_seven_octave_env_enabled();
+    let use_subtractive_seven_octave = matches!(
+        cfg.speculative_mode,
+        SpeculativeMode::SubtractiveSevenOctave | SpeculativeMode::Int8SplitDraft
+    ) || subtractive_seven_octave_env_enabled();
     let use_p50_p92_copermute = use_subtractive_seven_octave;
 
     // -----------------------------------------------------------------------
@@ -188,7 +189,9 @@ pub fn quantize_loaded_safetensors_to_parts(
         FormatId::Bf16SubtractiveSevenOctave
     } else {
         match cfg.speculative_mode {
-            SpeculativeMode::SubtractiveSevenOctave => FormatId::Bf16SubtractiveSevenOctave,
+            SpeculativeMode::SubtractiveSevenOctave | SpeculativeMode::Int8SplitDraft => {
+                FormatId::Bf16SubtractiveSevenOctave
+            }
             SpeculativeMode::SubtractiveFourOctave => FormatId::Fp16SubtractiveFourOctave,
             SpeculativeMode::SevenOctaveSplitDraftFp32 => FormatId::Fp32SevenOctaveSplitDraft,
         }

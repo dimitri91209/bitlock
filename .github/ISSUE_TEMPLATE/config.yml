@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Installation & Quickstart Guide
+    url: https://github.com/dimitri91209/bitlock/blob/main/INSTALL.md
+    about: Step-by-step build, Vulkan setup, and GPU compute-unit lookup.
+  - name: Canonical Benchmarks & Community Runner Docs
+    url: https://github.com/dimitri91209/bitlock/blob/main/docs/BENCHMARKS.md#6-community-benchmarks-zero-dependency-any-vulkan-13-gpu
+    about: Verified RDNA 4 results and 1-command zero-dependency benchmark flags.

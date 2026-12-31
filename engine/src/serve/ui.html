@@ -497,6 +497,10 @@
   }
   .field label span.hint { color: var(--text-3); font-size: 11px; font-family: var(--mono); }
   .field-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+  .quant-top-grid .field-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  @media (max-width: 760px) {
+    .quant-top-grid .field-row { grid-template-columns: minmax(0, 1fr); }
+  }
 
   /* Modern flat inputs — zero glaring OS number spinners */
   .d-input, .d-select, .d-textarea {
@@ -733,7 +737,7 @@
   }
   @media (max-width: 760px) { .quant-top-grid { grid-template-columns: minmax(0, 1fr); } }
   .quant-groups {
-    display: grid; grid-template-columns: minmax(160px, 0.72fr) minmax(280px, 1.48fr) minmax(185px, 0.85fr); gap: 20px;
+    display: grid; grid-template-columns: minmax(280px, 1.48fr) minmax(185px, 0.85fr); gap: 20px;
   }
   @media (max-width: 760px) { .quant-groups { grid-template-columns: minmax(0, 1fr); } }
   .q-group { display: flex; flex-direction: column; gap: 6px; }
@@ -744,33 +748,8 @@
     margin: 0; font-size: 11px; font-weight: 600;
     letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-3);
   }
-  .q-warn {
-    display: inline-flex; align-items: center; justify-content: center;
-    padding: 1px; border-radius: 3px; cursor: help; flex: 0 0 auto;
-    line-height: 0; background: transparent; border: 0;
-  }
-  .q-warn:focus-visible { outline: 1px solid #facc15; outline-offset: 2px; }
-  .q-warn-tip {
-    position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 40;
-    width: 310px; max-width: calc(100vw - 36px);
-    padding: 8px 10px; border-radius: 8px;
-    background: var(--surface-2); border: 1px solid rgba(250, 204, 21, 0.65);
-    box-shadow: var(--shadow);
-    color: var(--text); font-size: 11.5px; font-weight: 400; line-height: 1.45;
-    opacity: 0; visibility: hidden; pointer-events: none;
-    transition: opacity 0.12s ease, visibility 0.12s ease;
-  }
-  @media (max-width: 760px) {
-    .q-warn-tip { bottom: auto; top: calc(100% + 6px); }
-  }
   .q-subnote {
     font-size: 11px; color: var(--text-3); line-height: 1.35; margin: -2px 0 4px;
-  }
-  body.oled-black .q-warn-tip { background: #080808; }
-  .q-warn:hover + .q-warn-tip,
-  .q-warn:focus-visible + .q-warn-tip,
-  .q-warn-tip:hover {
-    opacity: 1; visibility: visible; pointer-events: auto;
   }
   .q-opt {
     display: flex; align-items: center; gap: 9px; padding: 6px 8px;
@@ -1372,6 +1351,10 @@
             <label for="quantMaxMem">Max memory</label>
             <input id="quantMaxMem" class="d-input" type="text" value="auto" placeholder="auto or 32G">
           </div>
+          <div class="field">
+            <label for="quantThreads">Threads</label>
+            <input id="quantThreads" class="d-input" type="text" value="auto" placeholder="auto or 8">
+          </div>
         </div>
       </div>
 
@@ -1387,12 +1370,9 @@
 
       <div class="q-explainers">
         <div>
-          <h4>How Output Data Types Affect Your Model</h4>
+          <h4>How Automatic Lossless Quantization Works</h4>
           <ul>
-            <li><strong>All enabled formats stay 100% lossless &amp; bit-exact:</strong> weights round-trip identically and never degrade quality.</li>
-            <li><strong>Unchecking a dtype blocks emitting planes in that format.</strong> BitLock falls back to the next smallest allowed encoding, or keeps affected tensors verbatim as <code>Passthrough</code> (larger file and/or slower decode).</li>
-            <li><strong>INT4</strong> toggles both <strong>SPARSE-INT4</strong> (2-of-4 structured) and <strong>DENSE-INT4</strong> together. Uncheck only the sub-tier you want to exclude.</li>
-            <li><strong>FP4 / NVFP4</strong> is unchecked by default on GPUs without native FP4 tensor cores (e.g. RDNA 4 / Vulkan) to avoid slow software emulation.</li>
+            <li><strong>Automatic 100% lossless &amp; bit-exact selection:</strong> BitLock v0.6.0 automatically selects the best lossless codec for each tensor or keeps it verbatim as <code>Passthrough</code> when compression cannot shrink bytes and beat native latency — no manual dtype toggles are needed.</li>
             <li><strong>Codec format recommendation</strong> (<span class="q-rec">Rec</span> badge) is loaded dynamically from verified 0-flip entries in <code>benchmarks/canonical_benchmark_results.json</code>.</li>
           </ul>
         </div>
@@ -3892,8 +3872,6 @@
     lastModelId: "",
     lastSourceDir: "",
     outputDirDirty: false,
-    dtypeOverrides: {},
-    rooflinePassthrough: null,
   };
 
   function setQuantSourceDirDisplay(dirPath, displayLabel) {
@@ -4190,10 +4168,6 @@
           $("quantOutputDir").value = suggestQuantOutputDir(chosen.path);
           quantState.outputDirDirty = false;
         }
-        if (!sameModel) {
-          quantState.dtypeOverrides = {};
-          quantState.rooflinePassthrough = null;
-        }
         quantState.lastModelId = mSel.value;
         quantState.lastSourceDir = sourceDir || "";
       }
@@ -4215,26 +4189,6 @@
         const h = document.createElement("h3");
         h.textContent = grp.title;
         hdr.appendChild(h);
-        if (grp.id === "dtypes") {
-          const warnMsg = "Advanced testing option only. Changing defaults does not alter runtime decode math and may slow inference or increase file size.";
-          const warnBtn = document.createElement("span");
-          warnBtn.className = "q-warn";
-          warnBtn.tabIndex = 0;
-          warnBtn.setAttribute("role", "img");
-          warnBtn.setAttribute("aria-label", warnMsg);
-          warnBtn.innerHTML =
-            '<svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">' +
-            '<path d="M12 2.5 1.8 20.5h20.4L12 2.5Z" fill="#facc15" stroke="#eab308" stroke-width="1" stroke-linejoin="round"/>' +
-            '<line x1="12" y1="9" x2="12" y2="14.5" stroke="#111113" stroke-width="2.2" stroke-linecap="round"/>' +
-            '<circle cx="12" cy="17.8" r="1.2" fill="#111113"/>' +
-            '</svg>';
-          const tip = document.createElement("div");
-          tip.className = "q-warn-tip";
-          tip.setAttribute("role", "tooltip");
-          tip.textContent = warnMsg;
-          hdr.appendChild(warnBtn);
-          hdr.appendChild(tip);
-        }
         sec.appendChild(hdr);
         if (grp.id === "formats") {
           const sub = document.createElement("div");
@@ -4252,48 +4206,14 @@
           const cb = document.createElement("input");
           cb.type = "checkbox";
           cb.setAttribute("data-quant-id", opt.id);
-          if (opt.flag_name) cb.setAttribute("data-flag-name", opt.flag_name);
           if (opt.format_id != null) cb.setAttribute("data-format-id", String(opt.format_id));
-          let initialChecked = !!(opt.applicable && opt.default_checked);
-          if (preserveEdits && isInteractive) {
-            if (opt.flag_name && Object.prototype.hasOwnProperty.call(quantState.dtypeOverrides, opt.flag_name)) {
-              initialChecked = !!quantState.dtypeOverrides[opt.flag_name];
-            } else if (opt.id === "mode:roofline_passthrough" && quantState.rooflinePassthrough !== null) {
-              initialChecked = !!quantState.rooflinePassthrough;
-            }
-          }
-          cb.checked = initialChecked;
+          cb.checked = !!(opt.applicable && opt.default_checked);
           cb.disabled = !isInteractive;
           const box = document.createElement("span");
           box.className = "q-check";
           box.innerHTML = cb.checked ? CHECK_SVG : "";
           cb.onchange = () => {
             syncCheckboxVisual(cb);
-            if (opt.flag_name) {
-              quantState.dtypeOverrides[opt.flag_name] = cb.checked;
-              // Keep INT4 parent toggle synchronized with SPARSE-INT4 and DENSE-INT4 sub-tiers.
-              if (opt.flag_name === "int4") {
-                ["sparse-int4", "dense-int4"].forEach((subFlag) => {
-                  const subCb = host.querySelector('input[data-flag-name="' + subFlag + '"]');
-                  if (subCb && !subCb.disabled) {
-                    subCb.checked = cb.checked;
-                    quantState.dtypeOverrides[subFlag] = cb.checked;
-                    syncCheckboxVisual(subCb);
-                  }
-                });
-              } else if (opt.flag_name === "sparse-int4" || opt.flag_name === "dense-int4") {
-                const parentCb = host.querySelector('input[data-flag-name="int4"]');
-                const sCb = host.querySelector('input[data-flag-name="sparse-int4"]');
-                const dCb = host.querySelector('input[data-flag-name="dense-int4"]');
-                if (parentCb && !parentCb.disabled && sCb && dCb) {
-                  parentCb.checked = !!(sCb.checked || dCb.checked);
-                  quantState.dtypeOverrides["int4"] = parentCb.checked;
-                  syncCheckboxVisual(parentCb);
-                }
-              }
-            } else if (opt.id === "mode:roofline_passthrough") {
-              quantState.rooflinePassthrough = cb.checked;
-            }
           };
           const txt = document.createElement("span");
           txt.className = "q-lbl";
@@ -4397,22 +4317,11 @@
       errEl.style.display = "block";
       return;
     }
-    const disabledDtypes = [];
-    const enabledDtypes = [];
     const formatIds = [];
-    let rooflinePassthrough = false;
     document.querySelectorAll("#quantGroups input[type=checkbox]").forEach((cb) => {
-      const id = cb.getAttribute("data-quant-id") || "";
-      const flag = cb.getAttribute("data-flag-name");
       const fid = cb.getAttribute("data-format-id");
-      if (flag) {
-        if (cb.disabled) return;
-        if (cb.checked) enabledDtypes.push(flag);
-        else disabledDtypes.push(flag);
-      } else if (fid != null && !cb.disabled && cb.checked) {
+      if (fid != null && !cb.disabled && cb.checked) {
         formatIds.push(parseInt(fid, 10));
-      } else if (id === "mode:roofline_passthrough" && cb.checked) {
-        rooflinePassthrough = true;
       }
     });
     try {
@@ -4424,9 +4333,7 @@
           output: outputPath,
           format: $("quantFormatSelect").value,
           max_memory: $("quantMaxMem").value.trim() || "auto",
-          roofline_passthrough: rooflinePassthrough,
-          disabled_dtypes: disabledDtypes,
-          enabled_dtypes: enabledDtypes,
+          threads: $("quantThreads").value.trim() || "auto",
           format_ids: formatIds,
         }),
       });

@@ -3,17 +3,16 @@
 //! Web UI quantization catalog, benchmark recommendation payload builder, and background
 //! `bitlock quantize-model` subprocess manager.
 //!
-//! Ordered chronologically: dtype/format UI metadata helpers (`dtype_flag_tooltip`, `format_id_meta`) ->
+//! Ordered chronologically: format UI metadata helper (`format_id_meta`) ->
 //! quantization options snapshot (`build_quant_options_snapshot`) -> background job lifecycle
 //! (`QuantizeJobManager::{new, snapshot, start, cancel}`).
 //!
 //! Used by: `crate::cli::serve::engine::BitLockServeEngine`.
 //! Calls: `crate::cli::serve::preferences_and_vram::format_short_drive_dir`,
-//! `crate::common::{disable_flags, hardware_specs}`, `crate::next_gen_codec::{binary_format, safetensors_io}`,
+//! `crate::common::{hardware_specs, memory_budget}`, `crate::next_gen_codec::{binary_format, safetensors_io}`,
 //! `crate::serve::model_metadata`, and `std::process::Command`.
 
 use super::preferences_and_vram::format_short_drive_dir;
-use crate::common::disable_flags::CANONICAL_DTYPE_FLAG_BITS;
 use crate::common::hardware_specs::{arch_has_native_fp4_tensor_cores, detect_host_gpu_arch};
 use crate::next_gen_codec::binary_format::FormatId;
 use crate::next_gen_codec::safetensors_io::{
@@ -28,26 +27,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-
-/// Plain-English UI tooltip text for each canonical CLI dtype flag.
-///
-/// Used by: `build_quant_options_snapshot`.
-/// Calls: None.
-fn dtype_flag_tooltip(flag_name: &str) -> &'static str {
-    match flag_name {
-        "fp4" => "4-bit floating-point (NVFP4/E2M1/NF4). Disabled by default on architectures without native FP4 tensor cores (e.g. RDNA 4 / Vulkan).",
-        "int4" => "Combined toggle for all 4-bit integer tiers (both Sparse-INT4 and Dense-INT4).",
-        "sparse-int4" => "Structured 2-of-4 sparse 4-bit signed integer tiles for sparsity-capable matrix paths.",
-        "dense-int4" => "Dense/dual 4-bit integer tiles for compact lossless/exact-funnel weight storage.",
-        "fp8" => "8-bit floating-point (E4M3 / E5M2) output encodings.",
-        "int8" => "8-bit integer (I8 / U8) weight planes and dot-product tiles.",
-        "bf16" => "16-bit Brain Float (BF16) encodings and passthrough planes.",
-        "fp16" => "16-bit IEEE-754 Half Float (FP16) encodings and passthrough planes.",
-        "fp32" => "32-bit IEEE-754 Single Precision (FP32) encodings and passthrough planes.",
-        "f64" => "64-bit IEEE-754 Double Precision (FP64) encodings and passthrough planes.",
-        _ => "Registered output dtype flag from canonical disable_flags registry.",
-    }
-}
 
 /// Return `(label, tooltip, target_kind)` UI metadata for each registered next-gen `FormatId`.
 ///
@@ -67,12 +46,12 @@ fn format_id_meta(fmt: FormatId) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-/// Build the JSON payload describing available source models, canonical output dtype toggles,
-/// registered `FormatId` codecs, and verified benchmark recommendations for the browser UI.
+/// Build the JSON payload describing available source models, registered `FormatId` codecs,
+/// and verified benchmark recommendations for the browser UI.
 ///
 /// Used by: `crate::cli::serve::engine::BitLockServeEngine::quant_options_snapshot`.
 /// Calls: `load_canonical_benchmark_recommendations`, `ModelMetadata::scan_models`,
-/// `detect_host_gpu_arch`, `dtype_flag_tooltip`, `format_id_meta`.
+/// `detect_host_gpu_arch`, `format_id_meta`.
 pub(super) fn build_quant_options_snapshot(
     catalog: &[ModelMetadata],
     model_id: Option<&str>,
@@ -126,51 +105,6 @@ pub(super) fn build_quant_options_snapshot(
         .unwrap_or(false);
     let host_arch = detect_host_gpu_arch();
     let has_native_fp4 = arch_has_native_fp4_tensor_cores(host_arch.as_deref());
-
-    // Dynamically build output dtype options straight from CANONICAL_DTYPE_FLAG_BITS.
-    let mut dtype_options: Vec<Value> = Vec::new();
-    for &(name, _bit) in CANONICAL_DTYPE_FLAG_BITS.iter() {
-        let (applicable, reason, default_checked) = if selected_meta.is_none() {
-            (true, String::new(), name != "fp4" || has_native_fp4)
-        } else {
-            match name {
-                "fp4" => (
-                    true,
-                    if has_native_fp4 {
-                        String::new()
-                    } else {
-                        "Off by default on this GPU arch (no native FP4 tensor cores); check to force --fp4=true.".to_string()
-                    },
-                    has_native_fp4,
-                ),
-                "fp16" if src_pure_bf16 => (
-                    false,
-                    "Source checkpoint is pure BF16; FP16 output planes do not apply.".to_string(),
-                    false,
-                ),
-                "fp32" if src_pure_bf16 => (
-                    false,
-                    "Source checkpoint is pure BF16; FP32 weight codec does not apply.".to_string(),
-                    false,
-                ),
-                "f64" if src_pure_bf16 => (
-                    false,
-                    "Source checkpoint is pure BF16; FP64 output does not apply.".to_string(),
-                    false,
-                ),
-                _ => (true, String::new(), true),
-            }
-        };
-        dtype_options.push(json!({
-            "id": format!("dtype:{}", name),
-            "flag_name": name,
-            "label": name.to_uppercase(),
-            "tooltip": dtype_flag_tooltip(name),
-            "applicable": applicable,
-            "reason": reason,
-            "default_checked": default_checked,
-        }));
-    }
 
     // Dynamically enumerate all registered FormatIds (`0..=64`).
     // Discriminants are sparse (`1, 3, 4, 5, 6, 8` retired), so skip gaps instead of breaking.
@@ -323,16 +257,9 @@ pub(super) fn build_quant_options_snapshot(
             "label": "Lossless u32 (canonical)",
             "tooltip": "Bit-exact lossless u32 encoding with native IEEE-754 NaN/Inf handling across all dtypes.",
             "applicable": true,
-            "reason": "",
+            "selectable": false,
+            "reason": "Canonical lossless u32 is always enabled in BitLock v0.6.0.",
             "default_checked": true,
-        }),
-        json!({
-            "id": "mode:roofline_passthrough",
-            "label": "Roofline passthrough gate",
-            "tooltip": "Keeps tensors verbatim as Passthrough when compression cannot shrink bytes and beat native latency.",
-            "applicable": true,
-            "reason": "",
-            "default_checked": false,
         }),
     ];
 
@@ -407,9 +334,8 @@ pub(super) fn build_quant_options_snapshot(
         })),
         "recommended_formats": recommended_formats,
         "groups": [
-            { "id": "dtypes", "title": "Output Data Types", "options": dtype_options },
             { "id": "formats", "title": "Codec Formats", "options": format_options },
-            { "id": "modes", "title": "Quantization Modes", "options": mode_options },
+            { "id": "modes", "title": "Quantization Mode", "options": mode_options },
         ],
     })
 }
@@ -527,31 +453,21 @@ impl QuantizeJobManager {
             args.push("--max-memory".to_string());
             args.push(mem.trim().to_string());
         }
-        if req.get("roofline_passthrough").and_then(Value::as_bool) == Some(true) {
-            args.push("--roofline-passthrough".to_string());
-        }
-        if let Some(disabled) = req.get("disabled_dtypes").and_then(Value::as_array) {
-            let names: Vec<String> = disabled
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !names.is_empty() {
-                args.push("--disable-dtypes".to_string());
-                args.push(names.join(","));
-            }
-        }
-        if let Some(enabled) = req.get("enabled_dtypes").and_then(Value::as_array) {
-            let names: Vec<String> = enabled
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !names.is_empty() {
-                args.push("--enable-dtypes".to_string());
-                args.push(names.join(","));
+        if let Some(threads_val) = req.get("threads") {
+            let raw_threads = match threads_val {
+                Value::Null => String::new(),
+                Value::String(text) => text.trim().to_string(),
+                Value::Number(count) => count.to_string(),
+                _ => {
+                    return Err(
+                        "invalid 'threads' value (expected positive integer or 'auto')".to_string(),
+                    );
+                }
+            };
+            if !raw_threads.is_empty() && !raw_threads.eq_ignore_ascii_case("auto") {
+                crate::common::memory_budget::parse_threads_spec(&raw_threads)?;
+                args.push("--threads".to_string());
+                args.push(raw_threads);
             }
         }
 

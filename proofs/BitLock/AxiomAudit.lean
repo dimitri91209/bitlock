@@ -5,10 +5,10 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 /-
   BitLock.AxiomAudit
   =============================
-  Comprehensive `#print axioms` audit over all `825` unique audited theorems
-  (`806` strictly subset of `{propext, Classical.choice, Quot.sound}` + `19` zero-axiom)
-  across all `36` directly imported `BitLock` proof modules (plus `4` `Rdna4*` submodules
-  imported transitively by `Rdna4RuntimeAndSubformats`, totaling `41` `.lean` files in
+  Comprehensive `#print axioms` audit over all `846` unique audited theorems
+  (`826` strictly subset of `{propext, Classical.choice, Quot.sound}` + `20` zero-axiom)
+  across all `37` directly imported `BitLock` proof modules (plus `4` `Rdna4*` submodules
+  imported transitively by `Rdna4RuntimeAndSubformats`, totaling `42` `.lean` files in
   `proofs/BitLock/` including `AxiomAudit`), certifying `0` `sorryAx`, `0` custom `axiom`
   declarations, `0` compiler-trusted tactics, and `0` kernel-bypass options.
 
@@ -24,6 +24,8 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
     - `BitLock.EntropyAndAmortization`
     - `BitLock.ExactFunnelAndDirectLayout`
     - `BitLock.Hadamard64AndResidualPeeling`
+    - `BitLock.NextGenInt8SplitDraftSpec`
+    - `BitLock.NextGenExactKulischFallback`
     - `BitLock.ZeroDivergenceExpDeltaAndFunnel`
     - `BitLock.DirectMatrixCoreAndSuperacc`
     - `BitLock.Rdna4RuntimeAndSubformats`
@@ -31,6 +33,29 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
     - `BitLock.IntegerMantissaReductionAndZeroTies`
     - `BitLock.UniversalBf16DisjointTwoPlaneFormat`
     - `BitLock.UniversalVulkanRuntimeComplexity`
+    - `BitLock.Bf16TwoPlanePrefillAndMoeCoopMat`
+    - `BitLock.NextGenHardWalls`
+    - `BitLock.NextGenCenteredRadix128Karatsuba`
+    - `BitLock.NextGenBilinearGaugeAndModalCodecs`
+    - `BitLock.NextGenChainedPopcountAndBlockCauchySchwarz`
+    - `BitLock.NextGenLosslessOperational`
+    - `BitLock.NextGenBitNest1RKaratsuba`
+    - `BitLock.NextGenCrossRatioObstruction`
+    - `BitLock.NextGenSubtractiveRadix128`
+    - `BitLock.NextGenRank3CeilingAndCrtWall`
+    - `BitLock.NextGenSubtractiveSevenOctaveSpec`
+    - `BitLock.NextGenFp16SubtractiveFourOctaveSpec`
+    - `BitLock.NextGenFp32SevenOctaveSplitDraftSpec`
+    - `BitLock.NextGenGptqInt4SplitThreeBitCore`
+    - `BitLock.NextGenNvfp4E2M1Delta4ScalesSpec`
+    - `BitLock.NextGenFp8SevenOctaveSpec`
+    - `BitLock.Qwen4GdnSpec`
+    - `BitLock.Qwen4HcSpec`
+    - `BitLock.Qwen4PleSpec`
+    - `BitLock.Qwen4QsaSpec`
+    - `BitLock.Qwen4Nvfp4KvAndYarnSpec`
+    - `BitLock.UniversalStochasticSamplingSpec`
+    - `BitLock.Qwen4VisionPosEmbedQ30`
 -/
 
 import BitLock.DyadicOctaveBijection

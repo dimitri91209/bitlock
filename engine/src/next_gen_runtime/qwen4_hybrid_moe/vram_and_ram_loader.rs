@@ -524,6 +524,11 @@ impl Qwen4HybridMoeState {
             .saturating_sub(6u64 * 1024 * 1024 * 1024)
             .min(MAX_HOST_RAM_COMPLEMENT_BYTES)
             .max(target_ram);
+        let raw_ram_budget =
+            match crate::common::memory_budget::resolve_explicit_ram_limit_bytes() {
+                Some(explicit_ram_limit_bytes) => raw_ram_budget.min(explicit_ram_limit_bytes),
+                None => raw_ram_budget,
+            };
         let mut remaining_ram = clamp_resident_budget(
             raw_ram_budget,
             host_memory_snapshot.physical_available_bytes,
