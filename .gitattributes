@@ -1,0 +1,4 @@
+# Prevent Git for Windows (core.autocrlf=true) from rewriting LF -> CRLF inside
+# vendored Cargo crates (which breaks .cargo-checksum.json SHA-256 verification).
+engine/vendor/** -text
+*.spv binary
