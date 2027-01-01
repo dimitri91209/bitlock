@@ -67,12 +67,26 @@ jobs:
       - name: Build BitLock release binary (offline vendored crates)
         working-directory: engine
         shell: bash
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: cargo build --release --offline --bin bitlock
 
       - name: Verify compiled CLI version
         shell: bash
         run: |
           ./engine/target/release/${{ matrix.binary_name }} --version
+
+      - name: Verify Windows binary has no dynamic VCRUNTIME140.dll dependency
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python - <<'PY'
+          from pathlib import Path
+          data = Path("engine/target/release/bitlock.exe").read_bytes().lower()
+          for forbidden in (b"vcruntime140.dll", b"vcruntime140_1.dll", b"msvcp140.dll"):
+              assert forbidden not in data, f"Unexpected dynamic MSVC runtime dependency: {forbidden.decode()}"
+          print("Verified static CRT linkage: no dynamic VCRUNTIME140/MSVCP140 DLL imports.")
+          PY
 
       - name: Run community benchmark stdlib unit tests
         shell: bash
