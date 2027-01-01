@@ -92,6 +92,20 @@ pub struct LoadedNextGenWeight {
     pub paired_perm_group: Option<String>,
 }
 
+/// Load-time contiguous `[gate | up]` VRAM slab pairing identical-format dense `gate_proj` + `up_proj`
+/// tensors for fused `M2` (`GateUp + Pure-Integer 0-ULP SwiGLU`) with `0` extra SSBO bindings and
+/// `0` on-disk `.safetensors` changes (`Core Rule 1`, `Appendix B.2`).
+pub struct ContiguousGateUpSlab {
+    pub format_id: FormatId,
+    pub intermediate_rows: u32,
+    pub input_cols: u32,
+    pub buf1_combined: Arc<VulkanDeviceBuffer>,
+    pub up_buf1_u32_offset: u32,
+    pub buf2_combined: Option<Arc<VulkanDeviceBuffer>>,
+    pub up_buf2_u32_offset: u32,
+    pub column_shift_buf: Option<Arc<VulkanDeviceBuffer>>,
+}
+
 /// Complete VRAM-resident weight arena for a single model checkpoint.
 pub struct NextGenModelArena {
     pub is_nextgen_quantized: bool,
@@ -100,6 +114,8 @@ pub struct NextGenModelArena {
     pub vram_weight_bytes: u64,
     pub weights: HashMap<String, Arc<LoadedNextGenWeight>>,
     pub shared_column_shifts: HashMap<String, Arc<VulkanDeviceBuffer>>,
+    /// Load-time contiguous `[gate | up]` slabs keyed by dense decoder `layer_idx` (`Appendix B.2`).
+    pub contiguous_gate_up_slabs: HashMap<usize, Arc<ContiguousGateUpSlab>>,
     /// Optional load-time `MatrixBlockFibers` `lm_head` vocab-row permutation (`lm_head_fiber_perm_u32[V]`).
     pub lm_head_fiber_perm_buf: Option<Arc<VulkanDeviceBuffer>>,
     /// Host copy of `lm_head_fiber_perm_u32[V]` retained at load time so stochastic scratch and

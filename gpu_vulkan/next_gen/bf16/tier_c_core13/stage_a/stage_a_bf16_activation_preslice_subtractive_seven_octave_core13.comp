@@ -553,6 +553,7 @@ void main() {
     uint tile_group_deep_blk_mask      = 0u;
     uint tile_group_pair0_a1_mask      = 0u;
     uint tile_group_pair0_nonzero_mask = 0u;
+    uint tile_group_nonfinite_flag     = 0u;
 
     // -------------------------------------------------------------------------
     // Fast Path (`blk_count <= 2u`, covers 100% of 2D Format-10 G=1 and G=2 layers):
@@ -660,7 +661,8 @@ void main() {
                 uint block_deep_pair_mask = subgroupOr(deep_bit_lo | deep_bit_hi);
 
                 uint p0_bits = (((block_win_flags & ACT_FLAG_HAS_A1) != 0u) ? 1u : 0u)
-                             | (((block_win_flags & INTERNAL_FLAG_PAIR0_NONZERO) != 0u) ? 2u : 0u);
+                             | (((block_win_flags & INTERNAL_FLAG_PAIR0_NONZERO) != 0u) ? 2u : 0u)
+                             | (((block_win_flags & ACT_FLAG_HAS_COLD) != 0u) ? 4u : 0u);
                 if (blk_local == 0u) {
                     sg_b0_deep_mask   |= block_deep_pair_mask;
                     sg_b0_pair0_flags |= p0_bits;
@@ -752,6 +754,7 @@ void main() {
         tile_group_deep_blk_mask      = ((b0_deep_mask != 0u) ? 1u : 0u) | ((b1_deep_mask != 0u) ? 2u : 0u);
         tile_group_pair0_a1_mask      = (b0_p0_flags & 1u) | ((b1_p0_flags & 1u) << 1u);
         tile_group_pair0_nonzero_mask = ((b0_p0_flags >> 1u) & 1u) | (((b1_p0_flags >> 1u) & 1u) << 1u);
+        tile_group_nonfinite_flag     = ((((b0_p0_flags | b1_p0_flags) & 4u) != 0u) ? SUBTRACTIVE_ACT_META_FLAG_HAS_NONFINITE : 0u);
 
         if (tile_group_deep_pair_mask != 0u) {
             uint sg_kh0_a0     = subgroupOr(lane_kh0_a0_mask);
@@ -786,6 +789,9 @@ void main() {
                 uint merged_deep_meta = 0u;
                 [[dont_unroll]] for (uint sg_iter = 0u; sg_iter < num_sg; ++sg_iter) {
                     merged_deep_meta |= smem_sg_or[sg_iter * 12u + tid];
+                }
+                if (tid == 11u) {
+                    merged_deep_meta |= tile_group_nonfinite_flag;
                 }
                 nonfinite_indirect_meta.data[meta_base + SUBTRACTIVE_ACT_META_OFF_KH_DEEP_MASK_BASE_U32 + tid] =
                     merged_deep_meta;
@@ -998,6 +1004,7 @@ void main() {
         tile_group_deep_blk_mask      = ((b0_deep_mask != 0u) ? 1u : 0u) | ((b1_deep_mask != 0u) ? 2u : 0u);
         tile_group_pair0_a1_mask      = (b0_p0_flags & 1u) | ((b1_p0_flags & 1u) << 1u);
         tile_group_pair0_nonzero_mask = ((b0_p0_flags >> 1u) & 1u) | (((b1_p0_flags >> 1u) & 1u) << 1u);
+        tile_group_nonfinite_flag     = ((((b0_p0_flags | b1_p0_flags) & 4u) != 0u) ? SUBTRACTIVE_ACT_META_FLAG_HAS_NONFINITE : 0u);
 
         // Rare deep-activation path (`tile_group_deep_pair_mask != 0`): reduce exact per-half-block
         // `(A_{2p}, A_{2p+1}, tok_mask16)` deep gating words `[+20..+31]` across all `SG in {8, 16, 32, 64}`,
@@ -1036,6 +1043,9 @@ void main() {
                 uint merged_deep_meta = 0u;
                 [[dont_unroll]] for (uint sg_iter = 0u; sg_iter < num_sg; ++sg_iter) {
                     merged_deep_meta |= smem_sg_or[sg_iter * 12u + tid];
+                }
+                if (tid == 11u) {
+                    merged_deep_meta |= tile_group_nonfinite_flag;
                 }
                 nonfinite_indirect_meta.data[meta_base + SUBTRACTIVE_ACT_META_OFF_KH_DEEP_MASK_BASE_U32 + tid] =
                     merged_deep_meta;
@@ -1160,7 +1170,8 @@ void main() {
 
                     worker_blk_deep_mask   |= block_deep_pair_mask;
                     worker_blk_pair0_flags |= (((block_win_flags & ACT_FLAG_HAS_A1) != 0u) ? 1u : 0u)
-                                            | (((block_win_flags & INTERNAL_FLAG_PAIR0_NONZERO) != 0u) ? 2u : 0u);
+                                            | (((block_win_flags & INTERNAL_FLAG_PAIR0_NONZERO) != 0u) ? 2u : 0u)
+                                            | (((block_win_flags & ACT_FLAG_HAS_COLD) != 0u) ? 4u : 0u);
 
                     finalize_tok_blk_btiles_direct(
                         blk, tok_base, tok_in_tile, token_tile_idx, num_token_tiles,
@@ -1198,6 +1209,9 @@ void main() {
             if ((tile_blk_p0_flags & 2u) != 0u && blk_local < 32u) {
                 tile_group_pair0_nonzero_mask |= (1u << blk_local);
             }
+            if ((tile_blk_p0_flags & 4u) != 0u) {
+                tile_group_nonfinite_flag = SUBTRACTIVE_ACT_META_FLAG_HAS_NONFINITE;
+            }
 
             if (tile_blk_deep_pair_mask != 0u) {
                 zero_missing_blk_deep_pairs(
@@ -1231,6 +1245,9 @@ void main() {
                     [[dont_unroll]] for (uint sg_iter = 0u; sg_iter < num_sg; ++sg_iter) {
                         fallback_deep_meta |= smem_sg_or[sg_iter * 2u + sub_win_slot];
                     }
+                }
+                if (tid == 11u) {
+                    fallback_deep_meta |= tile_group_nonfinite_flag;
                 }
                 nonfinite_indirect_meta.data[meta_base + SUBTRACTIVE_ACT_META_OFF_KH_DEEP_MASK_BASE_U32 + tid] =
                     fallback_deep_meta;
@@ -1266,6 +1283,7 @@ void main() {
             uint((tid < tile_valid_toks) ? smem_tok_exp[tid] : 0);
     }
     if (tile_group_deep_pair_mask == 0u && tid < 12u) {
-        nonfinite_indirect_meta.data[meta_base + SUBTRACTIVE_ACT_META_OFF_KH_DEEP_MASK_BASE_U32 + tid] = 0u;
+        nonfinite_indirect_meta.data[meta_base + SUBTRACTIVE_ACT_META_OFF_KH_DEEP_MASK_BASE_U32 + tid] =
+            (tid == 11u) ? tile_group_nonfinite_flag : 0u;
     }
 }

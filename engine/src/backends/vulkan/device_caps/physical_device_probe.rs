@@ -7,11 +7,124 @@
 //! Used by: `device_creation_and_memory` and `crate::backends::vulkan::device_caps`.
 //! Calls: `super::types_and_overrides`, `crate::backends::vulkan::loader`.
 
+use super::device_creation_and_memory::auto_default_compute_units_for_device_type;
 use super::types_and_overrides::*;
 use crate::backends::vulkan::loader::*;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr;
+
+const EXT_AMD_SHADER_CORE_PROPERTIES: &str = "VK_AMD_shader_core_properties";
+const EXT_AMD_SHADER_CORE_PROPERTIES2: &str = "VK_AMD_shader_core_properties2";
+const EXT_NV_SHADER_SM_BUILTINS: &str = "VK_NV_shader_sm_builtins";
+const EXT_ARM_SHADER_CORE_BUILTINS: &str = "VK_ARM_shader_core_builtins";
+
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_AMD: i32 = 1_000_185_000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_2_AMD: i32 = 1_000_227_000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV: i32 = 1_000_154_001;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_BUILTINS_PROPERTIES_ARM: i32 = 1_000_497_001;
+
+#[repr(C)]
+struct VkPhysicalDeviceShaderCoreProperties2AMD {
+    s_type: i32,
+    p_next: *mut c_void,
+    shader_core_features: u32,
+    active_compute_unit_count: u32,
+}
+
+impl Default for VkPhysicalDeviceShaderCoreProperties2AMD {
+    fn default() -> Self {
+        Self {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_2_AMD,
+            p_next: ptr::null_mut(),
+            shader_core_features: 0,
+            active_compute_unit_count: 0,
+        }
+    }
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceShaderCorePropertiesAMD {
+    s_type: i32,
+    p_next: *mut c_void,
+    shader_engine_count: u32,
+    shader_arrays_per_engine_count: u32,
+    compute_units_per_shader_array: u32,
+    simd_per_compute_unit: u32,
+    wavefronts_per_simd: u32,
+    wavefront_size: u32,
+    sgprs_per_simd: u32,
+    min_sgpr_allocation: u32,
+    max_sgpr_allocation: u32,
+    sgpr_allocation_granularity: u32,
+    vgprs_per_simd: u32,
+    min_vgpr_allocation: u32,
+    max_vgpr_allocation: u32,
+    vgpr_allocation_granularity: u32,
+}
+
+impl Default for VkPhysicalDeviceShaderCorePropertiesAMD {
+    fn default() -> Self {
+        Self {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_AMD,
+            p_next: ptr::null_mut(),
+            shader_engine_count: 0,
+            shader_arrays_per_engine_count: 0,
+            compute_units_per_shader_array: 0,
+            simd_per_compute_unit: 0,
+            wavefronts_per_simd: 0,
+            wavefront_size: 0,
+            sgprs_per_simd: 0,
+            min_sgpr_allocation: 0,
+            max_sgpr_allocation: 0,
+            sgpr_allocation_granularity: 0,
+            vgprs_per_simd: 0,
+            min_vgpr_allocation: 0,
+            max_vgpr_allocation: 0,
+            vgpr_allocation_granularity: 0,
+        }
+    }
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceShaderSMBuiltinsPropertiesNV {
+    s_type: i32,
+    p_next: *mut c_void,
+    shader_sm_count: u32,
+    shader_warps_per_sm: u32,
+}
+
+impl Default for VkPhysicalDeviceShaderSMBuiltinsPropertiesNV {
+    fn default() -> Self {
+        Self {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV,
+            p_next: ptr::null_mut(),
+            shader_sm_count: 0,
+            shader_warps_per_sm: 0,
+        }
+    }
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceShaderCoreBuiltinsPropertiesARM {
+    s_type: i32,
+    p_next: *mut c_void,
+    shader_core_mask: u64,
+    shader_core_count: u32,
+    shader_warps_per_core: u32,
+}
+
+impl Default for VkPhysicalDeviceShaderCoreBuiltinsPropertiesARM {
+    fn default() -> Self {
+        Self {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_BUILTINS_PROPERTIES_ARM,
+            p_next: ptr::null_mut(),
+            shader_core_mask: 0,
+            shader_core_count: 0,
+            shader_warps_per_core: 0,
+        }
+    }
+}
 
 fn select_compute_queue_family(
     inst: &VkInstanceTable,
@@ -201,6 +314,10 @@ pub fn probe_physical_device_caps(
     let has_ext_mem_fd = has_ext(EXT_KHR_EXTERNAL_MEMORY_FD);
     let has_ext_sem_fd = has_ext(EXT_KHR_EXTERNAL_SEMAPHORE_FD);
     let has_portability_subset = has_ext(EXT_KHR_PORTABILITY_SUBSET);
+    let has_amd_core_props = has_ext(EXT_AMD_SHADER_CORE_PROPERTIES);
+    let has_amd_core_props2 = has_ext(EXT_AMD_SHADER_CORE_PROPERTIES2);
+    let has_nv_sm_builtins = has_ext(EXT_NV_SHADER_SM_BUILTINS);
+    let has_arm_core_builtins = has_ext(EXT_ARM_SHADER_CORE_BUILTINS);
 
     // Query base properties first to confirm API version >= 1.3.
     let mut base_props = VkPhysicalDeviceProperties::default();
@@ -224,6 +341,10 @@ pub fn probe_physical_device_caps(
     let mut coop_props = VkPhysicalDeviceCooperativeMatrixPropertiesKHR::default();
     let mut push_desc_props = VkPhysicalDevicePushDescriptorPropertiesKHR::default();
     let mut ext_host_props = VkPhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+    let mut amd_core_props = VkPhysicalDeviceShaderCorePropertiesAMD::default();
+    let mut amd_core_props2 = VkPhysicalDeviceShaderCoreProperties2AMD::default();
+    let mut nv_sm_props = VkPhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
+    let mut arm_core_props = VkPhysicalDeviceShaderCoreBuiltinsPropertiesARM::default();
 
     let mut head_pnext: *mut c_void = ptr::null_mut();
     subgroup_props.p_next = head_pnext;
@@ -243,6 +364,22 @@ pub fn probe_physical_device_caps(
     if has_ext_mem_host {
         ext_host_props.p_next = head_pnext;
         head_pnext = (&mut ext_host_props as *mut _) as *mut c_void;
+    }
+    if has_amd_core_props {
+        amd_core_props.p_next = head_pnext;
+        head_pnext = (&mut amd_core_props as *mut _) as *mut c_void;
+    }
+    if has_amd_core_props2 {
+        amd_core_props2.p_next = head_pnext;
+        head_pnext = (&mut amd_core_props2 as *mut _) as *mut c_void;
+    }
+    if has_nv_sm_builtins {
+        nv_sm_props.p_next = head_pnext;
+        head_pnext = (&mut nv_sm_props as *mut _) as *mut c_void;
+    }
+    if has_arm_core_builtins {
+        arm_core_props.p_next = head_pnext;
+        head_pnext = (&mut arm_core_props as *mut _) as *mut c_void;
     }
     let mut props2 = VkPhysicalDeviceProperties2 {
         s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -372,6 +509,30 @@ pub fn probe_physical_device_caps(
     }
 
     let p = &props2.properties;
+    let detected_compute_units = if has_amd_core_props2 && amd_core_props2.active_compute_unit_count > 0
+    {
+        amd_core_props2.active_compute_unit_count
+    } else if has_amd_core_props {
+        let amd_cus = amd_core_props
+            .shader_engine_count
+            .saturating_mul(amd_core_props.shader_arrays_per_engine_count)
+            .saturating_mul(amd_core_props.compute_units_per_shader_array);
+        if amd_cus > 0 {
+            amd_cus
+        } else {
+            auto_default_compute_units_for_device_type(p.device_type)
+        }
+    } else if has_nv_sm_builtins && nv_sm_props.shader_sm_count > 0 {
+        nv_sm_props.shader_sm_count
+    } else if has_arm_core_builtins && arm_core_props.shader_core_count > 0 {
+        arm_core_props.shader_core_count
+    } else {
+        auto_default_compute_units_for_device_type(p.device_type)
+    }
+    .clamp(
+        1,
+        crate::common::hardware_specs::MAX_CONFIGURABLE_COMPUTE_UNITS,
+    );
     Ok(VulkanDeviceCaps {
         device_index,
         device_name: p.device_name_str(),
@@ -444,6 +605,7 @@ pub fn probe_physical_device_caps(
         external_memory_fd: has_ext_mem_fd,
         external_semaphore_fd: has_ext_sem_fd,
         portability_subset: has_portability_subset,
+        detected_compute_units,
         enabled_extensions,
         memory_types,
     })

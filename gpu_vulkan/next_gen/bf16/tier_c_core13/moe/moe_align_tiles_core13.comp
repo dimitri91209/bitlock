@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// Universal Cross-Dtype Grouped MoE Tile Alignment Kernel (`moe_align_tiles_core13.comp`)
+//   Used by: engine/src/next_gen_runtime/dispatch_matrix/moe_dispatch.rs (ALL 7 dtypes, ALL 3 tiers)
+//   Calls:   nextgen_spec_and_abi_common.glsl
+//   Proofs:  proofs/BitLock/PrefillMathProofs.lean
+//              (`moe_align_tiles_upper_bound_exact`,
+//               `moe_align_sentinel_zero_pad_exact`,
+//               `moe_align_tiles_padded_slots_bound_exact`)
+//   Architecture (Core Rules 1, 2, 4, 14, 16):
+//     - Single workgroup (`local_x in {64, 128, 256}`, `SG in {8, 16, 32, 64}`, `E <= 256` experts):
+//       1. Parallel atomic histogram of `route_expert_buf[0 .. total_routes - 1]`.
+//       2. WG-size-agnostic Hillis-Steele inclusive prefix sum of padded tile counts `ceil(count[e] / TILE)`
+//          for `TILE in {16, 32, 64, 128}` (`tile_shift in {4, 5, 6, 7}`, `0 OpUDiv`).
+//       3. Emits `tile_expert_buf[tile_idx] = expert_id`, `0xFFFFFFFFu` sentinel tail pads in
+//          `sorted_route_buf`, and `VkDispatchIndirectCommand` structs in `dispatch_meta_buf` (`0` D2H syncs):
+//            [0..2]:  Grouped MoE GEMM `VkDispatchIndirectCommand { grid_x, total_tiles, grid_z }`
+//            [3]:     `total_tiles`
+//            [4]:     `total_padded_slots` (`total_tiles << tile_shift`)
+//            [5]:     `tile_size`
+//            [6]:     `num_experts`
+//            [7]:     `total_routes`
+//            [8..10]: Gather Stage-A `VkDispatchIndirectCommand { stage_a_grid_x, total_padded_slots >> 4, 1 }`
+//       4. Bijectively scatters valid route indices `0 .. total_routes - 1` into packed expert tiles.
+//     - 100% Pure-Integer Core Vulkan 1.3 (`0 OpTypeFloat`, `0 Int64`, `0 OpUDiv`, `0` LUTs, `LDS = 5,120 B`).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#define NEXTGEN_CUSTOM_PUSH_CONSTANT_BLOCK
+#include "nextgen_spec_and_abi_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Dedicated 48 B (<= 128 B) Push Constants for Universal MoE Tile Alignment.
+layout(push_constant) uniform MoeAlignTilesPushConstants {
+    uint num_experts;            // E <= 256 (e.g. 64 for OLMoE-1B-7B)
+    uint total_routes;           // T * top_k
+    uint tile_shift;             // 4=16, 5=32, 6=64, 7=128
+    uint indirect_grid_x;        // VkDispatchIndirectCommand.x for grouped MoE GEMM (e.g. 8 or ceil(M/32))
+
+    uint indirect_grid_z;        // VkDispatchIndirectCommand.z for grouped MoE GEMM (e.g. ceil(num_m32/8) or 1)
+    uint indirect_stage_a_grid_x;// VkDispatchIndirectCommand.x for gather Stage A (num_groups)
+    uint route_expert_base_u32;  // base u32 offset in binding 0
+    uint sorted_route_base_u32;  // base u32 offset in binding 2
+
+    uint tile_expert_base_u32;   // base u32 offset in binding 3
+    uint dispatch_meta_base_u32; // base u32 offset in binding 4
+    uint flags;                  // reserved control flags (0)
+    uint aux_word_offset;        // optional aux offset
+} pc;
+
+// Layout B (6 SSBOs)
+layout(std430, binding = 0) readonly  buffer RouteExpertIdsBuffer  { uint data[]; } route_expert_buf;
+layout(std430, binding = 1) readonly  buffer UnusedWeightBuffer    { uint data[]; } unused_buf1;
+layout(std430, binding = 2) writeonly buffer SortedRouteIdsBuffer  { uint data[]; } sorted_route_buf;
+layout(std430, binding = 3) writeonly buffer TileExpertIdsBuffer   { uint data[]; } tile_expert_buf;
+layout(std430, binding = 4) writeonly buffer DispatchMetaBuffer    { uint data[]; } dispatch_meta_buf;
+layout(std430, binding = 5) readonly  buffer AuxParamBuffer        { uint data[]; } aux_param_buf;
+
+// 5 x 256 u32 = 5,120 B LDS <= 16,384 B (works for ALL SPEC_LOCAL_SIZE_X in {64, 128, 256} and E <= 256).
+shared uint sh_counts[256u];
+shared uint sh_tile_off[256u];
+shared uint sh_tile_tmp[256u];
+shared uint sh_cursor[256u];
+
+void main() {
+    uint local_tid    = gl_LocalInvocationID.x;
+    uint num_experts  = min(pc.num_experts, 256u);
+    uint total_routes = pc.total_routes;
+    uint tile_shift   = clamp(pc.tile_shift, 4u, 7u);
+    uint tile_size    = 1u << tile_shift;
+    uint tile_mask    = tile_size - 1u;
+
+    // Step 1: Zero shared histogram.
+    [[dont_unroll]] for (uint e = local_tid; e < 256u; e += SPEC_LOCAL_SIZE_X) {
+        sh_counts[e] = 0u;
+    }
+    barrier();
+
+    // Step 2: Parallel atomic histogram across all T * top_k routes.
+    [[dont_unroll]] for (uint r = local_tid; r < total_routes; r += SPEC_LOCAL_SIZE_X) {
+        uint exp_id = route_expert_buf.data[pc.route_expert_base_u32 + r];
+        if (exp_id < num_experts) {
+            atomicAdd(sh_counts[exp_id], 1u);
+        }
+    }
+    barrier();
+
+    // Step 3: WG-size-agnostic Hillis-Steele inclusive prefix sum of padded tile counts ceil(cnt / tile_size).
+    [[dont_unroll]] for (uint e = local_tid; e < 256u; e += SPEC_LOCAL_SIZE_X) {
+        uint cnt = (e < num_experts) ? sh_counts[e] : 0u;
+        sh_tile_off[e] = (cnt + tile_mask) >> tile_shift;
+    }
+    barrier();
+
+    [[dont_unroll]] for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+        [[dont_unroll]] for (uint e = local_tid; e < 256u; e += SPEC_LOCAL_SIZE_X) {
+            uint cur = sh_tile_off[e];
+            sh_tile_tmp[e] = (e >= offset) ? (cur + sh_tile_off[e - offset]) : cur;
+        }
+        barrier();
+        [[dont_unroll]] for (uint e = local_tid; e < 256u; e += SPEC_LOCAL_SIZE_X) {
+            sh_tile_off[e] = sh_tile_tmp[e];
+        }
+        barrier();
+    }
+
+    // Step 4: Emit tile_expert_buf, 0xFFFFFFFFu sentinel tail pads, cursors, and VkDispatchIndirectCommands.
+    [[dont_unroll]] for (uint e = local_tid; e < 256u; e += SPEC_LOCAL_SIZE_X) {
+        uint cnt       = (e < num_experts) ? sh_counts[e] : 0u;
+        uint tiles     = (cnt + tile_mask) >> tile_shift;
+        uint exc_tiles = sh_tile_off[e] - tiles;
+        uint exc_slots = exc_tiles << tile_shift;
+        sh_cursor[e]   = exc_slots;
+        if (e < num_experts) {
+            [[dont_unroll]] for (uint tl = 0u; tl < tiles; ++tl) {
+                tile_expert_buf.data[pc.tile_expert_base_u32 + exc_tiles + tl] = e;
+            }
+            uint pad_end = exc_slots + (tiles << tile_shift);
+            [[dont_unroll]] for (uint ps = exc_slots + cnt; ps < pad_end; ++ps) {
+                sorted_route_buf.data[pc.sorted_route_base_u32 + ps] = 0xFFFFFFFFu;
+            }
+        }
+    }
+    if (local_tid == 0u) {
+        uint total_tiles        = (num_experts > 0u) ? sh_tile_off[num_experts - 1u] : 0u;
+        uint total_padded_slots = total_tiles << tile_shift;
+        uint meta_base          = pc.dispatch_meta_base_u32;
+        // [0..2] VkDispatchIndirectCommand for Grouped MoE GEMM
+        dispatch_meta_buf.data[meta_base + 0u] = max(pc.indirect_grid_x, 1u);
+        dispatch_meta_buf.data[meta_base + 1u] = total_tiles;
+        dispatch_meta_buf.data[meta_base + 2u] = max(pc.indirect_grid_z, 1u);
+        // [3..7] Alignment metadata
+        dispatch_meta_buf.data[meta_base + 3u] = total_tiles;
+        dispatch_meta_buf.data[meta_base + 4u] = total_padded_slots;
+        dispatch_meta_buf.data[meta_base + 5u] = tile_size;
+        dispatch_meta_buf.data[meta_base + 6u] = num_experts;
+        dispatch_meta_buf.data[meta_base + 7u] = total_routes;
+        // [8..10] VkDispatchIndirectCommand for Gather-Fused MoE Stage A (16 slots/tile)
+        dispatch_meta_buf.data[meta_base + 8u]  = max(pc.indirect_stage_a_grid_x, 1u);
+        dispatch_meta_buf.data[meta_base + 9u]  = total_padded_slots >> 4u;
+        dispatch_meta_buf.data[meta_base + 10u] = 1u;
+    }
+    barrier();
+
+    // Step 5: Bijectively scatter valid route indices [0 .. total_routes - 1] into packed expert tiles.
+    [[dont_unroll]] for (uint r = local_tid; r < total_routes; r += SPEC_LOCAL_SIZE_X) {
+        uint exp_id = route_expert_buf.data[pc.route_expert_base_u32 + r];
+        if (exp_id < num_experts) {
+            uint dst_slot = atomicAdd(sh_cursor[exp_id], 1u);
+            sorted_route_buf.data[pc.sorted_route_base_u32 + dst_slot] = r;
+        }
+    }
+}

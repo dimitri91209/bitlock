@@ -1,0 +1,647 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive                 : require
+#extension GL_KHR_shader_subgroup_basic                : require
+#extension GL_KHR_shader_subgroup_arithmetic           : require
+#extension GL_KHR_shader_subgroup_shuffle              : require
+#extension GL_KHR_shader_subgroup_ballot               : require
+#extension GL_KHR_memory_scope_semantics               : require
+#extension GL_KHR_cooperative_matrix                   : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes              : require
+
+// gpu_vulkan/backbone/gqa/attn_flash_gqa_bf16_coop.comp — Tier A Universal Vulkan 1.3+
+// Pure-Integer SINT8 Karatsuba FlashAttention-2 Causal GQA Prefill (`BF16`, `head_dim in {64, 128}`).
+//
+// What this module computes and why the math is exact (`Core Rules 2, 4, 13, 14 & 16`):
+//   - Packs `g_pack = 1 << g_pack_shift` GQA query heads x `bm_tok = 16 >> g_pack_shift` tokens
+//     into `BM_Q = 16 x BN_KV = 64` tiles with reversed causal scheduling (`0 OpUDiv`).
+//   - `Q@K^T`: 6-octave centered radix-128 3-WMMA in-register Karatsuba (`32 * 8160^2 < 2^31`,
+//     exact in `i32`) + disjoint exact `StickyAccI64` tail patch (`bf16_exact_prod_sticky64`).
+//   - `P@V`: Online softmax with mandatory GLSL `precise` (`OpNoContraction`) -> exact `P_int28`
+//     Dual-Karatsuba 6-WMMA (`32 * 8192 * 8160 < 2^31`) + exact `v_tail` patch -> single final
+//     `sticky_i64_to_bf16_rne`.
+//   - Supports all 5 `INT8_PRIORITY` CoopMat shapes `[(16,16,32),(16,16,16),(8,16,32),(8,8,32),(8,16,16)]`
+//     across `SG in {16, 32, 64}` with disjoint sub-tile LDS staging (`16,128 B <= 16,384 B`).
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py -> gpu_vulkan/bin/attn_flash_gqa_bf16_coop_full.spv
+//   - Dispatched by engine/src/next_gen_runtime/backbone_ops/rotary_and_attention.rs (`N >= 16`)
+//
+// Calls:
+//   - gpu_vulkan/next_gen/bf16/include/bf16_dual_bfp16_exact.glsl
+//   - gpu_vulkan/backbone/gqa/flash_attn_gqa_common.glsl
+
+layout(constant_id = 0) const uint SPEC_CM_M          = 16u;
+layout(constant_id = 1) const uint SPEC_CM_N          = 16u;
+layout(constant_id = 2) const uint SPEC_CM_K          = 16u;
+layout(constant_id = 3) const uint SPEC_SG_SIZE       = 32u;
+layout(constant_id = 4) const uint SPEC_STORAGE_FLAGS = 0u;
+layout(constant_id = 5) const uint SPEC_LOCAL_SIZE_X  = 256u;
+layout(local_size_x = 256, local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
+
+#include "bf16_dual_bfp16_exact.glsl"
+#include "flash_attn_gqa_common.glsl"
+
+layout(set = 0, binding = 0, std430) readonly  buffer QueryBuf    { uint data[]; } query_buf;
+layout(set = 0, binding = 1, std430) readonly  buffer KeyCacheBuf { uint data[]; } key_cache_buf;
+layout(set = 0, binding = 2, std430) readonly  buffer ValCacheBuf { uint data[]; } val_cache_buf;
+layout(set = 0, binding = 3, std430) readonly  buffer SeqPosBuf   { uint data[]; } seq_pos_buf;
+layout(set = 0, binding = 4, std430) writeonly buffer OutputBuf   { uint data[]; } output_buf;
+
+const uint BM_Q         = 16u;
+const uint BN_KV        = 64u;
+const uint D_SLICE_U32  = 8u;
+const uint Q_STRIDE_U32 = 32u;
+
+// Static LDS = 2048 + 2048 + 512 + 10240 + 1024 + 256 = 16,128 B <= 16,384 B
+shared uint lds_q_hi[BM_Q * Q_STRIDE_U32];   //  2,048 B
+shared uint lds_q_lo[BM_Q * Q_STRIDE_U32];   //  2,048 B
+shared uint lds_q_meta[BM_Q * 8u];           //    512 B
+shared uint lds_work[2560u];                 // 10,240 B
+shared uint lds_k_meta[BN_KV * 4u];          //  1,024 B
+shared uint lds_row_soft[BM_Q * 4u];         //    256 B
+
+void main() {
+    uint tid    = gl_LocalInvocationID.x;
+    uint sg_id  = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    uint head_dim = push_cfg.head_dim;
+    if (head_dim == 0u || head_dim > 128u || push_cfg.n_kv_heads == 0u) return;
+
+    uint q_blk      = (push_cfg.q_tiles_total - 1u) - gl_WorkGroupID.x;
+    uint g_pack     = 1u << push_cfg.g_pack_shift;
+    uint g_mask     = g_pack - 1u;
+    uint bm_tok     = BM_Q >> push_cfg.g_pack_shift;
+    uint q_tok_base = q_blk * bm_tok;
+    if (q_tok_base >= push_cfg.n_q) return;
+
+    uint q_head_base       = gl_WorkGroupID.y << push_cfg.g_pack_shift;
+    uint kv_head           = gl_WorkGroupID.y >> push_cfg.kv_head_shift;
+    uint base_pos          = ((push_cfg.flags & 4u) != 0u) ? push_cfg.base_pos : seq_pos_buf.data[0];
+    uint max_tok_in_wg     = min(q_tok_base + bm_tok, push_cfg.n_q) - 1u;
+    uint wg_kv_len         = min(base_pos + max_tok_in_wg + 1u, push_cfg.kv_stride);
+    uint d_pairs           = head_dim >> 1u;
+    uint d_slabs64         = head_dim >> 6u;
+    uint kv_head_pair_base = kv_head * push_cfg.kv_stride * d_pairs;
+
+    // 1. 1.00x single-pass cooperative Q load & rolled balanced radix-128 slice
+    {
+        uint d_slices = head_dim >> 5u;
+        uint q_total_4 = BM_Q * d_slices * 4u;
+        [[dont_unroll]] for (uint idx = tid; idx < q_total_4; idx += SPEC_LOCAL_SIZE_X) {
+            uint sub4   = idx & 3u;
+            uint sd_idx = idx >> 2u;
+            uint r      = (head_dim > 64u) ? (sd_idx >> 2u) : (sd_idx >> 1u);
+            uint ds     = (head_dim > 64u) ? (sd_idx & 3u)  : (sd_idx & 1u);
+            uint q_tok  = q_tok_base + (r >> push_cfg.g_pack_shift);
+            uint q_head = q_head_base + (r & g_mask);
+            uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+            if (q_tok < push_cfg.n_q && q_head < push_cfg.n_q_heads) {
+                uint qb = (q_tok * push_cfg.n_q_heads + q_head) * d_pairs + (ds << 4u) + (sub4 << 2u);
+                p0 = query_buf.data[qb + 0u];
+                p1 = query_buf.data[qb + 1u];
+                p2 = query_buf.data[qb + 2u];
+                p3 = query_buf.data[qb + 3u];
+            }
+            uint eq = max(max(bf16_pair_max_exp(p0), bf16_pair_max_exp(p1)),
+                          max(bf16_pair_max_exp(p2), bf16_pair_max_exp(p3)));
+            eq = max(eq, subgroupShuffleXor(eq, 2u));
+            eq = max(eq, subgroupShuffleXor(eq, 1u));
+            uint base_w = r * Q_STRIDE_U32 + (ds << 3u) + (sub4 << 1u);
+            uint t8 = 0u;
+            [[dont_unroll]] for (uint h2 = 0u; h2 < 2u; ++h2) {
+                uint qh, ql, qt;
+                bf16_slice4_centered_radix128((h2 == 0u) ? p0 : p2, (h2 == 0u) ? p1 : p3, eq, qh, ql, qt);
+                lds_q_hi[base_w + h2] = qh;
+                lds_q_lo[base_w + h2] = ql;
+                t8 |= qt << (h2 << 2u);
+            }
+            t8 <<= (sub4 << 3u);
+            t8 |= subgroupShuffleXor(t8, 2u);
+            t8 |= subgroupShuffleXor(t8, 1u);
+            if (sub4 == 0u) {
+                lds_q_meta[r * 8u + ds * 2u + 0u] = eq;
+                lds_q_meta[r * 8u + ds * 2u + 1u] = t8;
+            }
+        }
+    }
+    if (tid < BM_Q) {
+        lds_row_soft[tid * 4u + 0u] = floatBitsToUint(FLASH_ATTN_NEG_INF_F32);
+        lds_row_soft[tid * 4u + 1u] = 0u;
+        lds_row_soft[tid * 4u + 2u] = 0u;
+        lds_row_soft[tid * 4u + 3u] = 0u;
+    }
+    barrier();
+
+    uvec3 zero_packed = flash_attn_pack_sticky_uvec3(sticky_i64_zero());
+    uvec3 o0 = zero_packed, o1 = zero_packed, o2 = zero_packed, o3 = zero_packed;
+    uvec3 o4 = zero_packed, o5 = zero_packed, o6 = zero_packed, o7 = zero_packed;
+    uint o_row    = (tid >> 4u) & 15u;
+    uint o_lane16 = tid & 15u;
+    const uint M_SUBS        = 16u / SPEC_CM_M;
+    const uint N_SUBS        = 16u / SPEC_CM_N;
+    const uint K_SUBS        = 32u / SPEC_CM_K;
+    const uint K_STEP_U32    = SPEC_CM_K >> 2u;
+    const bool IS_FULL_16X16 = (SPEC_CM_M == 16u) && (SPEC_CM_N == 16u);
+
+    // 2. Stream KV cache in BN_KV = 64 tiles
+    [[dont_unroll]] for (uint kv_start = 0u; kv_start < wg_kv_len; kv_start += BN_KV) {
+        uint kv_cnt = min(BN_KV, wg_kv_len - kv_start);
+
+        // Phase 1: Q@K^T — 3-WMMA Karatsuba, all 5 CoopMat shapes safe
+        uvec3 s0 = zero_packed, s1 = zero_packed, s2 = zero_packed, s3 = zero_packed;
+        [[dont_unroll]] for (uint d64 = 0u; d64 < d_slabs64; ++d64) {
+            [[dont_unroll]] for (uint ds_h = 0u; ds_h < 2u; ++ds_h) {
+                uint ds_abs = (d64 << 1u) + ds_h;
+                [[dont_unroll]] for (uint idx = tid; idx < BN_KV * 4u; idx += SPEC_LOCAL_SIZE_X) {
+                    uint c    = idx >> 2u;
+                    uint sub4 = idx & 3u;
+                    uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+                    if (c < kv_cnt) {
+                        uint kb = kv_head_pair_base + (kv_start + c) * d_pairs + (ds_abs << 4u) + (sub4 << 2u);
+                        p0 = key_cache_buf.data[kb + 0u];
+                        p1 = key_cache_buf.data[kb + 1u];
+                        p2 = key_cache_buf.data[kb + 2u];
+                        p3 = key_cache_buf.data[kb + 3u];
+                    }
+                    uint ek = max(max(bf16_pair_max_exp(p0), bf16_pair_max_exp(p1)),
+                                  max(bf16_pair_max_exp(p2), bf16_pair_max_exp(p3)));
+                    ek = max(ek, subgroupShuffleXor(ek, 2u));
+                    ek = max(ek, subgroupShuffleXor(ek, 1u));
+                    uint base_k = ds_h * 1024u + c * D_SLICE_U32 + (sub4 << 1u);
+                    uint t8 = 0u;
+                    [[dont_unroll]] for (uint h2 = 0u; h2 < 2u; ++h2) {
+                        uint kh, kl, kt;
+                        bf16_slice4_centered_radix128((h2 == 0u) ? p0 : p2, (h2 == 0u) ? p1 : p3, ek, kh, kl, kt);
+                        lds_work[base_k + h2]        = kh;
+                        lds_work[512u + base_k + h2] = kl;
+                        t8 |= kt << (h2 << 2u);
+                    }
+                    t8 <<= (sub4 << 3u);
+                    t8 |= subgroupShuffleXor(t8, 2u);
+                    t8 |= subgroupShuffleXor(t8, 1u);
+                    if (sub4 == 0u) {
+                        lds_k_meta[ds_h * 128u + c * 2u + 0u] = ek;
+                        lds_k_meta[ds_h * 128u + c * 2u + 1u] = t8;
+                    }
+                }
+            }
+            barrier();
+
+            if (IS_FULL_16X16) {
+                // Fast path for (16,16,32) and (16,16,16): 8/8 wave parallel, K completely consumed before store
+                [[dont_unroll]] for (uint t_base = 0u; t_base < 8u; t_base += num_sg) {
+                    uint my_t   = t_base + sg_id;
+                    bool sg_act = (my_t < 8u);
+                    uint ds_h   = my_t >> 2u;
+                    uint k_tile = my_t & 3u;
+                    uint ds_abs = (d64 << 1u) + ds_h;
+                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_fold =
+                        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                    if (sg_act) {
+                        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_hh =
+                            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_ll =
+                            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_ss =
+                            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                        uint qa_off = ds_abs << 3u;
+                        uint kb_off = ds_h * 1024u + k_tile * 16u * D_SLICE_U32;
+                        [[dont_unroll]] for (uint ks = 0u; ks < K_SUBS; ++ks) {
+                            uint k_off = ks * K_STEP_U32;
+                            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mAh, mAl;
+                            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mBh, mBl;
+                            coopMatLoad(mAh, lds_q_hi, qa_off + k_off, Q_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(mBh, lds_work, kb_off + k_off, D_SLICE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                            c_hh = coopMatMulAdd(mAh, mBh, c_hh);
+                            coopMatLoad(mAl, lds_q_lo, qa_off + k_off, Q_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(mBl, lds_work, 512u + kb_off + k_off, D_SLICE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                            c_ll = coopMatMulAdd(mAl, mBl, c_ll);
+                            mAh += mAl;
+                            mBh += mBl;
+                            c_ss = coopMatMulAdd(mAh, mBh, c_ss);
+                        }
+                        c_fold = (c_hh * 16384) + ((c_ss - c_hh - c_ll) * 128) + c_ll;
+                    }
+                    barrier();
+                    if (sg_act) {
+                        uint dst = ds_h * 1024u + k_tile * 16u;
+                        coopMatStore(c_fold, lds_work, dst, BN_KV, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    barrier();
+                }
+
+                // Fold BOTH ds_h=0..1 + exact tail patch into register s0..s3 (1 sticky_merge_i64 site)
+                [[dont_unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    uint idx = tid + j * SPEC_LOCAL_SIZE_X;
+                    if (idx < 1024u) {
+                        uint r = idx >> 6u;
+                        uint c = idx & 63u;
+                        uvec3 sv = (j < 2u) ? ((j == 0u) ? s0 : s1) : ((j == 2u) ? s2 : s3);
+                        StickyAccI64 cur = flash_attn_unpack_sticky_uvec3(sv);
+                        uint q_tok  = q_tok_base + (r >> push_cfg.g_pack_shift);
+                        uint q_head = q_head_base + (r & g_mask);
+                        bool valid_qc = (c < kv_cnt && q_tok < push_cfg.n_q && q_head < push_cfg.n_q_heads);
+                        [[dont_unroll]] for (uint ds_h = 0u; ds_h < 2u; ++ds_h) {
+                            uint ds_abs = (d64 << 1u) + ds_h;
+                            int dot_val = int(lds_work[ds_h * 1024u + idx]);
+                            uint tmask = valid_qc ? (lds_q_meta[r * 8u + ds_abs * 2u + 1u] | lds_k_meta[ds_h * 128u + c * 2u + 1u]) : 0u;
+                            uint qb = (q_tok * push_cfg.n_q_heads + q_head) * d_pairs + (ds_abs << 4u);
+                            uint kb = kv_head_pair_base + (kv_start + c) * d_pairs + (ds_abs << 4u);
+                            bool do_dot = (dot_val != 0);
+                            [[dont_unroll]] while (do_dot || tmask != 0u) {
+                                StickyAccI64 term;
+                                if (do_dot) {
+                                    do_dot = false;
+                                    int e2 = int(lds_q_meta[r * 8u + ds_abs * 2u]) + int(lds_k_meta[ds_h * 128u + c * 2u]) - 278;
+                                    term = sticky_i64_from_s64(s64_from_i32(dot_val), e2);
+                                } else {
+                                    uint b = uint(findLSB(tmask));
+                                    tmask &= tmask - 1u;
+                                    uint hsh = (b & 1u) << 4u;
+                                    uint q16 = (query_buf.data[qb + (b >> 1u)] >> hsh) & 0xFFFFu;
+                                    uint k16 = (key_cache_buf.data[kb + (b >> 1u)] >> hsh) & 0xFFFFu;
+                                    term = bf16_exact_prod_sticky64(q16, k16);
+                                }
+                                cur = sticky_merge_i64(cur, term);
+                            }
+                        }
+                        uvec3 psv = flash_attn_pack_sticky_uvec3(cur);
+                        if (j == 0u) s0 = psv; else if (j == 1u) s1 = psv; else if (j == 2u) s2 = psv; else s3 = psv;
+                    }
+                }
+                barrier();
+            } else {
+                // Disjoint-scratch path for (8,16,32), (8,8,32), (8,16,16): stage 8x64 into lds_work[2048..2559]
+                // so K in lds_work[0..2047] is never overwritten across ms/ns sub-tiles!
+                [[dont_unroll]] for (uint ds_h = 0u; ds_h < 2u; ++ds_h) {
+                    uint ds_abs = (d64 << 1u) + ds_h;
+                    [[dont_unroll]] for (uint ms = 0u; ms < M_SUBS; ++ms) {
+                        [[dont_unroll]] for (uint ns = 0u; ns < N_SUBS; ++ns) {
+                            bool sg_act = (sg_id < 4u);
+                            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_fold =
+                                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                            if (sg_act) {
+                                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_hh =
+                                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_ll =
+                                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_ss =
+                                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                                uint qa_off = ms * SPEC_CM_M * Q_STRIDE_U32 + (ds_abs << 3u);
+                                uint kb_off = ds_h * 1024u + (sg_id * 16u + ns * SPEC_CM_N) * D_SLICE_U32;
+                                [[dont_unroll]] for (uint ks = 0u; ks < K_SUBS; ++ks) {
+                                    uint k_off = ks * K_STEP_U32;
+                                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mAh, mAl;
+                                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mBh, mBl;
+                                    coopMatLoad(mAh, lds_q_hi, qa_off + k_off, Q_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                                    coopMatLoad(mBh, lds_work, kb_off + k_off, D_SLICE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                                    c_hh = coopMatMulAdd(mAh, mBh, c_hh);
+                                    coopMatLoad(mAl, lds_q_lo, qa_off + k_off, Q_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                                    coopMatLoad(mBl, lds_work, 512u + kb_off + k_off, D_SLICE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                                    c_ll = coopMatMulAdd(mAl, mBl, c_ll);
+                                    mAh += mAl;
+                                    mBh += mBl;
+                                    c_ss = coopMatMulAdd(mAh, mBh, c_ss);
+                                }
+                                c_fold = (c_hh * 16384) + ((c_ss - c_hh - c_ll) * 128) + c_ll;
+                                uint dst = 2048u + sg_id * 16u + ns * SPEC_CM_N;
+                                coopMatStore(c_fold, lds_work, dst, BN_KV, gl_CooperativeMatrixLayoutRowMajor);
+                            }
+                            barrier();
+                        }
+                        // Fold the 8x64 strip for (ds_h, ms) into s0..s1 (ms==0) or s2..s3 (ms==1)
+                        [[dont_unroll]] for (uint j_sub = 0u; j_sub < 2u; ++j_sub) {
+                            uint j = (ms << 1u) + j_sub;
+                            uint idx_sub = tid + j_sub * SPEC_LOCAL_SIZE_X;
+                            if (idx_sub < 512u) {
+                                uint r = (ms << 3u) + (idx_sub >> 6u);
+                                uint c = idx_sub & 63u;
+                                uvec3 sv = (j < 2u) ? ((j == 0u) ? s0 : s1) : ((j == 2u) ? s2 : s3);
+                                StickyAccI64 cur = flash_attn_unpack_sticky_uvec3(sv);
+                                uint q_tok  = q_tok_base + (r >> push_cfg.g_pack_shift);
+                                uint q_head = q_head_base + (r & g_mask);
+                                bool valid_qc = (c < kv_cnt && q_tok < push_cfg.n_q && q_head < push_cfg.n_q_heads);
+                                int dot_val = int(lds_work[2048u + idx_sub]);
+                                uint tmask = valid_qc ? (lds_q_meta[r * 8u + ds_abs * 2u + 1u] | lds_k_meta[ds_h * 128u + c * 2u + 1u]) : 0u;
+                                uint qb = (q_tok * push_cfg.n_q_heads + q_head) * d_pairs + (ds_abs << 4u);
+                                uint kb = kv_head_pair_base + (kv_start + c) * d_pairs + (ds_abs << 4u);
+                                bool do_dot = (dot_val != 0);
+                                [[dont_unroll]] while (do_dot || tmask != 0u) {
+                                    StickyAccI64 term;
+                                    if (do_dot) {
+                                        do_dot = false;
+                                        int e2 = int(lds_q_meta[r * 8u + ds_abs * 2u]) + int(lds_k_meta[ds_h * 128u + c * 2u]) - 278;
+                                        term = sticky_i64_from_s64(s64_from_i32(dot_val), e2);
+                                    } else {
+                                        uint b = uint(findLSB(tmask));
+                                        tmask &= tmask - 1u;
+                                        uint hsh = (b & 1u) << 4u;
+                                        uint q16 = (query_buf.data[qb + (b >> 1u)] >> hsh) & 0xFFFFu;
+                                        uint k16 = (key_cache_buf.data[kb + (b >> 1u)] >> hsh) & 0xFFFFu;
+                                        term = bf16_exact_prod_sticky64(q16, k16);
+                                    }
+                                    cur = sticky_merge_i64(cur, term);
+                                }
+                                uvec3 psv = flash_attn_pack_sticky_uvec3(cur);
+                                if (j == 0u) s0 = psv; else if (j == 1u) s1 = psv; else if (j == 2u) s2 = psv; else s3 = psv;
+                            }
+                        }
+                        barrier();
+                    }
+                }
+            }
+        }
+
+        // Write exact FP32 scaled causally-masked scores into lds_work[1536..2559]
+        [[dont_unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint idx = tid + j * SPEC_LOCAL_SIZE_X;
+            if (idx < 1024u) {
+                uint r = idx >> 6u;
+                uint c = idx & 63u;
+                uint q_tok = q_tok_base + (r >> push_cfg.g_pack_shift);
+                uint kv_pos = kv_start + c;
+                float score = FLASH_ATTN_NEG_INF_F32;
+                if (c < kv_cnt && q_tok < push_cfg.n_q && kv_pos <= base_pos + q_tok) {
+                    uvec3 sv = (j < 2u) ? ((j == 0u) ? s0 : s1) : ((j == 2u) ? s2 : s3);
+                    float raw_dot = uintBitsToFloat(sticky_i64_to_fp32_rne(flash_attn_unpack_sticky_uvec3(sv)));
+                    score = flash_attn_apply_score_scale_and_softcap(raw_dot);
+                }
+                lds_work[1536u + idx] = floatBitsToUint(score);
+            }
+        }
+        barrier();
+
+        // Phase 2: 100%-Thread-Utilized Online Softmax (mandatory precise / OpNoContraction) + P_int28 Pack
+        {
+            uint r = o_row;
+            uint cw = o_lane16;
+            float sc0 = uintBitsToFloat(lds_work[1536u + r * 64u + (cw << 2u) + 0u]);
+            float sc1 = uintBitsToFloat(lds_work[1536u + r * 64u + (cw << 2u) + 1u]);
+            float sc2 = uintBitsToFloat(lds_work[1536u + r * 64u + (cw << 2u) + 2u]);
+            float sc3 = uintBitsToFloat(lds_work[1536u + r * 64u + (cw << 2u) + 3u]);
+            float m_loc = max(max(sc0, sc1), max(sc2, sc3));
+            m_loc = max(m_loc, subgroupShuffleXor(m_loc, 8u));
+            m_loc = max(m_loc, subgroupShuffleXor(m_loc, 4u));
+            m_loc = max(m_loc, subgroupShuffleXor(m_loc, 2u));
+            m_loc = max(m_loc, subgroupShuffleXor(m_loc, 1u));
+
+            float m_old = uintBitsToFloat(lds_row_soft[r * 4u + 0u]);
+            float l_old = uintBitsToFloat(lds_row_soft[r * 4u + 1u]);
+            float m_new = max(m_old, m_loc);
+            float alpha = (kv_start > 0u && m_old > FLASH_ATTN_NEG_INF_F32)
+                ? exp(flash_attn_f32_sub_precise(m_old, m_new))
+                : 0.0;
+
+            uint pb0 = floatBitsToUint((sc0 > FLASH_ATTN_NEG_INF_F32) ? exp(flash_attn_f32_sub_precise(sc0, m_new)) : 0.0);
+            uint pb1 = floatBitsToUint((sc1 > FLASH_ATTN_NEG_INF_F32) ? exp(flash_attn_f32_sub_precise(sc1, m_new)) : 0.0);
+            uint pb2 = floatBitsToUint((sc2 > FLASH_ATTN_NEG_INF_F32) ? exp(flash_attn_f32_sub_precise(sc2, m_new)) : 0.0);
+            uint pb3 = floatBitsToUint((sc3 > FLASH_ATTN_NEG_INF_F32) ? exp(flash_attn_f32_sub_precise(sc3, m_new)) : 0.0);
+
+            uint ep = 0u;
+            uint e0 = (pb0 >> 23u) & 0xFFu; if (e0 > 0u && e0 < 255u) ep = max(ep, e0);
+            uint e1 = (pb1 >> 23u) & 0xFFu; if (e1 > 0u && e1 < 255u) ep = max(ep, e1);
+            uint e2 = (pb2 >> 23u) & 0xFFu; if (e2 > 0u && e2 < 255u) ep = max(ep, e2);
+            uint e3 = (pb3 >> 23u) & 0xFFu; if (e3 > 0u && e3 < 255u) ep = max(ep, e3);
+            ep = max(ep, subgroupShuffleXor(ep, 8u));
+            ep = max(ep, subgroupShuffleXor(ep, 4u));
+            ep = max(ep, subgroupShuffleXor(ep, 2u));
+            ep = max(ep, subgroupShuffleXor(ep, 1u));
+
+            uint p0_w = 0u, p1_w = 0u, p2_w = 0u, p3_w = 0u;
+            uint sum_loc = 0u;
+            [[dont_unroll]] for (uint k = 0u; k < 4u; ++k) {
+                uint pb = (k < 2u) ? ((k == 0u) ? pb0 : pb1) : ((k == 2u) ? pb2 : pb3);
+                uint lh0_u8, ll0_u8, lh1_u8, ll1_u8;
+                sum_loc += flash_attn_quantize_p28_and_split(pb, ep, lh0_u8, ll0_u8, lh1_u8, ll1_u8);
+                uint sh8 = k << 3u;
+                p0_w |= lh0_u8 << sh8;
+                p1_w |= ll0_u8 << sh8;
+                p2_w |= lh1_u8 << sh8;
+                p3_w |= ll1_u8 << sh8;
+            }
+            uint sum_hi = 0u, sum_lo = sum_loc;
+            [[unroll]] for (uint off = 8u; off >= 1u; off >>= 1u) {
+                uint pl = subgroupShuffleXor(sum_lo, off);
+                uint ph = subgroupShuffleXor(sum_hi, off);
+                uint c_add;
+                sum_lo = uaddCarry(sum_lo, pl, c_add);
+                sum_hi = sum_hi + ph + c_add;
+            }
+            barrier();
+            lds_work[1536u + r * 16u + cw] = p0_w;
+            lds_work[1792u + r * 16u + cw] = p1_w;
+            lds_work[2048u + r * 16u + cw] = p2_w;
+            lds_work[2304u + r * 16u + cw] = p3_w;
+            if (cw == 0u) {
+                StickyAccI64 l_tile_acc = sticky_i64_from_s64(uvec2(sum_lo, sum_hi), int(ep) - 153);
+                float l_tile = uintBitsToFloat(sticky_i64_to_fp32_rne(l_tile_acc));
+                float l_scaled = flash_attn_f32_mul_precise(l_old, alpha);
+                float l_new = (kv_start == 0u) ? l_tile : flash_attn_f32_add_precise(l_scaled, l_tile);
+                lds_row_soft[r * 4u + 0u] = floatBitsToUint(m_new);
+                lds_row_soft[r * 4u + 1u] = floatBitsToUint(l_new);
+                lds_row_soft[r * 4u + 2u] = floatBitsToUint(alpha);
+                lds_row_soft[r * 4u + 3u] = ep;
+            }
+        }
+        barrier();
+
+        if (kv_start > 0u) {
+            uint alpha_b = lds_row_soft[o_row * 4u + 2u];
+            uint n_o_regs = head_dim >> 4u;
+            [[dont_unroll]] for (uint i = 0u; i < n_o_regs; ++i) {
+                StickyAccI64 oa = flash_attn_unpack_sticky_uvec3(
+                    flash_attn_read_o_reg(i, o0, o1, o2, o3, o4, o5, o6, o7)
+                );
+                oa = flash_attn_scale_sticky_by_f32_bits(oa, alpha_b);
+                flash_attn_write_o_reg(i, flash_attn_pack_sticky_uvec3(oa), o0, o1, o2, o3, o4, o5, o6, o7);
+            }
+        }
+
+        // Phase 3: P@V — 6-WMMA Dual-Karatsuba, 8/8 Wave Parallel, single unified merge site (dot + v_tail)
+        [[dont_unroll]] for (uint d64 = 0u; d64 < d_slabs64; ++d64) {
+            [[dont_unroll]] for (uint kh = 0u; kh < 2u; ++kh) {
+                uint k_sub_base = kh << 5u;
+                uint k_sub_cnt  = (kv_cnt > k_sub_base) ? min(32u, kv_cnt - k_sub_base) : 0u;
+                [[dont_unroll]] for (uint idx = tid; idx < 64u * 4u; idx += SPEC_LOCAL_SIZE_X) {
+                    uint d_loc  = idx >> 2u;
+                    uint sub4   = idx & 3u;
+                    uint d_abs  = (d64 << 6u) + d_loc;
+                    uint d_pair = d_abs >> 1u;
+                    uint d_hsh  = (d_abs & 1u) << 4u;
+                    uint c0 = sub4 << 3u;
+                    uint vp0 = 0u, vp1 = 0u, vp2 = 0u, vp3 = 0u;
+                    uint ev = 0u;
+                    [[dont_unroll]] for (uint i = 0u; i < 8u; ++i) {
+                        uint ci = c0 + i;
+                        uint v16 = (ci < k_sub_cnt)
+                            ? ((val_cache_buf.data[kv_head_pair_base + (kv_start + k_sub_base + ci) * d_pairs + d_pair] >> d_hsh) & 0xFFFFu)
+                            : 0u;
+                        ev = max(ev, bf16_finite_normal_exp(v16));
+                        uint sh16 = (i & 1u) << 4u;
+                        uint p_idx = i >> 1u;
+                        if (p_idx == 0u) vp0 |= v16 << sh16;
+                        else if (p_idx == 1u) vp1 |= v16 << sh16;
+                        else if (p_idx == 2u) vp2 |= v16 << sh16;
+                        else vp3 |= v16 << sh16;
+                    }
+                    ev = max(ev, subgroupShuffleXor(ev, 2u));
+                    ev = max(ev, subgroupShuffleXor(ev, 1u));
+                    uint base_v = d_loc * D_SLICE_U32 + (sub4 << 1u);
+                    uint t8 = 0u;
+                    [[dont_unroll]] for (uint h2 = 0u; h2 < 2u; ++h2) {
+                        uint vh, vl, vt;
+                        bf16_slice4_centered_radix128((h2 == 0u) ? vp0 : vp2, (h2 == 0u) ? vp1 : vp3, ev, vh, vl, vt);
+                        lds_work[base_v + h2]        = vh;
+                        lds_work[512u + base_v + h2] = vl;
+                        t8 |= vt << (h2 << 2u);
+                    }
+                    t8 <<= c0;
+                    t8 |= subgroupShuffleXor(t8, 2u);
+                    t8 |= subgroupShuffleXor(t8, 1u);
+                    if (sub4 == 0u) {
+                        lds_k_meta[d_loc * 2u + 0u] = ev;
+                        lds_k_meta[d_loc * 2u + 1u] = t8;
+                    }
+                }
+                barrier();
+
+                bool wide_sg = (num_sg >= 8u);
+                uint n_ph_turns = wide_sg ? 1u : 2u;
+                [[dont_unroll]] for (uint ph_turn = 0u; ph_turn < n_ph_turns; ++ph_turn) {
+                    uint n_tasks = wide_sg ? 8u : 4u;
+                    bool sg_act  = (sg_id < n_tasks);
+                    uint ph_eff  = wide_sg ? (sg_id >> 2u) : ph_turn;
+                    uint d_tile  = sg_id & 3u;
+                    uint p_hi_base = ((ph_eff == 0u) ? 1536u : 2048u) + (kh << 3u);
+                    uint p_lo_base = ((ph_eff == 0u) ? 1792u : 2304u) + (kh << 3u);
+
+                    [[dont_unroll]] for (uint ms = 0u; ms < M_SUBS; ++ms) {
+                        [[dont_unroll]] for (uint ns = 0u; ns < N_SUBS; ++ns) {
+                            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_fold =
+                                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                            if (sg_act) {
+                                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_hh =
+                                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_ll =
+                                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_ss =
+                                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                                uint a_off = ms * SPEC_CM_M * 16u;
+                                uint b_off = (d_tile * 16u + ns * SPEC_CM_N) * D_SLICE_U32;
+                                [[dont_unroll]] for (uint ks = 0u; ks < K_SUBS; ++ks) {
+                                    uint k_off = ks * K_STEP_U32;
+                                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mAh, mAl;
+                                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mBh, mBl;
+                                    coopMatLoad(mAh, lds_work, p_hi_base + a_off + k_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                                    coopMatLoad(mBh, lds_work, 0u        + b_off + k_off, D_SLICE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                                    c_hh = coopMatMulAdd(mAh, mBh, c_hh);
+                                    coopMatLoad(mAl, lds_work, p_lo_base + a_off + k_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                                    coopMatLoad(mBl, lds_work, 512u      + b_off + k_off, D_SLICE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                                    c_ll = coopMatMulAdd(mAl, mBl, c_ll);
+                                    mAh += mAl;
+                                    mBh += mBl;
+                                    c_ss = coopMatMulAdd(mAh, mBh, c_ss);
+                                }
+                                c_fold = (c_hh * 16384) + ((c_ss - c_hh - c_ll) * 128) + c_ll;
+                            }
+                            barrier();
+
+                            // Disjoint staging when !IS_FULL_16X16 (SPEC_CM_M == 8 -> 8x64 = 512 words fits inside [1024..1535]!)
+                            bool in_sub = IS_FULL_16X16 || (
+                                (o_row >= ms * SPEC_CM_M) && (o_row < (ms + 1u) * SPEC_CM_M) &&
+                                (o_lane16 >= ns * SPEC_CM_N) && (o_lane16 < (ns + 1u) * SPEC_CM_N)
+                            );
+                            uint ep_r = lds_row_soft[o_row * 4u + 3u];
+                            [[dont_unroll]] for (uint sp = 0u; sp < 2u; ++sp) {
+                                bool do_store = sg_act && (wide_sg ? (ph_eff == sp) : ((d_tile >> 1u) == sp));
+                                if (do_store) {
+                                    uint dst_base   = (IS_FULL_16X16 && wide_sg) ? 0u : 1024u;
+                                    uint dst_stride = wide_sg ? 64u : 32u;
+                                    uint tile_col   = wide_sg ? (d_tile * 16u) : ((d_tile & 1u) * 16u);
+                                    uint row_off    = IS_FULL_16X16 ? 0u : 0u;
+                                    coopMatStore(c_fold, lds_work, dst_base + row_off + tile_col + ns * SPEC_CM_N, dst_stride, gl_CooperativeMatrixLayoutRowMajor);
+                                }
+                                barrier();
+                                if (in_sub) {
+                                    uint n_subs  = wide_sg ? 4u : 2u;
+                                    uint src_b   = (IS_FULL_16X16 && wide_sg) ? 0u : 1024u;
+                                    uint src_str = wide_sg ? 64u : 32u;
+                                    uint local_r = IS_FULL_16X16 ? o_row : (o_row - ms * SPEC_CM_M);
+                                    uint d_base  = wide_sg ? 0u : (sp << 5u);
+                                    bool is_bot  = ((wide_sg ? sp : ph_turn) == 1u);
+                                    int  sh_p    = is_bot ? 0 : 14;
+                                    [[dont_unroll]] for (uint sub = 0u; sub < n_subs; ++sub) {
+                                        uint d_loc   = d_base + (sub << 4u) + o_lane16;
+                                        uint reg_idx = (d64 << 2u) + (d_loc >> 4u);
+                                        int  pv_val  = int(lds_work[src_b + local_r * src_str + (sub << 4u) + o_lane16]);
+                                        uint tmask   = is_bot ? lds_k_meta[d_loc * 2u + 1u] : 0u;
+                                        bool do_dot  = (pv_val != 0);
+                                        if (do_dot || tmask != 0u) {
+                                            StickyAccI64 oa = flash_attn_unpack_sticky_uvec3(
+                                                flash_attn_read_o_reg(reg_idx, o0, o1, o2, o3, o4, o5, o6, o7)
+                                            );
+                                            uint d_abs   = (d64 << 6u) + d_loc;
+                                            uint d_pair  = d_abs >> 1u;
+                                            uint d_hsh   = (d_abs & 1u) << 4u;
+                                            [[dont_unroll]] while (do_dot || tmask != 0u) {
+                                                StickyAccI64 term = sticky_i64_zero();
+                                                if (do_dot) {
+                                                    do_dot = false;
+                                                    int e2 = int(ep_r) + int(lds_k_meta[d_loc * 2u]) - 292 + sh_p;
+                                                    term = sticky_i64_from_s64(s64_from_i32(pv_val), e2);
+                                                } else {
+                                                    uint b = uint(findLSB(tmask));
+                                                    tmask &= tmask - 1u;
+                                                    uint w_idx = o_row * 16u + (kh << 3u) + (b >> 2u);
+                                                    uint sh8 = (b & 3u) << 3u;
+                                                    int lh0 = bitfieldExtract(int(lds_work[1536u + w_idx]), int(sh8), 8);
+                                                    int ll0 = bitfieldExtract(int(lds_work[1792u + w_idx]), int(sh8), 8);
+                                                    int lh1 = bitfieldExtract(int(lds_work[2048u + w_idx]), int(sh8), 8);
+                                                    int ll1 = bitfieldExtract(int(lds_work[2304u + w_idx]), int(sh8), 8);
+                                                    int p28 = ((lh0 * 128 + ll0) << 14) + (lh1 * 128 + ll1);
+                                                    if (p28 != 0 && b < k_sub_cnt) {
+                                                        uint v16 = (val_cache_buf.data[kv_head_pair_base + (kv_start + k_sub_base + b) * d_pairs + d_pair] >> d_hsh) & 0xFFFFu;
+                                                        term = flash_attn_p28_times_sticky_val(p28, ep_r, sticky_i64_from_bf16_bits(v16));
+                                                    }
+                                                }
+                                                oa = sticky_merge_i64(oa, term);
+                                            }
+                                            flash_attn_write_o_reg(reg_idx, flash_attn_pack_sticky_uvec3(oa), o0, o1, o2, o3, o4, o5, o6, o7);
+                                        }
+                                    }
+                                }
+                                barrier();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Rolled Epilogue: single final inv_norm scale + BF16 RNE writeback
+    uint q_tok  = q_tok_base + (o_row >> push_cfg.g_pack_shift);
+    uint q_head = q_head_base + (o_row & g_mask);
+    if (q_tok < push_cfg.n_q && q_head < push_cfg.n_q_heads) {
+        float l_final = uintBitsToFloat(lds_row_soft[o_row * 4u + 1u]);
+        precise float inv_l = (l_final > 0.0) ? (1.0 / l_final) : 0.0;
+        uint inv_l_b  = floatBitsToUint(inv_l);
+        uint out_pair_base = (q_tok * push_cfg.n_q_heads + q_head) * d_pairs;
+        uint n_o_regs = head_dim >> 4u;
+        [[dont_unroll]] for (uint i = 0u; i < n_o_regs; ++i) {
+            uint d_abs = (i << 4u) + o_lane16;
+            StickyAccI64 oa = flash_attn_scale_sticky_by_f32_bits(
+                flash_attn_unpack_sticky_uvec3(flash_attn_read_o_reg(i, o0, o1, o2, o3, o4, o5, o6, o7)),
+                inv_l_b
+            );
+            uint b16 = sticky_i64_to_bf16_rne(oa);
+            uint partner = subgroupShuffleXor(b16, 1u);
+            if ((o_lane16 & 1u) == 0u) {
+                output_buf.data[out_pair_base + (d_abs >> 1u)] = (b16 & 0xFFFFu) | ((partner & 0xFFFFu) << 16u);
+            }
+        }
+    }
+}

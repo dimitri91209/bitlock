@@ -192,6 +192,246 @@
       "spv_bytes": 180640,
       "storage_profile": "full"
     },
+    "attn_flash_gqa_bf16_coop_full": {
+      "entrypoint": "attn_flash_gqa_bf16_coop",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_bf16_coop.comp",
+      "sha256": "a1a0c3e9f784a410266ae4c00a8125d839cb5cc551b915d15a6ea6ad09626b9b",
+      "shared_memory_bytes": 16128,
+      "spv": "attn_flash_gqa_bf16_coop_full.spv",
+      "spv_bytes": 111336,
+      "storage_profile": "full"
+    },
+    "attn_flash_gqa_bf16_core13_core13": {
+      "entrypoint": "attn_flash_gqa_bf16_core13",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_bf16_core13.comp",
+      "sha256": "9866c2e514aea3b2f378178f63e047d9364c53793891f710f0968a6a5c2629f4",
+      "shared_memory_bytes": 10240,
+      "spv": "attn_flash_gqa_bf16_core13_core13.spv",
+      "spv_bytes": 90080,
+      "storage_profile": "core13"
+    },
+    "attn_flash_gqa_bf16_core13_full": {
+      "entrypoint": "attn_flash_gqa_bf16_core13",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_bf16_core13.comp",
+      "sha256": "9866c2e514aea3b2f378178f63e047d9364c53793891f710f0968a6a5c2629f4",
+      "shared_memory_bytes": 10240,
+      "spv": "attn_flash_gqa_bf16_core13_full.spv",
+      "spv_bytes": 90080,
+      "storage_profile": "full"
+    },
+    "attn_flash_gqa_bf16_sdot_core13": {
+      "entrypoint": "attn_flash_gqa_bf16_sdot",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_bf16_sdot.comp",
+      "sha256": "ded212eb587ba6b1ddc7212aef24a25846eab484576c71b18a150037b30225d3",
+      "shared_memory_bytes": 10240,
+      "spv": "attn_flash_gqa_bf16_sdot_core13.spv",
+      "spv_bytes": 85120,
+      "storage_profile": "core13"
+    },
+    "attn_flash_gqa_bf16_sdot_full": {
+      "entrypoint": "attn_flash_gqa_bf16_sdot",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_bf16_sdot.comp",
+      "sha256": "ded212eb587ba6b1ddc7212aef24a25846eab484576c71b18a150037b30225d3",
+      "shared_memory_bytes": 10240,
+      "spv": "attn_flash_gqa_bf16_sdot_full.spv",
+      "spv_bytes": 85120,
+      "storage_profile": "full"
+    },
+    "attn_flash_gqa_fp16_coop_full": {
+      "entrypoint": "attn_flash_gqa_fp16_coop",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_fp16_coop.comp",
+      "sha256": "0a15c1831cb1e4cc91a4f21e2eca04898ac430e4c3be864afbf099e207b272f9",
+      "shared_memory_bytes": 16128,
+      "spv": "attn_flash_gqa_fp16_coop_full.spv",
+      "spv_bytes": 117848,
+      "storage_profile": "full"
+    },
+    "attn_flash_gqa_fp16_core13_core13": {
+      "entrypoint": "attn_flash_gqa_fp16_core13",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_fp16_core13.comp",
+      "sha256": "212f53f48131a7bd611ff10cdfc6eed15ec7a4897a4988f2e8e72c53b01ae760",
+      "shared_memory_bytes": 10240,
+      "spv": "attn_flash_gqa_fp16_core13_core13.spv",
+      "spv_bytes": 98272,
+      "storage_profile": "core13"
+    },
+    "attn_flash_gqa_fp16_core13_full": {
+      "entrypoint": "attn_flash_gqa_fp16_core13",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_fp16_core13.comp",
+      "sha256": "212f53f48131a7bd611ff10cdfc6eed15ec7a4897a4988f2e8e72c53b01ae760",
+      "shared_memory_bytes": 10240,
+      "spv": "attn_flash_gqa_fp16_core13_full.spv",
+      "spv_bytes": 98272,
+      "storage_profile": "full"
+    },
+    "attn_flash_gqa_fp16_sdot_core13": {
+      "entrypoint": "attn_flash_gqa_fp16_sdot",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_fp16_sdot.comp",
+      "sha256": "523abe3e4a6a19836661d56fe52ddd6eebbf0560e07f5a7bbefde32f26d87b92",
+      "shared_memory_bytes": 10240,
+      "spv": "attn_flash_gqa_fp16_sdot_core13.spv",
+      "spv_bytes": 93232,
+      "storage_profile": "core13"
+    },
+    "attn_flash_gqa_fp16_sdot_full": {
+      "entrypoint": "attn_flash_gqa_fp16_sdot",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_fp16_sdot.comp",
+      "sha256": "523abe3e4a6a19836661d56fe52ddd6eebbf0560e07f5a7bbefde32f26d87b92",
+      "shared_memory_bytes": 10240,
+      "spv": "attn_flash_gqa_fp16_sdot_full.spv",
+      "spv_bytes": 93232,
+      "storage_profile": "full"
+    },
+    "attn_flash_gqa_fp32_coop_full": {
+      "entrypoint": "attn_flash_gqa_fp32_coop",
+      "local_size": [
+        256,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_fp32_coop.comp",
+      "sha256": "32b8ecece59836e20ed92bfc0d1ea7338846b97a69deb4a60bd85bd41584d330",
+      "shared_memory_bytes": 15104,
+      "spv": "attn_flash_gqa_fp32_coop_full.spv",
+      "spv_bytes": 95104,
+      "storage_profile": "full"
+    },
+    "attn_flash_gqa_fp32_core13_core13": {
+      "entrypoint": "attn_flash_gqa_fp32_core13",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_fp32_core13.comp",
+      "sha256": "a1e05019df2c9becc4e233d559ef6f600ffdf4ed47326d97cc8750fba4b56723",
+      "shared_memory_bytes": 11008,
+      "spv": "attn_flash_gqa_fp32_core13_core13.spv",
+      "spv_bytes": 95552,
+      "storage_profile": "core13"
+    },
+    "attn_flash_gqa_fp32_core13_full": {
+      "entrypoint": "attn_flash_gqa_fp32_core13",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_fp32_core13.comp",
+      "sha256": "a1e05019df2c9becc4e233d559ef6f600ffdf4ed47326d97cc8750fba4b56723",
+      "shared_memory_bytes": 11008,
+      "spv": "attn_flash_gqa_fp32_core13_full.spv",
+      "spv_bytes": 95552,
+      "storage_profile": "full"
+    },
+    "attn_flash_gqa_fp32_sdot_core13": {
+      "entrypoint": "attn_flash_gqa_fp32_sdot",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "core13",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_fp32_sdot.comp",
+      "sha256": "5ba6239e219eb366f741edd95f8409dff9ce686fb5758328ca177b0b92f67477",
+      "shared_memory_bytes": 11008,
+      "spv": "attn_flash_gqa_fp32_sdot_core13.spv",
+      "spv_bytes": 92008,
+      "storage_profile": "core13"
+    },
+    "attn_flash_gqa_fp32_sdot_full": {
+      "entrypoint": "attn_flash_gqa_fp32_sdot",
+      "local_size": [
+        128,
+        1,
+        1
+      ],
+      "profile": "desktop",
+      "push_constant_bytes": 56,
+      "rel_source": "backbone/gqa/attn_flash_gqa_fp32_sdot.comp",
+      "sha256": "5ba6239e219eb366f741edd95f8409dff9ce686fb5758328ca177b0b92f67477",
+      "shared_memory_bytes": 11008,
+      "spv": "attn_flash_gqa_fp32_sdot_full.spv",
+      "spv_bytes": 92008,
+      "storage_profile": "full"
+    },
     "backbone_add2_rmsnorm_bf16_core13": {
       "entrypoint": "backbone_add2_rmsnorm_bf16",
       "local_size": [

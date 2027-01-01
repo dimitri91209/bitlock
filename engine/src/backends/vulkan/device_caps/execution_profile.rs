@@ -8,8 +8,10 @@
 //! and `crate::next_gen_runtime`.
 //! Calls: `super::types_and_overrides`, `crate::backends::vulkan::loader`.
 
+use super::device_creation_and_memory::auto_default_compute_units_for_device_type;
 use super::types_and_overrides::*;
 use crate::backends::vulkan::loader::*;
+use crate::next_gen_runtime::abi::FormatId;
 
 /// Immutable, deterministic Vulkan execution profile constructed once at device initialization.
 ///
@@ -37,6 +39,12 @@ pub struct VulkanExecProfile {
     pub coop_bf16_shape: Option<CoopMatShape>,
     pub use_push_descriptors: bool,
     pub use_bda: bool,
+    /// Portable GPU Compute Unit / SM / shader-core count queried at startup or overridden via
+    /// `BITLOCK_VK_NUM_CUS` (`H5`).
+    pub detected_compute_units: u32,
+    /// `true` when 8-bit & 16-bit storage + integer arithmetic are available for `next_gen/**`
+    /// shaders independent of `shaderInt64` and `bufferDeviceAddress` (`H2`).
+    pub supports_nextgen_full_storage: bool,
 }
 
 fn select_preferred_coop_shape(
@@ -209,12 +217,10 @@ impl VulkanExecProfile {
                 ),
             };
 
-        let hw_full_storage = caps.storage_8bit
-            && caps.storage_16bit
-            && caps.shader_int8
-            && caps.shader_int16
-            && caps.shader_int64
-            && caps.buffer_device_address;
+        let hw_nextgen_full_storage =
+            caps.storage_8bit && caps.storage_16bit && caps.shader_int8 && caps.shader_int16;
+        let hw_full_storage =
+            hw_nextgen_full_storage && caps.shader_int64 && caps.buffer_device_address;
 
         let storage_profile = match overrides.force_storage {
             None => {
@@ -236,25 +242,32 @@ impl VulkanExecProfile {
             Some(VulkanStorageProfile::Core13) => VulkanStorageProfile::Core13,
         };
 
+        let supports_nextgen_full_storage = match overrides.force_storage {
+            Some(VulkanStorageProfile::Core13) => false,
+            _ => hw_nextgen_full_storage,
+        };
+
         let mut storage_flags = 0u32;
-        if storage_profile == VulkanStorageProfile::Full {
+        if supports_nextgen_full_storage {
             if caps.storage_8bit && caps.shader_int8 {
                 storage_flags |= VULKAN_STORAGE_FLAG_8BIT;
             }
             if caps.storage_16bit && caps.shader_int16 {
                 storage_flags |= VULKAN_STORAGE_FLAG_16BIT;
             }
-            if caps.shader_int64 {
-                storage_flags |= VULKAN_STORAGE_FLAG_INT64;
-            }
-            if caps.buffer_device_address {
-                storage_flags |= VULKAN_STORAGE_FLAG_BDA;
-            }
             if caps.shader_float16 {
                 storage_flags |= VULKAN_STORAGE_FLAG_FLOAT16;
             }
             if caps.shader_bfloat16_type {
                 storage_flags |= VULKAN_STORAGE_FLAG_BFLOAT16;
+            }
+        }
+        if storage_profile == VulkanStorageProfile::Full {
+            if caps.shader_int64 {
+                storage_flags |= VULKAN_STORAGE_FLAG_INT64;
+            }
+            if caps.buffer_device_address {
+                storage_flags |= VULKAN_STORAGE_FLAG_BDA;
             }
         }
 
@@ -356,7 +369,15 @@ impl VulkanExecProfile {
         } else {
             let preferred_cap = match storage_profile {
                 VulkanStorageProfile::Full => 256u32,
-                VulkanStorageProfile::Core13 => 128u32,
+                VulkanStorageProfile::Core13 => {
+                    if caps.max_compute_work_group_invocations >= 256
+                        && caps.max_compute_shared_memory_size >= 16_384
+                    {
+                        256u32
+                    } else {
+                        128u32
+                    }
+                }
             };
             let eff_max = hw_max_wg_x.min(preferred_cap);
             if eff_max >= 256 {
@@ -384,7 +405,7 @@ impl VulkanExecProfile {
             16_384.min(caps.max_compute_shared_memory_size)
         };
 
-        let bf16_two_plane_coop_sint8_shape = if storage_profile == VulkanStorageProfile::Full
+        let bf16_two_plane_coop_sint8_shape = if supports_nextgen_full_storage
             && prefill_int_tier == VulkanTier::TierA
             && caps.cooperative_matrix
             && caps.coop_mat_compute_stage
@@ -406,6 +427,19 @@ impl VulkanExecProfile {
         } else {
             None
         };
+
+        let detected_compute_units = parse_env_compute_units_override()?
+            .unwrap_or_else(|| {
+                if caps.detected_compute_units > 0 {
+                    caps.detected_compute_units
+                } else {
+                    auto_default_compute_units_for_device_type(caps.device_type)
+                }
+            })
+            .clamp(
+                1,
+                crate::common::hardware_specs::MAX_CONFIGURABLE_COMPUTE_UNITS,
+            );
 
         Ok(Self {
             decode_tier,
@@ -436,6 +470,8 @@ impl VulkanExecProfile {
             },
             use_push_descriptors: caps.push_descriptor && caps.max_push_descriptors >= 8,
             use_bda: storage_profile == VulkanStorageProfile::Full && caps.buffer_device_address,
+            detected_compute_units,
+            supports_nextgen_full_storage,
         })
     }
 
@@ -448,16 +484,18 @@ impl VulkanExecProfile {
             }
         };
         format!(
-            "Vulkan {}.{}.{} | {} | decode={} prefill(int={},fp16={},bf16={}) | {} | wg={} sg={}(pin={}) | cm(i8={},f16={},bf16={}) | push_desc={} bda={} dmabuf={} host_ext={}",
+            "Vulkan {}.{}.{} | {} | cus={} | decode={} prefill(int={},fp16={},bf16={}) | {}(ng_full={}) | wg={} sg={}(pin={}) | cm(i8={},f16={},bf16={}) | push_desc={} bda={} dmabuf={} host_ext={}",
             vk_api_version_major(caps.api_version),
             vk_api_version_minor(caps.api_version),
             vk_api_version_patch(caps.api_version),
             caps.device_name,
+            self.detected_compute_units,
             self.decode_tier.as_str(),
             self.prefill_int_tier.as_str(),
             self.prefill_fp16_tier.as_str(),
             self.prefill_bf16_tier.as_str(),
             self.storage_profile.as_str(),
+            self.supports_nextgen_full_storage,
             self.default_local_size_x,
             self.target_subgroup_size,
             self.require_subgroup_size_control,
@@ -472,31 +510,57 @@ impl VulkanExecProfile {
     }
 
     /// Return `true` when `Tier A` `SINT8 × SINT8 -> SINT32` `VK_KHR_cooperative_matrix` shaders
-    /// may execute (`Full` storage profile, `target_subgroup_size >= 32` for `32`-lane subgroup
-    /// `CoopMat` staging/shuffles, and symmetric `SINT8 × SINT8` matrix operands).
+    /// may execute (`supports_nextgen_full_storage`, `target_subgroup_size in {16, 32, 64}` per `H1`
+    /// unlocking Intel Arc Xe/Xe2 `SG = 16`, and symmetric `SINT8 × SINT8` matrix operands).
     ///
     /// Used by: `crate::next_gen_runtime` Tier-A `CoopMat` dispatch gating.
     /// Calls: None.
     #[inline]
     pub fn can_use_tier_a_int8(&self) -> bool {
-        self.storage_profile == VulkanStorageProfile::Full
+        self.supports_nextgen_full_storage
             && self.prefill_int_tier == VulkanTier::TierA
-            && self.target_subgroup_size >= 32
+            && self.target_subgroup_size >= 16
+            && self.target_subgroup_size <= 64
             && self.coop_int8_shape.is_some_and(|sh| {
                 sh.a_type == VK_COMPONENT_TYPE_SINT8_KHR
                     && sh.b_type == VK_COMPONENT_TYPE_SINT8_KHR
             })
     }
 
+    /// Return `true` when Tier B (`OpSDot`) or Tier C (`Core 1.3`) register-tiled multi-token
+    /// Verify satisfies the self-speculative decode roofline (`T_verify_bc(N=4) < 4 * T_direct_bc(N=1)`)
+    /// for `format_id` (`H3`).
+    ///
+    /// Dense `Nvfp4E2M1Delta4Scales` is formally proved `DirectOnly` (`nvfp4_self_spec_byte_regression_k2_k3`)
+    /// and returns `false`; `Passthrough` and `Bf16ChainedPopcount12OctDirect` have no split-draft path.
+    ///
+    /// Used by: `crate::next_gen_runtime::transformer_runner`.
+    /// Calls: None.
+    #[inline]
+    pub fn supports_tier_bc_register_tiled_speculative(&self, format_id: FormatId) -> bool {
+        if self.target_subgroup_size < 8 || self.max_shared_mem_bytes < 8_192 {
+            return false;
+        }
+        matches!(
+            format_id,
+            FormatId::Bf16SubtractiveSevenOctave
+                | FormatId::Fp16SubtractiveFourOctave
+                | FormatId::Fp32SevenOctaveSplitDraft
+                | FormatId::Fp8E4M3SevenOctaveSplitDraft
+                | FormatId::Int8Centered7BitSwarTile
+                | FormatId::GptqInt4SplitThreeBitCore
+        )
+    }
+
     /// Return `true` when `BF16` two-plane (`subfmt 32`) `Tier A` `SINT8 × SINT8 + SINT32 -> SINT32`
-    /// `VK_KHR_cooperative_matrix` shaders may execute (`Profile_Full`, `target_subgroup_size >= 16`,
-    /// `max_shared_mem_bytes >= 16_384`, and `sh.m * sh.n <= 8 * target_subgroup_size`).
+    /// `VK_KHR_cooperative_matrix` shaders may execute (`supports_nextgen_full_storage`,
+    /// `target_subgroup_size >= 16`, `max_shared_mem_bytes >= 16_384`, and `sh.m * sh.n <= 8 * target_subgroup_size`).
     ///
     /// Used by: `VulkanExecProfile::bf16_two_plane_coop_wg_subgrid` and Tier-A capability checks.
     /// Calls: None.
     #[inline]
     pub fn can_use_bf16_two_plane_tier_a_sint8(&self) -> bool {
-        self.storage_profile == VulkanStorageProfile::Full
+        self.supports_nextgen_full_storage
             && self.prefill_int_tier == VulkanTier::TierA
             && self.target_subgroup_size >= 16
             && self.max_shared_mem_bytes >= 16_384

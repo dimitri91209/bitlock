@@ -13,6 +13,7 @@
 #extension GL_EXT_control_flow_attributes              : require
 
 #include "common_abi.glsl"
+#include "nextgen_coopmat_5shape_common.glsl"
 #include "fp16_dual_bfp16_exact.glsl"
 #include "fp16_fixed128.glsl"
 #include "fp16_fixed128_f32_bias.glsl"
@@ -71,7 +72,13 @@ void main() {
     }
     barrier();
 
-    uint n_cm_tiles = N_TILE / SPEC_CM_N; // 1 when SPEC_CM_N == 16
+    uint m_cm_tiles     = COOPMAT_M_SUBTILES;
+    uint n_cm_tiles     = coopmat_subtiles_for_extent(N_TILE, SPEC_CM_N);
+    uint m_cm_shift     = uint(findLSB(SPEC_CM_M));
+    uint n_cm_dim_shift = uint(findLSB(SPEC_CM_N));
+    uint n_cm_shift     = uint(findLSB(n_cm_tiles));
+    uint n_cm_mask      = n_cm_tiles - 1u;
+    uint total_cm_tiles = m_cm_tiles * n_cm_tiles;
 
     [[dont_unroll]] for (uint blk = 0u; blk < pc.num_blk64; ++blk) {
         uint k_base = blk << 6u;
@@ -151,8 +158,9 @@ void main() {
         }
         barrier();
 
-        // Step 3: 3-pass Karatsuba SINT8 CoopMat (0=W_hi*X_hi, 1=W_lo*X_lo, 2=(W_hi+W_lo)*(X_hi+X_lo))
-        [[dont_unroll]] for (uint n_sub_base = 0u; n_sub_base < n_cm_tiles; n_sub_base += num_sg) {
+        // Step 3: 3-pass Karatsuba SINT8 CoopMat (0=W_hi*X_hi, 1=W_lo*X_lo, 2=(W_hi-W_lo)*(X_hi-X_lo))
+        // Universal 5-shape sub-tile loop over `m_cm_tiles x n_cm_tiles` (`COOPMAT_M_SUBTILES` x `n_cm_tiles`).
+        [[dont_unroll]] for (uint tile_base = 0u; tile_base < total_cm_tiles; tile_base += num_sg) {
             coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_hi =
                 coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
             coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_lo =
@@ -160,8 +168,10 @@ void main() {
             coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> c_sum =
                 coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
 
-            uint my_n_sub  = n_sub_base + sg_id;
-            bool sg_active = (my_n_sub < n_cm_tiles);
+            uint my_tile   = tile_base + sg_id;
+            bool sg_active = (my_tile < total_cm_tiles);
+            uint my_m_sub  = my_tile >> n_cm_shift;
+            uint my_n_sub  = my_tile & n_cm_mask;
 
             [[dont_unroll]] for (uint kpass = 0u; kpass < 3u; ++kpass) {
                 if (kpass == 2u) {
@@ -195,7 +205,7 @@ void main() {
                         }
                         uint xh, xl, xt4;
                         fp16_slice4_signed_mag_r128(p0, p1, lds_ex[lt], xh, xl, xt4);
-                        if (kpass == 0u && xt4 != 0u) {
+                        if (tile_base == 0u && kpass == 0u && xt4 != 0u) {
                             if (cw < 8u) {
                                 atomicOr(lds_xt_lo[lt], xt4 << (cw << 2u));
                             } else {
@@ -211,12 +221,13 @@ void main() {
                 if (sg_active) {
                     coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> mA;
                     coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> mB;
+                    uint w_off = (my_m_sub * SPEC_CM_M) * STRIDE_U32;
                     uint a_off = (my_n_sub * SPEC_CM_N) * STRIDE_U32;
                     for (uint ks = 0u; ks < 64u; ks += SPEC_CM_K) {
                         if (kpass == 1u) {
-                            coopMatLoad(mA, lds_w_lo, ks >> 2u, STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(mA, lds_w_lo, w_off + (ks >> 2u), STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
                         } else {
-                            coopMatLoad(mA, lds_w_hi, ks >> 2u, STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(mA, lds_w_hi, w_off + (ks >> 2u), STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
                         }
                         coopMatLoad(mB, lds_a_or_c, a_off + (ks >> 2u), STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
                         if (kpass == 0u) {
@@ -231,15 +242,16 @@ void main() {
                 barrier();
             }
 
-            if (n_sub_base + num_sg < n_cm_tiles) {
+            // Restore lds_w_hi = (W_hi - W_lo) + W_lo (mod 256 per byte) when additional sub-tile passes remain.
+            if (tile_base + num_sg < total_cm_tiles) {
                 for (uint idx = tid; idx < 16u * 16u; idx += SPEC_LOCAL_SIZE_X) {
                     uint r  = idx >> 4u;
                     uint cw = idx & 15u;
                     uint o  = r * STRIDE_U32 + cw;
                     uint x = lds_w_hi[o];
                     uint y = lds_w_lo[o];
-                    uint even = (((x & 0x00FF00FFu) | 0x01000100u) - (y & 0x00FF00FFu)) & 0x00FF00FFu;
-                    uint odd  = ((((x >> 8u) & 0x00FF00FFu) | 0x01000100u) - ((y >> 8u) & 0x00FF00FFu)) & 0x00FF00FFu;
+                    uint even = ((x & 0x00FF00FFu) + (y & 0x00FF00FFu)) & 0x00FF00FFu;
+                    uint odd  = (((x >> 8u) & 0x00FF00FFu) + ((y >> 8u) & 0x00FF00FFu)) & 0x00FF00FFu;
                     lds_w_hi[o] = even | (odd << 8u);
                 }
             }
@@ -247,7 +259,7 @@ void main() {
             c_sum = c_hi + c_lo - c_sum;
             [[dont_unroll]] for (uint part = 0u; part < 3u; ++part) {
                 if (sg_active) {
-                    uint c_off = my_n_sub * SPEC_CM_N;
+                    uint c_off = (my_m_sub * SPEC_CM_M) * N_TILE + (my_n_sub * SPEC_CM_N);
                     if (part == 0u) {
                         coopMatStore(c_hi,  lds_a_or_c, c_off, N_TILE, gl_CooperativeMatrixLayoutRowMajor);
                     } else if (part == 1u) {
@@ -260,11 +272,12 @@ void main() {
 
                 int sh_exp = (part == 0u) ? 14 : ((part == 1u) ? 7 : 0);
                 [[dont_unroll]] for (uint idx = tid; idx < 16u * N_TILE; idx += SPEC_LOCAL_SIZE_X) {
-                    uint r  = idx >> 4u;
-                    uint lt = idx & 15u;
-                    uint gt = tok_base + lt;
-                    uint gr = (m_tile << 4u) + r;
-                    if (gt < pc.N && gr < pc.M) {
+                    uint r         = idx >> 4u;
+                    uint lt        = idx & 15u;
+                    uint cell_tile = ((r >> m_cm_shift) << n_cm_shift) | (lt >> n_cm_dim_shift);
+                    uint gt        = tok_base + lt;
+                    uint gr        = (m_tile << 4u) + r;
+                    if (gt < pc.N && gr < pc.M && cell_tile >= tile_base && cell_tile < tile_base + num_sg) {
                         int dot_val = int(lds_a_or_c[idx]);
                         if (dot_val != 0) {
                             int e2 = int(lds_ew[r]) + int(lds_ex[lt]) - 56 + sh_exp;

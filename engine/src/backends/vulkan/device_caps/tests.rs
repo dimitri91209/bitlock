@@ -65,6 +65,7 @@ fn synthetic_full_caps() -> VulkanDeviceCaps {
         external_memory_fd: false,
         external_semaphore_fd: false,
         portability_subset: false,
+        detected_compute_units: 64,
         enabled_extensions: Vec::new(),
         memory_types: VulkanMemoryTypes {
             device_local_type_index: 0,
@@ -116,7 +117,7 @@ fn test_coop_bf16_requires_shader_bfloat16_type() {
 }
 
 #[test]
-fn test_coop_int8_rejects_sint8_uint8_only_and_subgroup_under_32() {
+fn test_coop_int8_accepts_sg16_and_rejects_sint8_uint8_only_or_sg8() {
     let mut caps_mixed_only = synthetic_full_caps();
     caps_mixed_only.coop_mat_shapes.push(CoopMatShape {
         m: 16,
@@ -136,7 +137,7 @@ fn test_coop_int8_rejects_sint8_uint8_only_and_subgroup_under_32() {
     assert_eq!(prof_mixed.prefill_int_tier, VulkanTier::TierB);
     assert!(!prof_mixed.can_use_tier_a_int8());
 
-    // Symmetric SINT8 x SINT8 with SG = 16 (e.g. Intel Xe / Mali) disables 32-lane Tier A INT8 CoopMat.
+    // H1: Symmetric SINT8 x SINT8 with SG = 16 (Intel Arc Xe/Xe2) enables Tier A INT8 CoopMat.
     let mut caps_sg16 = synthetic_full_caps();
     caps_sg16.default_subgroup_size = 16;
     caps_sg16.min_subgroup_size = 8;
@@ -155,7 +156,19 @@ fn test_coop_int8_rejects_sint8_uint8_only_and_subgroup_under_32() {
             .expect("SG=16 profile must build");
     assert_eq!(prof_sg16.target_subgroup_size, 16);
     assert!(prof_sg16.coop_int8_shape.is_some());
-    assert!(!prof_sg16.can_use_tier_a_int8());
+    assert!(prof_sg16.can_use_tier_a_int8());
+
+    // SG = 8 still rejects Tier A INT8 CoopMat cleanly.
+    let prof_sg8 = VulkanExecProfile::from_caps_with_overrides(
+        &caps_sg16,
+        VulkanProfileOverrides {
+            force_subgroup_size: Some(8),
+            ..VulkanProfileOverrides::default()
+        },
+    )
+    .expect("SG=8 profile must build");
+    assert_eq!(prof_sg8.target_subgroup_size, 8);
+    assert!(!prof_sg8.can_use_tier_a_int8());
 
     // Same SINT8 x SINT8 shape when SG = 32 is supported enables Tier A INT8 CoopMat.
     caps_sg16.max_subgroup_size = 32;
@@ -164,6 +177,94 @@ fn test_coop_int8_rejects_sint8_uint8_only_and_subgroup_under_32() {
             .expect("SG=32 profile must build");
     assert_eq!(prof_sg32.target_subgroup_size, 32);
     assert!(prof_sg32.can_use_tier_a_int8());
+}
+
+#[test]
+fn test_h2_nextgen_full_storage_decoupled_from_int64_and_bda() {
+    // Apple Silicon / MoltenVK-like caps: 8-bit/16-bit storage without shader_int64 or BDA.
+    let mut caps = synthetic_full_caps();
+    caps.shader_int64 = false;
+    caps.buffer_device_address = false;
+    caps.max_compute_work_group_invocations = 256;
+    caps.max_compute_work_group_size = [256, 256, 64];
+    caps.max_compute_shared_memory_size = 16_384;
+    caps.coop_mat_shapes.push(CoopMatShape {
+        m: 16,
+        n: 16,
+        k: 16,
+        a_type: VK_COMPONENT_TYPE_SINT8_KHR,
+        b_type: VK_COMPONENT_TYPE_SINT8_KHR,
+        c_type: VK_COMPONENT_TYPE_SINT32_KHR,
+        result_type: VK_COMPONENT_TYPE_SINT32_KHR,
+    });
+
+    let prof =
+        VulkanExecProfile::from_caps_with_overrides(&caps, VulkanProfileOverrides::default())
+            .expect("profile must build without shader_int64/BDA");
+    assert_eq!(prof.storage_profile, VulkanStorageProfile::Core13);
+    assert!(prof.supports_nextgen_full_storage);
+    assert_eq!(prof.default_local_size_x, 256);
+    assert!(prof.can_use_tier_a_int8());
+    assert_ne!(prof.storage_flags & VULKAN_STORAGE_FLAG_8BIT, 0);
+    assert_ne!(prof.storage_flags & VULKAN_STORAGE_FLAG_16BIT, 0);
+    assert_eq!(prof.storage_flags & VULKAN_STORAGE_FLAG_INT64, 0);
+    assert_eq!(prof.storage_flags & VULKAN_STORAGE_FLAG_BDA, 0);
+
+    // Explicit Core13 override disables supports_nextgen_full_storage and clears storage_flags.
+    let prof_forced_c13 = VulkanExecProfile::from_caps_with_overrides(
+        &caps,
+        VulkanProfileOverrides {
+            force_storage: Some(VulkanStorageProfile::Core13),
+            ..VulkanProfileOverrides::default()
+        },
+    )
+    .expect("forced Core13 profile must build");
+    assert!(!prof_forced_c13.supports_nextgen_full_storage);
+    assert_eq!(prof_forced_c13.storage_flags, 0);
+    assert!(!prof_forced_c13.can_use_tier_a_int8());
+
+    // Low shared memory (< 16 KB) on Core13 keeps default_local_size_x = 128.
+    caps.max_compute_shared_memory_size = 8_192;
+    let prof_low_lds =
+        VulkanExecProfile::from_caps_with_overrides(&caps, VulkanProfileOverrides::default())
+            .expect("low LDS profile must build");
+    assert_eq!(prof_low_lds.default_local_size_x, 128);
+}
+
+#[test]
+fn test_h3_tier_bc_register_tiled_speculative_and_h5_compute_units() {
+    use crate::next_gen_runtime::abi::FormatId;
+    let mut caps = synthetic_full_caps();
+    caps.cooperative_matrix = false;
+    caps.detected_compute_units = 40;
+    let prof = VulkanExecProfile::from_caps_with_overrides(
+        &caps,
+        VulkanProfileOverrides::default(),
+    )
+    .expect("Tier B profile must build");
+    assert_eq!(prof.detected_compute_units, 40);
+    assert!(prof.supports_tier_bc_register_tiled_speculative(FormatId::Bf16SubtractiveSevenOctave));
+    assert!(prof.supports_tier_bc_register_tiled_speculative(FormatId::Fp16SubtractiveFourOctave));
+    assert!(prof.supports_tier_bc_register_tiled_speculative(FormatId::Fp32SevenOctaveSplitDraft));
+    assert!(prof.supports_tier_bc_register_tiled_speculative(FormatId::Fp8E4M3SevenOctaveSplitDraft));
+    assert!(prof.supports_tier_bc_register_tiled_speculative(FormatId::Int8Centered7BitSwarTile));
+    assert!(prof.supports_tier_bc_register_tiled_speculative(FormatId::GptqInt4SplitThreeBitCore));
+    assert!(!prof.supports_tier_bc_register_tiled_speculative(FormatId::Nvfp4E2M1Delta4Scales));
+    assert!(!prof.supports_tier_bc_register_tiled_speculative(FormatId::Passthrough));
+    assert!(!prof.supports_tier_bc_register_tiled_speculative(FormatId::Bf16ChainedPopcount12OctDirect));
+
+    let mut caps_fallback = caps.clone();
+    caps_fallback.detected_compute_units = 0;
+    caps_fallback.device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    let prof_fallback = VulkanExecProfile::from_caps_with_overrides(
+        &caps_fallback,
+        VulkanProfileOverrides::default(),
+    )
+    .expect("integrated fallback profile must build");
+    assert_eq!(
+        prof_fallback.detected_compute_units,
+        crate::common::hardware_specs::DEFAULT_INTEGRATED_COMPUTE_UNITS
+    );
 }
 
 #[test]

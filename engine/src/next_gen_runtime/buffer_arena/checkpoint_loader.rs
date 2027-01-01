@@ -13,7 +13,10 @@ use super::base_quantized_passthrough::{
     bind_base_quantized_2d_passthrough, stack_base_quantized_moe_experts_passthrough,
 };
 use super::sibling_row_stacking::{can_row_stack_headers, stack_sibling_weight_buffers};
-use super::{LoadedNextGenWeight, NextGenModelArena, NextGenTensorDescriptor, ParsedSafetensorsCheckpoint};
+use super::{
+    ContiguousGateUpSlab, LoadedNextGenWeight, NextGenModelArena, NextGenTensorDescriptor,
+    ParsedSafetensorsCheckpoint,
+};
 use crate::backends::vulkan::allocator::VulkanDeviceBuffer;
 use crate::next_gen_runtime::abi::{
     Buffer1Header, Buffer2Header, FormatId, NEXTGEN_TENSOR_ALIGN_BYTES,
@@ -637,6 +640,209 @@ impl NextGenModelArena {
         // 4c. Bind unmodified base `.safetensors` GPTQ INT4 and NVFP4 2D Passthrough tensors.
         bind_base_quantized_2d_passthrough(&parsed, &mut weights);
 
+        // 4d. Build load-time `ContiguousGateUpSlab` entries keyed by dense `layer_idx`
+        //     (`Appendix B.2`, `0` on-disk `.safetensors` changes, `0` extra SSBO bindings):
+        //     - Reuses already row-stacked `gate_up_stacked.weight` (`BF16`/`FP16`) with `0` extra VRAM.
+        //     - For unstacked dense `M2`-eligible pairs (`GPTQ`, `NVFP4`, `INT8`, `FP8`, unstacked `BF16`),
+        //       packs `[gate_buf1 | up_buf1]` and optional `[gate_buf2 | up_buf2]` via one batched GPU copy
+        //       when VRAM headroom permits.
+        let mut contiguous_gate_up_slabs: HashMap<usize, Arc<ContiguousGateUpSlab>> =
+            HashMap::new();
+        let parse_dense_mlp_layer_index = |mlp_prefix: &str| -> Option<usize> {
+            if mlp_prefix.contains("experts.") || mlp_prefix.contains("shared_expert") {
+                return None;
+            }
+            let parts: Vec<&str> = mlp_prefix.split('.').collect();
+            for window in parts.windows(2) {
+                if matches!(window[0], "layers" | "h" | "blocks") {
+                    if let Ok(idx) = window[1].parse::<usize>() {
+                        return Some(idx);
+                    }
+                }
+            }
+            None
+        };
+
+        // Pass 4d-1: Zero-copy reuse of load-time row-stacked `gate_up_stacked.weight`.
+        for (name, w) in &weights {
+            let Some(prefix) = name.strip_suffix(".gate_up_stacked.weight") else {
+                continue;
+            };
+            let Some(layer_idx) = parse_dense_mlp_layer_index(prefix) else {
+                continue;
+            };
+            if w.orig_shape.len() != 2 || w.orig_shape[0] % 32 != 0 {
+                continue;
+            }
+            let intermediate_rows = (w.orig_shape[0] / 2) as u32;
+            let input_cols = w.orig_shape[1] as u32;
+            contiguous_gate_up_slabs.insert(
+                layer_idx,
+                Arc::new(ContiguousGateUpSlab {
+                    format_id: w.format_id,
+                    intermediate_rows,
+                    input_cols,
+                    buf1_combined: Arc::clone(&w.weight_buf1),
+                    up_buf1_u32_offset: 0,
+                    buf2_combined: w.weight_buf2.clone(),
+                    up_buf2_u32_offset: 0,
+                    column_shift_buf: w.column_shift_buf.clone(),
+                }),
+            );
+        }
+
+        // Pass 4d-2: Pair unstacked dense `gate_proj.weight` + `up_proj.weight` into contiguous slabs.
+        let mut separate_gate_up_candidates: Vec<(usize, Arc<LoadedNextGenWeight>, Arc<LoadedNextGenWeight>)> =
+            Vec::new();
+        for (name, gate_w) in &weights {
+            let Some(prefix) = name.strip_suffix(".gate_proj.weight") else {
+                continue;
+            };
+            let Some(layer_idx) = parse_dense_mlp_layer_index(prefix) else {
+                continue;
+            };
+            if contiguous_gate_up_slabs.contains_key(&layer_idx) {
+                continue;
+            }
+            let eligible_fmt = matches!(
+                gate_w.format_id,
+                FormatId::GptqInt4SplitThreeBitCore
+                    | FormatId::Nvfp4E2M1Delta4Scales
+                    | FormatId::Int8Centered7BitSwarTile
+                    | FormatId::Fp8E4M3SevenOctaveSplitDraft
+                    | FormatId::Bf16SubtractiveSevenOctave
+            );
+            if !eligible_fmt {
+                continue;
+            }
+            let up_name = format!("{prefix}.up_proj.weight");
+            let Some(up_w) = weights.get(&up_name) else {
+                continue;
+            };
+            if up_w.format_id != gate_w.format_id
+                || gate_w.orig_shape.len() != 2
+                || up_w.orig_shape != gate_w.orig_shape
+                || gate_w.orig_shape[0] % 16 != 0
+                || gate_w.weight_buf2.is_some() != up_w.weight_buf2.is_some()
+            {
+                continue;
+            }
+            let same_shift = match (&gate_w.column_shift_buf, &up_w.column_shift_buf) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if !same_shift {
+                continue;
+            }
+            separate_gate_up_candidates.push((layer_idx, Arc::clone(gate_w), Arc::clone(up_w)));
+        }
+        separate_gate_up_candidates.sort_by_key(|(idx, _, _)| *idx);
+
+        if !separate_gate_up_candidates.is_empty() {
+            let align_bytes = |n: usize| -> usize {
+                let a = NEXTGEN_TENSOR_ALIGN_BYTES;
+                n.div_ceil(a).saturating_mul(a)
+            };
+            let projected_slab_bytes: u64 = separate_gate_up_candidates
+                .iter()
+                .map(|(_, g, u)| {
+                    let b1 = align_bytes(g.weight_buf1.byte_len) + align_bytes(u.weight_buf1.byte_len);
+                    let b2 = match (&g.weight_buf2, &u.weight_buf2) {
+                        (Some(gb2), Some(ub2)) => {
+                            align_bytes(gb2.byte_len) + align_bytes(ub2.byte_len)
+                        }
+                        _ => 0,
+                    };
+                    (b1 + b2) as u64
+                })
+                .sum();
+            let heap_cap = ctx.caps.memory_types.device_local_heap_bytes;
+            let headroom_ok = heap_cap == 0
+                || vram_weight_bytes.saturating_add(projected_slab_bytes)
+                    <= heap_cap.saturating_mul(7) / 8;
+            if headroom_ok {
+                let mut copy_rec = ctx.begin_recording(true)?;
+                let mut any_copied = false;
+                for (layer_idx, gate_w, up_w) in separate_gate_up_candidates {
+                    let g_b1_len = gate_w.weight_buf1.byte_len;
+                    let u_b1_len = up_w.weight_buf1.byte_len;
+                    let up_b1_byte_off = align_bytes(g_b1_len);
+                    let total_b1_bytes = up_b1_byte_off + align_bytes(u_b1_len);
+                    let Ok(up_buf1_u32_offset) = u32::try_from(up_b1_byte_off / 4) else {
+                        continue;
+                    };
+                    let buf1_combined =
+                        Arc::new(ctx.allocator.alloc_device_buffer(total_b1_bytes.max(NEXTGEN_TENSOR_ALIGN_BYTES))?);
+                    copy_rec.copy_buffer(
+                        gate_w.weight_buf1.raw_buffer(),
+                        buf1_combined.raw_buffer(),
+                        0,
+                        0,
+                        g_b1_len as u64,
+                    );
+                    copy_rec.copy_buffer(
+                        up_w.weight_buf1.raw_buffer(),
+                        buf1_combined.raw_buffer(),
+                        0,
+                        up_b1_byte_off as u64,
+                        u_b1_len as u64,
+                    );
+                    vram_weight_bytes += total_b1_bytes as u64;
+                    any_copied = true;
+
+                    let (buf2_combined, up_buf2_u32_offset) =
+                        if let (Some(gb2), Some(ub2)) = (&gate_w.weight_buf2, &up_w.weight_buf2) {
+                            let up_b2_byte_off = align_bytes(gb2.byte_len);
+                            let total_b2_bytes = up_b2_byte_off + align_bytes(ub2.byte_len);
+                            if let Ok(u32_off) = u32::try_from(up_b2_byte_off / 4) {
+                                let b2_dev = Arc::new(ctx.allocator.alloc_device_buffer(
+                                    total_b2_bytes.max(NEXTGEN_TENSOR_ALIGN_BYTES),
+                                )?);
+                                copy_rec.copy_buffer(
+                                    gb2.raw_buffer(),
+                                    b2_dev.raw_buffer(),
+                                    0,
+                                    0,
+                                    gb2.byte_len as u64,
+                                );
+                                copy_rec.copy_buffer(
+                                    ub2.raw_buffer(),
+                                    b2_dev.raw_buffer(),
+                                    0,
+                                    up_b2_byte_off as u64,
+                                    ub2.byte_len as u64,
+                                );
+                                vram_weight_bytes += total_b2_bytes as u64;
+                                (Some(b2_dev), u32_off)
+                            } else {
+                                (None, 0)
+                            }
+                        } else {
+                            (None, 0)
+                        };
+
+                    contiguous_gate_up_slabs.insert(
+                        layer_idx,
+                        Arc::new(ContiguousGateUpSlab {
+                            format_id: gate_w.format_id,
+                            intermediate_rows: gate_w.orig_shape[0] as u32,
+                            input_cols: gate_w.orig_shape[1] as u32,
+                            buf1_combined,
+                            up_buf1_u32_offset,
+                            buf2_combined,
+                            up_buf2_u32_offset,
+                            column_shift_buf: gate_w.column_shift_buf.clone(),
+                        }),
+                    );
+                }
+                if any_copied {
+                    let copy_cmd = copy_rec.finish()?;
+                    ctx.submit_and_wait(&copy_cmd)?;
+                }
+            }
+        }
+
         // 5. Upload optional `lm_head` `MatrixBlockFibers` sidecar table once at load time (`0` D2H).
         let mut upload_optional_lm_head_sidecar =
             |suffix: &str| -> Result<Option<(Arc<VulkanDeviceBuffer>, Vec<u8>)>, String> {
@@ -679,6 +885,7 @@ impl NextGenModelArena {
             vram_weight_bytes,
             weights,
             shared_column_shifts,
+            contiguous_gate_up_slabs,
             lm_head_fiber_perm_buf,
             lm_head_fiber_perm_host,
         })

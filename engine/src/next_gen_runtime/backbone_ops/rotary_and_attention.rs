@@ -7,7 +7,8 @@
 //! Used by: `crate::next_gen_runtime::backbone_ops` (re-exported flat).
 //! Calls: `crate::next_gen_runtime::vulkan_context`, `super::{BACKBONE_DTYPE_BF16, BACKBONE_DTYPE_F16}`.
 
-use super::{BACKBONE_DTYPE_BF16, BACKBONE_DTYPE_F16};
+use super::{BACKBONE_DTYPE_BF16, BACKBONE_DTYPE_F16, BACKBONE_DTYPE_F32};
+use crate::backends::vulkan::device_caps::{VulkanExecProfile, VulkanTier};
 use crate::next_gen_runtime::vulkan_context::{
     BufferBinding, NextGenCommandRecorder, NextGenVulkanContext,
 };
@@ -42,6 +43,27 @@ struct AttnDecodeN1Push {
     scale_bits: u32,
     kv_len_override: u32,
 }
+
+/// `56 B` push-constant contract for Universal Pure-Integer FlashAttention-2 causal GQA shaders
+/// (`gpu_vulkan/backbone/gqa/attn_flash_gqa_{bf16,fp16,fp32}_{coop,sdot,core13}.comp`, `Appendix B.5`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct FlashAttnPush {
+    pub n_q: u32,
+    pub base_pos: u32,
+    pub n_q_heads: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub kv_stride: u32,
+    pub g_pack_shift: u32,
+    pub q_tiles_total: u32,
+    pub scale_bits: u32,
+    pub softcap_bits: u32,
+    pub flags: u32,
+    pub reserved: [u32; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<FlashAttnPush>() == 56);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -452,8 +474,90 @@ pub fn record_attn_bidirectional_typed(
     Ok(())
 }
 
-/// Record exact `StickyAccI64` GQA causal attention (`N == 1` decode or `N > 1` batched prefill/verify)
-/// for either `BF16` or `FP16` activations and KV cache without a trailing barrier.
+/// Plan a pure-integer FlashAttention-2 causal GQA dispatch (`attn_flash_gqa_{bf16,fp16,fp32}_{coop,sdot,core13}`)
+/// when `n >= 16 && head_dim in {64, 128}` and GQA ratio is a power of two (`Appendix B.5`).
+///
+/// Returns `(shader_name, local_size_x, grid_x, grid_y, FlashAttnPush)` or `None` to fall back
+/// cleanly to `attn_batched_gqa_*` (preserving locked `N < 16` / `N = 4` `fp16_backbone_tests`).
+#[allow(clippy::too_many_arguments)]
+pub fn select_flash_attn_dispatch(
+    profile: &VulkanExecProfile,
+    storage_profile_suffix: &str,
+    max_wg: u32,
+    n: u32,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    max_seq_len: u32,
+    pos_override: Option<u32>,
+    backbone_dtype: u32,
+) -> Option<(&'static str, u32, u32, u32, FlashAttnPush)> {
+    if n < 16 || (head_dim != 64 && head_dim != 128) || n_kv_heads == 0 || n_q_heads < n_kv_heads {
+        return None;
+    }
+    if (n_q_heads % n_kv_heads) != 0 {
+        return None;
+    }
+    let gqa_ratio = n_q_heads / n_kv_heads;
+    if !gqa_ratio.is_power_of_two() || max_wg < 128 {
+        return None;
+    }
+
+    let use_coop = profile.can_use_tier_a_int8()
+        && storage_profile_suffix == "full"
+        && max_wg >= 256
+        && profile.target_subgroup_size <= 64;
+    let use_sdot = !use_coop && profile.decode_tier == VulkanTier::TierB;
+    // Tier B/C FlashAttention-2 requires `local_size_x in {128, 256}` so `rows_per_pass = lx >> 4`
+    // divides `BM_Q = 16` evenly (never non-power-of-two `192`).
+    let tier_bc_lx = if profile.default_local_size_x >= 256 && max_wg >= 256 {
+        256u32
+    } else {
+        128u32
+    };
+
+    let (shader_name, local_size_x) = match (backbone_dtype, use_coop, use_sdot) {
+        (BACKBONE_DTYPE_BF16, true, _) => ("attn_flash_gqa_bf16_coop", 256u32),
+        (BACKBONE_DTYPE_BF16, false, true) => ("attn_flash_gqa_bf16_sdot", tier_bc_lx),
+        (BACKBONE_DTYPE_BF16, false, false) => ("attn_flash_gqa_bf16_core13", tier_bc_lx),
+        (BACKBONE_DTYPE_F16, true, _) => ("attn_flash_gqa_fp16_coop", 256u32),
+        (BACKBONE_DTYPE_F16, false, true) => ("attn_flash_gqa_fp16_sdot", tier_bc_lx),
+        (BACKBONE_DTYPE_F16, false, false) => ("attn_flash_gqa_fp16_core13", tier_bc_lx),
+        (BACKBONE_DTYPE_F32, true, _) => ("attn_flash_gqa_fp32_coop", 256u32),
+        (BACKBONE_DTYPE_F32, false, true) => ("attn_flash_gqa_fp32_sdot", tier_bc_lx),
+        (BACKBONE_DTYPE_F32, false, false) => ("attn_flash_gqa_fp32_core13", tier_bc_lx),
+        _ => return None,
+    };
+
+    let gqa_shift = gqa_ratio.trailing_zeros();
+    let g_pack_shift = gqa_shift.min(3);
+    let kv_head_shift = gqa_shift - g_pack_shift;
+    let bm_tok = 16u32 >> g_pack_shift;
+    let q_tiles_total = n.div_ceil(bm_tok);
+    let grid_y = n_q_heads >> g_pack_shift;
+    let scale_bits = (1.0f32 / (head_dim as f32).sqrt()).to_bits();
+
+    let push = FlashAttnPush {
+        n_q: n,
+        base_pos: pos_override.unwrap_or(0),
+        n_q_heads,
+        n_kv_heads,
+        head_dim,
+        kv_stride: max_seq_len,
+        g_pack_shift,
+        q_tiles_total,
+        scale_bits,
+        softcap_bits: 0,
+        flags: 1u32 | if pos_override.is_some() { 4u32 } else { 0u32 },
+        reserved: [kv_head_shift, 0, 0],
+    };
+
+    Some((shader_name, local_size_x, q_tiles_total, grid_y, push))
+}
+
+/// Record exact `StickyAccI64` GQA causal attention (`N == 1` decode, `2 <= N < 16` batched verify,
+/// or `N >= 16` universal pure-integer FlashAttention-2) for `BF16`, `FP16`, or `FP32` without a
+/// trailing barrier.
 #[allow(clippy::too_many_arguments)]
 pub fn record_gqa_causal_attention_no_barrier(
     ctx: &NextGenVulkanContext,
@@ -531,6 +635,34 @@ pub fn record_gqa_causal_attention_no_barrier(
             bytemuck::bytes_of(&pc),
             n_q_heads,
             1,
+            1,
+        )?;
+    } else if let Some((flash_shader, flash_lx, grid_x, grid_y, flash_pc)) =
+        select_flash_attn_dispatch(
+            &ctx.profile,
+            ctx.pipeline_cache.storage_profile_suffix(),
+            max_wg,
+            n,
+            n_q_heads,
+            n_kv_heads,
+            head_dim,
+            max_seq_len,
+            pos_override,
+            backbone_dtype,
+        )
+    {
+        let pipe = ctx.load_backbone_pipeline_wg(
+            flash_shader,
+            5,
+            core::mem::size_of::<FlashAttnPush>() as u32,
+            Some(flash_lx),
+        )?;
+        rec.dispatch_raw_pc(
+            &pipe,
+            &[q_buf, kv_k_layer, kv_v_layer, seq_pos_buf, out_buf],
+            bytemuck::bytes_of(&flash_pc),
+            grid_x,
+            grid_y,
             1,
         )?;
     } else {
@@ -853,6 +985,154 @@ mod tests {
         );
         assert_eq!(shader_hd66, "rope_split_qkv_cache");
         assert_eq!(pc_hd66.rotary_dim, 66);
+    }
+
+    #[test]
+    fn test_select_flash_attn_dispatch_routing_and_locked_n4_preservation() {
+        use crate::backends::vulkan::device_caps::{CoopMatShape, VulkanStorageProfile};
+        use crate::backends::vulkan::loader::{
+            VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
+        };
+
+        let tier_a_profile = VulkanExecProfile {
+            decode_tier: VulkanTier::TierB,
+            prefill_int_tier: VulkanTier::TierA,
+            prefill_fp16_tier: VulkanTier::TierA,
+            prefill_bf16_tier: VulkanTier::TierA,
+            storage_profile: VulkanStorageProfile::Full,
+            storage_flags: 0,
+            target_subgroup_size: 32,
+            require_subgroup_size_control: true,
+            default_local_size_x: 256,
+            max_shared_mem_bytes: 32_768,
+            coop_int8_shape: Some(CoopMatShape {
+                m: 16,
+                n: 16,
+                k: 16,
+                a_type: VK_COMPONENT_TYPE_SINT8_KHR,
+                b_type: VK_COMPONENT_TYPE_SINT8_KHR,
+                c_type: VK_COMPONENT_TYPE_SINT32_KHR,
+                result_type: VK_COMPONENT_TYPE_SINT32_KHR,
+            }),
+            bf16_two_plane_coop_sint8_shape: None,
+            coop_fp16_shape: None,
+            coop_bf16_shape: None,
+            use_push_descriptors: true,
+            use_bda: true,
+            detected_compute_units: 64,
+            supports_nextgen_full_storage: true,
+        };
+
+        // Locked N = 4 fp16_backbone_tests MUST NOT route to FlashAttention-2.
+        assert!(select_flash_attn_dispatch(
+            &tier_a_profile,
+            "full",
+            1024,
+            4,
+            16,
+            16,
+            64,
+            2048,
+            Some(2),
+            BACKBONE_DTYPE_F16,
+        )
+        .is_none());
+        assert!(select_flash_attn_dispatch(
+            &tier_a_profile,
+            "full",
+            1024,
+            15,
+            32,
+            8,
+            128,
+            2048,
+            Some(0),
+            BACKBONE_DTYPE_BF16,
+        )
+        .is_none());
+
+        // Qwen3-8B BF16 (32/8 x 128, GQA=4 -> g_pack_shift=2, bm_tok=4, grid_y=8) @ N=512.
+        let (sh_qwen, lx, gx, gy, pc) = select_flash_attn_dispatch(
+            &tier_a_profile,
+            "full",
+            1024,
+            512,
+            32,
+            8,
+            128,
+            4096,
+            Some(0),
+            BACKBONE_DTYPE_BF16,
+        )
+        .expect("Qwen3-8B N=512 must select BF16 CoopMat FA-2");
+        assert_eq!(sh_qwen, "attn_flash_gqa_bf16_coop");
+        assert_eq!(lx, 256);
+        assert_eq!(gx, 128);
+        assert_eq!(gy, 8);
+        assert_eq!(pc.g_pack_shift, 2);
+        assert_eq!(pc.reserved[0], 0);
+        assert_eq!(pc.kv_stride, 4096);
+        assert_eq!(pc.flags, 1 | 4);
+
+        // TinyLlama-1.1B FP32 (32/4 x 64, GQA=8 -> g_pack_shift=3, bm_tok=2, grid_y=4) @ N=16.
+        let (sh_fp32, lx32, gx32, gy32, pc32) = select_flash_attn_dispatch(
+            &tier_a_profile,
+            "full",
+            1024,
+            16,
+            32,
+            4,
+            64,
+            2048,
+            None,
+            BACKBONE_DTYPE_F32,
+        )
+        .expect("TinyLlama FP32 N=16 must select FP32 CoopMat FA-2");
+        assert_eq!(sh_fp32, "attn_flash_gqa_fp32_coop");
+        assert_eq!(lx32, 256);
+        assert_eq!(gx32, 8);
+        assert_eq!(gy32, 4);
+        assert_eq!(pc32.flags, 1);
+
+        // Tier B / Tier C fallback routing (Pythia FP16 16/16 x 64 & GQA=16 Core13).
+        let mut tier_b = tier_a_profile.clone();
+        tier_b.prefill_int_tier = VulkanTier::TierB;
+        let (sh_b, lx_b, _, _, _) = select_flash_attn_dispatch(
+            &tier_b,
+            "full",
+            256,
+            64,
+            16,
+            16,
+            64,
+            2048,
+            Some(0),
+            BACKBONE_DTYPE_F16,
+        )
+        .expect("Tier B FP16 must select sdot FA-2");
+        assert_eq!(sh_b, "attn_flash_gqa_fp16_sdot");
+        assert_eq!(lx_b, 256);
+
+        let mut tier_c = tier_b;
+        tier_c.decode_tier = VulkanTier::TierC;
+        tier_c.default_local_size_x = 128;
+        let (sh_c, lx_c, _, _, pc_c) = select_flash_attn_dispatch(
+            &tier_c,
+            "core13",
+            128,
+            64,
+            16,
+            1,
+            64,
+            2048,
+            Some(0),
+            BACKBONE_DTYPE_BF16,
+        )
+        .expect("Tier C GQA=16 must select core13 FA-2 with kv_head_shift=1");
+        assert_eq!(sh_c, "attn_flash_gqa_bf16_core13");
+        assert_eq!(lx_c, 128);
+        assert_eq!(pc_c.g_pack_shift, 3);
+        assert_eq!(pc_c.reserved[0], 1);
     }
 }
 

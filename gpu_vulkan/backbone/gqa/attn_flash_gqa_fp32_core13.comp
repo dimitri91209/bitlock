@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+#version 460
+#extension GL_GOOGLE_include_directive    : require
+#extension GL_KHR_shader_subgroup_basic   : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot  : require
+#extension GL_EXT_control_flow_attributes : require
+
+// gpu_vulkan/backbone/gqa/attn_flash_gqa_fp32_core13.comp — Tier C (Core-1.3 u24 MAD) Universal
+// Vulkan 1.3+ Pure-Integer FlashAttention-2 Causal GQA Prefill (`FP32`, `head_dim in {64, 128}`).
+//
+// Used by:
+//   - Compiled by gpu_vulkan/build_and_audit.py -> gpu_vulkan/bin/attn_flash_gqa_fp32_core13_{full,core13}.spv
+//   - Dispatched by engine/src/next_gen_runtime/backbone_ops/rotary_and_attention.rs (`N >= 16`)
+//
+// Calls:
+//   - gpu_vulkan/backbone/gqa/flash_attn_gqa_fp32_tier_bc.glsl
+
+#define FLASH_ATTN_USE_SDOT 0
+#include "flash_attn_gqa_fp32_tier_bc.glsl"

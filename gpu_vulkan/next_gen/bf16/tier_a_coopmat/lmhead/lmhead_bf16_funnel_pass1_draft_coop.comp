@@ -26,6 +26,7 @@
 #extension GL_EXT_control_flow_attributes              : require
 
 #include "common_abi.glsl"
+#include "nextgen_coopmat_5shape_common.glsl"
 #include "sticky_i64_uvec2.glsl"
 #include "centered_radix128.glsl"
 
@@ -290,25 +291,29 @@ void run_funnel_pass1_draft_wave32_coop() {
         uint anchor_word    = primary_weight_buf.data[tile_base_word + (local_row_idx >> 2u)];
         int  row_anchor_exp = int((anchor_word >> ((local_row_idx & 3u) << 3u)) & 0xFFu) - 8;
 
-        // 2. Main band (B0): single-accumulator in-place `(hi << 8) + lo` SINT8 CoopMat.
+        // 2. Main band (B0): single-accumulator in-place `(hi << 8) + lo` SINT8 CoopMat across all 5 shapes.
         uint main_blk_base = main_token_base + blk_idx * B0_BLK_STRIDE_U32;
         stage_activation_band_to_shared(
             act_shared_base, main_blk_base + B0_OFF_HI_U32, main_token_stride, active_token_mask, lane_idx
         );
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> main_dot_matrix =
-            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
-        [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
-            uint k_word_offset = k_step_idx >> 2u;
-            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
-            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
-            coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
-            main_dot_matrix = coopMatMulAdd(weight_matrix, activation_matrix, main_dot_matrix);
-        }
-        for (int elem_idx = 0; elem_idx < main_dot_matrix.length(); ++elem_idx) {
-            main_dot_matrix[elem_idx] = main_dot_matrix[elem_idx] << 8;
+        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> main_dot_matrix[COOPMAT_M_SUBTILES][COOPMAT_N_SUBTILES];
+        [[unroll]] for (uint ms = 0u; ms < COOPMAT_M_SUBTILES; ++ms) {
+            [[unroll]] for (uint ns = 0u; ns < COOPMAT_N_SUBTILES; ++ns) {
+                main_dot_matrix[ms][ns] = coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
+                    uint k_word_offset = k_step_idx >> 2u;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
+                    coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + (ms * SPEC_CM_M) * 16u + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + (ns * SPEC_CM_N) * 16u + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
+                    main_dot_matrix[ms][ns] = coopMatMulAdd(weight_matrix, activation_matrix, main_dot_matrix[ms][ns]);
+                }
+                for (int elem_idx = 0; elem_idx < main_dot_matrix[ms][ns].length(); ++elem_idx) {
+                    main_dot_matrix[ms][ns][elem_idx] = main_dot_matrix[ms][ns][elem_idx] << 8;
+                }
+            }
         }
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
@@ -317,18 +322,21 @@ void run_funnel_pass1_draft_wave32_coop() {
         );
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-        [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
-            uint k_word_offset = k_step_idx >> 2u;
-            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
-            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
-            coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
-            main_dot_matrix = coopMatMulAdd(weight_matrix, activation_matrix, main_dot_matrix);
+        [[unroll]] for (uint ms = 0u; ms < COOPMAT_M_SUBTILES; ++ms) {
+            [[unroll]] for (uint ns = 0u; ns < COOPMAT_N_SUBTILES; ++ns) {
+                [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
+                    uint k_word_offset = k_step_idx >> 2u;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
+                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
+                    coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + (ms * SPEC_CM_M) * 16u + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + (ns * SPEC_CM_N) * 16u + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
+                    main_dot_matrix[ms][ns] = coopMatMulAdd(weight_matrix, activation_matrix, main_dot_matrix[ms][ns]);
+                }
+            }
         }
 
-        // 3. Optional residual band (B1): single-accumulator in-place `(hi << 8) + lo` SINT8 CoopMat.
-        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> residual_dot_matrix =
-            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+        // 3. Optional residual band (B1): single-accumulator in-place `(hi << 8) + lo` SINT8 CoopMat across all 5 shapes.
+        coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> residual_dot_matrix[COOPMAT_M_SUBTILES][COOPMAT_N_SUBTILES];
         if (has_residual_band) {
             uint residual_blk_base = residual_token_base + (blk_idx << 5u);
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -337,16 +345,21 @@ void run_funnel_pass1_draft_wave32_coop() {
             );
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-            [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
-                uint k_word_offset = k_step_idx >> 2u;
-                coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
-                coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
-                coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
-                residual_dot_matrix = coopMatMulAdd(weight_matrix, activation_matrix, residual_dot_matrix);
-            }
-            for (int elem_idx = 0; elem_idx < residual_dot_matrix.length(); ++elem_idx) {
-                residual_dot_matrix[elem_idx] = residual_dot_matrix[elem_idx] << 8;
+            [[unroll]] for (uint ms = 0u; ms < COOPMAT_M_SUBTILES; ++ms) {
+                [[unroll]] for (uint ns = 0u; ns < COOPMAT_N_SUBTILES; ++ns) {
+                    residual_dot_matrix[ms][ns] = coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                    [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
+                        uint k_word_offset = k_step_idx >> 2u;
+                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
+                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
+                        coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + (ms * SPEC_CM_M) * 16u + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                        coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + (ns * SPEC_CM_N) * 16u + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
+                        residual_dot_matrix[ms][ns] = coopMatMulAdd(weight_matrix, activation_matrix, residual_dot_matrix[ms][ns]);
+                    }
+                    for (int elem_idx = 0; elem_idx < residual_dot_matrix[ms][ns].length(); ++elem_idx) {
+                        residual_dot_matrix[ms][ns][elem_idx] = residual_dot_matrix[ms][ns][elem_idx] << 8;
+                    }
+                }
             }
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
@@ -355,19 +368,33 @@ void run_funnel_pass1_draft_wave32_coop() {
             );
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-            [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
-                uint k_word_offset = k_step_idx >> 2u;
-                coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
-                coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
-                coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
-                residual_dot_matrix = coopMatMulAdd(weight_matrix, activation_matrix, residual_dot_matrix);
+            [[unroll]] for (uint ms = 0u; ms < COOPMAT_M_SUBTILES; ++ms) {
+                [[unroll]] for (uint ns = 0u; ns < COOPMAT_N_SUBTILES; ++ns) {
+                    [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
+                        uint k_word_offset = k_step_idx >> 2u;
+                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
+                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
+                        coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + (ms * SPEC_CM_M) * 16u + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                        coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + (ns * SPEC_CM_N) * 16u + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
+                        residual_dot_matrix[ms][ns] = coopMatMulAdd(weight_matrix, activation_matrix, residual_dot_matrix[ms][ns]);
+                    }
+                }
             }
         }
 
         // 4. ColumnMajor store main_dot_matrix -> load main_dot_slot0..7 (0-way bank conflicts).
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-        coopMatStore(main_dot_matrix, shared_tile_pool, act_shared_base, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint ms = 0u; ms < COOPMAT_M_SUBTILES; ++ms) {
+            [[unroll]] for (uint ns = 0u; ns < COOPMAT_N_SUBTILES; ++ns) {
+                coopMatStore(
+                    main_dot_matrix[ms][ns],
+                    shared_tile_pool,
+                    act_shared_base + (ns * SPEC_CM_N) * 16u + (ms * SPEC_CM_M),
+                    16u,
+                    gl_CooperativeMatrixLayoutColumnMajor
+                );
+            }
+        }
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
         int main_dot_slot0 = int(shared_tile_pool[act_shared_base + ((0u  | local_token_half) << 4u) + local_row_idx]);
@@ -381,7 +408,17 @@ void run_funnel_pass1_draft_wave32_coop() {
 
         if (has_residual_band) {
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-            coopMatStore(residual_dot_matrix, shared_tile_pool, act_shared_base, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint ms = 0u; ms < COOPMAT_M_SUBTILES; ++ms) {
+                [[unroll]] for (uint ns = 0u; ns < COOPMAT_N_SUBTILES; ++ns) {
+                    coopMatStore(
+                        residual_dot_matrix[ms][ns],
+                        shared_tile_pool,
+                        act_shared_base + (ns * SPEC_CM_N) * 16u + (ms * SPEC_CM_M),
+                        16u,
+                        gl_CooperativeMatrixLayoutColumnMajor
+                    );
+                }
+            }
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
         }
 
@@ -763,18 +800,22 @@ void run_funnel_pass1_draft_generic_coop() {
             );
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> main_dot_matrix =
-                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
-            [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
-                uint k_word_offset = k_step_idx >> 2u;
-                coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
-                coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
-                coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
-                main_dot_matrix = coopMatMulAdd(weight_matrix, activation_matrix, main_dot_matrix);
-            }
-            for (int elem_idx = 0; elem_idx < main_dot_matrix.length(); ++elem_idx) {
-                main_dot_matrix[elem_idx] = main_dot_matrix[elem_idx] << 8;
+            coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> main_dot_matrix[COOPMAT_M_SUBTILES][COOPMAT_N_SUBTILES];
+            [[unroll]] for (uint ms = 0u; ms < COOPMAT_M_SUBTILES; ++ms) {
+                [[unroll]] for (uint ns = 0u; ns < COOPMAT_N_SUBTILES; ++ns) {
+                    main_dot_matrix[ms][ns] = coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                    [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
+                        uint k_word_offset = k_step_idx >> 2u;
+                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
+                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
+                        coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + (ms * SPEC_CM_M) * 16u + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                        coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + (ns * SPEC_CM_N) * 16u + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
+                        main_dot_matrix[ms][ns] = coopMatMulAdd(weight_matrix, activation_matrix, main_dot_matrix[ms][ns]);
+                    }
+                    for (int elem_idx = 0; elem_idx < main_dot_matrix[ms][ns].length(); ++elem_idx) {
+                        main_dot_matrix[ms][ns][elem_idx] = main_dot_matrix[ms][ns][elem_idx] << 8;
+                    }
+                }
             }
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
@@ -783,16 +824,30 @@ void run_funnel_pass1_draft_generic_coop() {
             );
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-            [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
-                uint k_word_offset = k_step_idx >> 2u;
-                coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
-                coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
-                coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
-                main_dot_matrix = coopMatMulAdd(weight_matrix, activation_matrix, main_dot_matrix);
+            [[unroll]] for (uint ms = 0u; ms < COOPMAT_M_SUBTILES; ++ms) {
+                [[unroll]] for (uint ns = 0u; ns < COOPMAT_N_SUBTILES; ++ns) {
+                    [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
+                        uint k_word_offset = k_step_idx >> 2u;
+                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
+                        coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
+                        coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + (ms * SPEC_CM_M) * 16u + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                        coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + (ns * SPEC_CM_N) * 16u + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
+                        main_dot_matrix[ms][ns] = coopMatMulAdd(weight_matrix, activation_matrix, main_dot_matrix[ms][ns]);
+                    }
+                }
             }
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-            coopMatStore(main_dot_matrix, shared_tile_pool, act_shared_base, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint ms = 0u; ms < COOPMAT_M_SUBTILES; ++ms) {
+                [[unroll]] for (uint ns = 0u; ns < COOPMAT_N_SUBTILES; ++ns) {
+                    coopMatStore(
+                        main_dot_matrix[ms][ns],
+                        shared_tile_pool,
+                        act_shared_base + (ns * SPEC_CM_N) * 16u + (ms * SPEC_CM_M),
+                        16u,
+                        gl_CooperativeMatrixLayoutColumnMajor
+                    );
+                }
+            }
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
             [[dont_unroll]] for (uint cell_idx = lane_idx; cell_idx < 256u; cell_idx += SPEC_SG_SIZE) {
@@ -829,18 +884,22 @@ void run_funnel_pass1_draft_generic_coop() {
                 );
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> residual_dot_matrix =
-                    coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
-                [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
-                    uint k_word_offset = k_step_idx >> 2u;
-                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
-                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
-                    coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
-                    coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
-                    residual_dot_matrix = coopMatMulAdd(weight_matrix, activation_matrix, residual_dot_matrix);
-                }
-                for (int elem_idx = 0; elem_idx < residual_dot_matrix.length(); ++elem_idx) {
-                    residual_dot_matrix[elem_idx] = residual_dot_matrix[elem_idx] << 8;
+                coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator> residual_dot_matrix[COOPMAT_M_SUBTILES][COOPMAT_N_SUBTILES];
+                [[unroll]] for (uint ms = 0u; ms < COOPMAT_M_SUBTILES; ++ms) {
+                    [[unroll]] for (uint ns = 0u; ns < COOPMAT_N_SUBTILES; ++ns) {
+                        residual_dot_matrix[ms][ns] = coopmat<int, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_N, gl_MatrixUseAccumulator>(0);
+                        [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
+                            uint k_word_offset = k_step_idx >> 2u;
+                            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
+                            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
+                            coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + (ms * SPEC_CM_M) * 16u + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + (ns * SPEC_CM_N) * 16u + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
+                            residual_dot_matrix[ms][ns] = coopMatMulAdd(weight_matrix, activation_matrix, residual_dot_matrix[ms][ns]);
+                        }
+                        for (int elem_idx = 0; elem_idx < residual_dot_matrix[ms][ns].length(); ++elem_idx) {
+                            residual_dot_matrix[ms][ns][elem_idx] = residual_dot_matrix[ms][ns][elem_idx] << 8;
+                        }
+                    }
                 }
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
@@ -849,16 +908,30 @@ void run_funnel_pass1_draft_generic_coop() {
                 );
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-                [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
-                    uint k_word_offset = k_step_idx >> 2u;
-                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
-                    coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
-                    coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
-                    coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
-                    residual_dot_matrix = coopMatMulAdd(weight_matrix, activation_matrix, residual_dot_matrix);
+                [[unroll]] for (uint ms = 0u; ms < COOPMAT_M_SUBTILES; ++ms) {
+                    [[unroll]] for (uint ns = 0u; ns < COOPMAT_N_SUBTILES; ++ns) {
+                        [[dont_unroll]] for (uint k_step_idx = 0u; k_step_idx < 64u; k_step_idx += SPEC_CM_K) {
+                            uint k_word_offset = k_step_idx >> 2u;
+                            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_M, SPEC_CM_K, gl_MatrixUseA> weight_matrix;
+                            coopmat<int8_t, gl_ScopeSubgroup, SPEC_CM_K, SPEC_CM_N, gl_MatrixUseB> activation_matrix;
+                            coopMatLoad(weight_matrix,     shared_tile_pool, weight_shared_base + (ms * SPEC_CM_M) * 16u + k_word_offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(activation_matrix, shared_tile_pool, act_shared_base + (ns * SPEC_CM_N) * 16u + k_word_offset,    16u, gl_CooperativeMatrixLayoutColumnMajor);
+                            residual_dot_matrix[ms][ns] = coopMatMulAdd(weight_matrix, activation_matrix, residual_dot_matrix[ms][ns]);
+                        }
+                    }
                 }
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-                coopMatStore(residual_dot_matrix, shared_tile_pool, act_shared_base, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint ms = 0u; ms < COOPMAT_M_SUBTILES; ++ms) {
+                    [[unroll]] for (uint ns = 0u; ns < COOPMAT_N_SUBTILES; ++ns) {
+                        coopMatStore(
+                            residual_dot_matrix[ms][ns],
+                            shared_tile_pool,
+                            act_shared_base + (ns * SPEC_CM_N) * 16u + (ms * SPEC_CM_M),
+                            16u,
+                            gl_CooperativeMatrixLayoutColumnMajor
+                        );
+                    }
+                }
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
                 [[dont_unroll]] for (uint cell_idx = lane_idx; cell_idx < 256u; cell_idx += SPEC_SG_SIZE) {

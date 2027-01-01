@@ -186,6 +186,8 @@ pub struct VulkanDeviceCaps {
     pub external_memory_fd: bool,
     pub external_semaphore_fd: bool,
     pub portability_subset: bool,
+    /// Probed GPU Compute Unit / SM / shader-core count (`H5`), falling back to device-type defaults.
+    pub detected_compute_units: u32,
     pub enabled_extensions: Vec<String>,
     pub memory_types: VulkanMemoryTypes,
 }
@@ -198,6 +200,38 @@ pub struct VulkanProfileOverrides {
     pub force_storage: Option<VulkanStorageProfile>,
     pub force_subgroup_size: Option<u32>,
     pub force_local_size_x: Option<u32>,
+}
+
+/// Parse optional `BITLOCK_VK_NUM_CUS` Compute Unit override (`"auto"` / `"0"` -> `None`,
+/// `1..=MAX_CONFIGURABLE_COMPUTE_UNITS` -> `Some(cus)`) without altering `VulkanProfileOverrides`
+/// struct literals in locked oracle tests (`H5`).
+pub fn parse_env_compute_units_override() -> Result<Option<u32>, String> {
+    match std::env::var("BITLOCK_VK_NUM_CUS")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("auto") | Some("0") => Ok(None),
+        Some(raw) => {
+            let cus: u32 = raw.parse().map_err(|_| {
+                format!(
+                    "invalid BITLOCK_VK_NUM_CUS='{}' (expected auto or 1..={})",
+                    raw,
+                    crate::common::hardware_specs::MAX_CONFIGURABLE_COMPUTE_UNITS
+                )
+            })?;
+            if cus == 0
+                || cus > crate::common::hardware_specs::MAX_CONFIGURABLE_COMPUTE_UNITS
+            {
+                return Err(format!(
+                    "unsupported BITLOCK_VK_NUM_CUS={} (expected 1..={})",
+                    cus,
+                    crate::common::hardware_specs::MAX_CONFIGURABLE_COMPUTE_UNITS
+                ));
+            }
+            Ok(Some(cus))
+        }
+    }
 }
 
 /// Alias for [`VulkanProfileOverrides`] used by cross-profile and dynamic `local_size_x` harnesses.

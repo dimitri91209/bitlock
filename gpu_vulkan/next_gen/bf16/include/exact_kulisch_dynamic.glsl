@@ -1,30 +1,77 @@
 // SPDX-License-Identifier: Apache-2.0
-// Shared COLD-ONLY 20 x u32 (640-bit) Dynamic-Range Exact Kulisch Accumulator
-//   - NEVER #include in hot shaders (only in separate cold indirect `.comp` wrappers!).
-//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 shaderInt64).
+// Shared 20 x u32 (640-bit) Dynamic-Range Exact Kulisch Accumulator
+//   - Used by standalone cold indirect `.comp` wrappers AND verified `INLINE-OK` hot shaders
+//     (`§3.2.1` workgroup-uniform + optional LDS-aliasing via `NEXTGEN_KULISCH_ALIAS_LDS_ARRAY`).
+//   - 100% Pure Integer Core Vulkan 1.3 (0 OpTypeFloat, 0 shaderInt64, 0 LUTs).
 //   - Fixed base grid: exp2 = -298 (covers BF16xBF16 [-266..255], FP32xFP32 [-298..255],
 //     and E8M0xBF16 [-260..254] up to K <= 65,536 inside signed [-2^639, 2^639 - 1]).
-//   - Backed by proofs/BitLock/NextGenExactKulischFallback.lean:
+//   - Backed by proofs/BitLock/NextGenExactKulischFallback.lean & DecodeFusionProofs.lean:
 //       * kulisch_640b_coverage_bounds
 //       * deferred_sign_borrow_neg_exact (O(1): 2 atomics pos, <=3 atomics neg!)
+//       * inline_kulisch_wg_uniform_barrier_and_lds_exact (workgroup-uniform gate prevents deadlock!)
 #ifndef NEXTGEN_EXACT_KULISCH_DYNAMIC_GLSL
 #define NEXTGEN_EXACT_KULISCH_DYNAMIC_GLSL
 
 const int  KULISCH_BASE_EXP2 = -298;
 const uint KULISCH_WORDS     = 20u;
 
+// Optional LDS aliasing for `4 KB`/`6 KB` LDS-boundary `INLINE-OK` shaders (0 B extra LDS):
+//   Before `#include "exact_kulisch_dynamic.glsl"`, define:
+//     #define NEXTGEN_KULISCH_ALIAS_LDS_ARRAY  <dead_shared_uint_array>
+//     #define NEXTGEN_KULISCH_ALIAS_LDS_OFFSET <base_u32_offset>   // optional, defaults to 0u
+//   Requires >= 61 u32 (244 B) when WG gate is disabled, or >= 62 u32 (248 B) with WG gate enabled.
+#ifdef NEXTGEN_KULISCH_ALIAS_LDS_ARRAY
+#ifndef NEXTGEN_KULISCH_ALIAS_LDS_OFFSET
+#define NEXTGEN_KULISCH_ALIAS_LDS_OFFSET 0u
+#endif
+#define NEXTGEN_KULISCH_ACC(i)    NEXTGEN_KULISCH_ALIAS_LDS_ARRAY[(NEXTGEN_KULISCH_ALIAS_LDS_OFFSET) + (i)]
+#define NEXTGEN_KULISCH_CARRY(i)  NEXTGEN_KULISCH_ALIAS_LDS_ARRAY[(NEXTGEN_KULISCH_ALIAS_LDS_OFFSET) + 20u + (i)]
+#define NEXTGEN_KULISCH_BORROW(i) NEXTGEN_KULISCH_ALIAS_LDS_ARRAY[(NEXTGEN_KULISCH_ALIAS_LDS_OFFSET) + 40u + (i)]
+#define NEXTGEN_KULISCH_NONFIN    NEXTGEN_KULISCH_ALIAS_LDS_ARRAY[(NEXTGEN_KULISCH_ALIAS_LDS_OFFSET) + 60u]
+#ifdef NEXTGEN_KULISCH_ENABLE_WG_GATE
+#define NEXTGEN_KULISCH_WG_MASK   NEXTGEN_KULISCH_ALIAS_LDS_ARRAY[(NEXTGEN_KULISCH_ALIAS_LDS_OFFSET) + 61u]
+#endif
+#else
 shared uint s_kulisch_acc[20u];
 shared uint s_kulisch_carry[20u];
 shared uint s_kulisch_borrow[20u];
 shared uint s_kulisch_nonfin; // bit 0 = +Inf, bit 1 = -Inf, bit 2 = NaN
+#define NEXTGEN_KULISCH_ACC(i)    s_kulisch_acc[(i)]
+#define NEXTGEN_KULISCH_CARRY(i)  s_kulisch_carry[(i)]
+#define NEXTGEN_KULISCH_BORROW(i) s_kulisch_borrow[(i)]
+#define NEXTGEN_KULISCH_NONFIN    s_kulisch_nonfin
+#ifdef NEXTGEN_KULISCH_ENABLE_WG_GATE
+shared uint s_kulisch_wg_cold_row_mask;
+#define NEXTGEN_KULISCH_WG_MASK   s_kulisch_wg_cold_row_mask
+#endif
+#endif
+
+#ifdef NEXTGEN_KULISCH_ENABLE_WG_GATE
+// Workgroup-uniform inline Kulisch gate helpers (`DF-R5`: NEVER guard kulisch_init/finalize with subgroupAny!).
+void kulisch_wg_gate_reset(uint local_tid) {
+    if (local_tid == 0u) {
+        NEXTGEN_KULISCH_WG_MASK = 0u;
+    }
+}
+
+void kulisch_wg_gate_mark_bit(uint bit_mask) {
+    if (bit_mask != 0u) {
+        atomicOr(NEXTGEN_KULISCH_WG_MASK, bit_mask);
+    }
+}
+
+uint kulisch_wg_gate_read() {
+    return NEXTGEN_KULISCH_WG_MASK;
+}
+#endif
 
 void kulisch_init(uint local_tid) {
     if (local_tid < KULISCH_WORDS) {
-        s_kulisch_acc[local_tid]    = 0u;
-        s_kulisch_carry[local_tid]  = 0u;
-        s_kulisch_borrow[local_tid] = 0u;
+        NEXTGEN_KULISCH_ACC(local_tid)    = 0u;
+        NEXTGEN_KULISCH_CARRY(local_tid)  = 0u;
+        NEXTGEN_KULISCH_BORROW(local_tid) = 0u;
     }
-    if (local_tid == 0u) s_kulisch_nonfin = 0u;
+    if (local_tid == 0u) NEXTGEN_KULISCH_NONFIN = 0u;
     barrier();
 }
 
@@ -35,9 +82,9 @@ uint kulisch_top_word_from_max_exp(uint max_exp_enc) {
 
 void kulisch_add_u32_at(uint word_idx, uint val, uint top_word) {
     if (word_idx <= top_word && val != 0u) {
-        uint old_val = atomicAdd(s_kulisch_acc[word_idx], val);
+        uint old_val = atomicAdd(NEXTGEN_KULISCH_ACC(word_idx), val);
         if ((old_val + val) < old_val && word_idx + 1u <= top_word) {
-            atomicAdd(s_kulisch_carry[word_idx + 1u], 1u);
+            atomicAdd(NEXTGEN_KULISCH_CARRY(word_idx + 1u), 1u);
         }
     }
 }
@@ -63,7 +110,7 @@ void kulisch_add_i32_exp(int signed_val, int exp2_val, uint top_word) {
         kulisch_add_u32_at(wi, lo, top_word);
         kulisch_add_u32_at(wi + 1u, hi, top_word);
         if (wi + 2u <= top_word) {
-            atomicAdd(s_kulisch_borrow[wi + 2u], 1u);
+            atomicAdd(NEXTGEN_KULISCH_BORROW(wi + 2u), 1u);
         }
     }
 }
@@ -95,7 +142,7 @@ void kulisch_add_mag64_exp(uvec2 mag, uint is_neg, int exp2_val, uint top_word) 
         kulisch_add_u32_at(wi, w0, top_word);
         kulisch_add_u32_at(wi + 1u, w1, top_word);
         kulisch_add_u32_at(wi + 2u, w2, top_word);
-        if (wi + 3u <= top_word) atomicAdd(s_kulisch_borrow[wi + 3u], 1u);
+        if (wi + 3u <= top_word) atomicAdd(NEXTGEN_KULISCH_BORROW(wi + 3u), 1u);
     }
 }
 
@@ -113,11 +160,11 @@ void kulisch_add_bf16_product(uint weight_u16, uint act_u16, uint top_word) {
     bool w_z   = (ew == 0u) && (mw == 0u);
     bool x_z   = (ex == 0u) && (mx == 0u);
     if (w_nan || x_nan || (w_inf && x_z) || (x_inf && w_z)) {
-        atomicOr(s_kulisch_nonfin, 4u);
+        atomicOr(NEXTGEN_KULISCH_NONFIN, 4u);
         return;
     }
     if (w_inf || x_inf) {
-        atomicOr(s_kulisch_nonfin, ((sw ^ sx) != 0u) ? 2u : 1u);
+        atomicOr(NEXTGEN_KULISCH_NONFIN, ((sw ^ sx) != 0u) ? 2u : 1u);
         return;
     }
     if (w_z || x_z) return;
@@ -134,7 +181,7 @@ void kulisch_add_bf16_bias(uint bf16_u16, uint top_word) {
     uint exp_f = (bf16_u16 >> 7u) & 0xFFu;
     uint mant = bf16_u16 & 0x7Fu;
     if (exp_f == 0xFFu) {
-        atomicOr(s_kulisch_nonfin, (mant != 0u) ? 4u : ((sign != 0u) ? 2u : 1u));
+        atomicOr(NEXTGEN_KULISCH_NONFIN, (mant != 0u) ? 4u : ((sign != 0u) ? 2u : 1u));
         return;
     }
     if (exp_f == 0u && mant == 0u) return;
@@ -148,7 +195,7 @@ void kulisch_add_fp32_bias(uint fp32_u32, uint top_word) {
     uint exp_f = (fp32_u32 >> 23u) & 0xFFu;
     uint mant = fp32_u32 & 0x7FFFFFu;
     if (exp_f == 0xFFu) {
-        atomicOr(s_kulisch_nonfin, (mant != 0u) ? 4u : ((sign != 0u) ? 2u : 1u));
+        atomicOr(NEXTGEN_KULISCH_NONFIN, (mant != 0u) ? 4u : ((sign != 0u) ? 2u : 1u));
         return;
     }
     if (exp_f == 0u && mant == 0u) return;
@@ -163,7 +210,7 @@ uint kulisch_finalize_rne(uint local_tid, uint top_word, uint out_dtype) {
     barrier();
     if (local_tid != 0u) return 0u;
 
-    uint nf = s_kulisch_nonfin;
+    uint nf = NEXTGEN_KULISCH_NONFIN;
     if (nf != 0u) {
         bool has_nan  = (nf & 4u) != 0u;
         bool has_pinf = (nf & 1u) != 0u;
@@ -181,8 +228,8 @@ uint kulisch_finalize_rne(uint local_tid, uint top_word, uint out_dtype) {
     [[dont_unroll]] for (uint w = 0u; w <= top_word; ++w) {
         // Compute signed word delta = acc[w] + carry[w] - borrow[w] + net_carry using exact u32 ops.
         uint c1, c2;
-        uint pos = uaddCarry(s_kulisch_acc[w], s_kulisch_carry[w], c1);
-        uint neg = s_kulisch_borrow[w];
+        uint pos = uaddCarry(NEXTGEN_KULISCH_ACC(w), NEXTGEN_KULISCH_CARRY(w), c1);
+        uint neg = NEXTGEN_KULISCH_BORROW(w);
         uint res_w, b1;
         res_w = usubBorrow(pos, neg, b1);
         int carry_adj = int(c1) - int(b1);
@@ -194,17 +241,17 @@ uint kulisch_finalize_rne(uint local_tid, uint top_word, uint out_dtype) {
             res_w = usubBorrow(res_w, uint(-net_carry), b2);
             carry_adj -= int(b2);
         }
-        s_kulisch_acc[w] = res_w;
+        NEXTGEN_KULISCH_ACC(w) = res_w;
         net_carry = carry_adj;
     }
 
     // 2. Determine sign and convert two's complement to unsigned magnitude in place.
-    uint is_neg = s_kulisch_acc[top_word] >> 31u;
+    uint is_neg = NEXTGEN_KULISCH_ACC(top_word) >> 31u;
     if (is_neg != 0u) {
         uint c = 1u;
         [[dont_unroll]] for (uint w = 0u; w <= top_word; ++w) {
             uint nc;
-            s_kulisch_acc[w] = uaddCarry(~s_kulisch_acc[w], c, nc);
+            NEXTGEN_KULISCH_ACC(w) = uaddCarry(~NEXTGEN_KULISCH_ACC(w), c, nc);
             c = nc;
         }
     }
@@ -212,7 +259,7 @@ uint kulisch_finalize_rne(uint local_tid, uint top_word, uint out_dtype) {
     // 3. Find exact MSB across [0..top_word].
     int msb = -1;
     [[dont_unroll]] for (int w = int(top_word); w >= 0; --w) {
-        uint word = s_kulisch_acc[uint(w)];
+        uint word = NEXTGEN_KULISCH_ACC(uint(w));
         if (word != 0u) {
             msb = (w << 5) + findMSB(word);
             break;
@@ -244,26 +291,26 @@ uint kulisch_finalize_rne(uint local_tid, uint top_word, uint out_dtype) {
         uint sw = s >> 5u;
         uint sb = s & 31u;
         if (sw <= top_word) {
-            uint w0 = s_kulisch_acc[sw];
-            uint w1 = (sw + 1u <= top_word) ? s_kulisch_acc[sw + 1u] : 0u;
+            uint w0 = NEXTGEN_KULISCH_ACC(sw);
+            uint w1 = (sw + 1u <= top_word) ? NEXTGEN_KULISCH_ACC(sw + 1u) : 0u;
             sig = (sb == 0u) ? w0 : ((w0 >> sb) | (w1 << (32u - sb)));
         }
         uint gi = s - 1u;
         uint gw = gi >> 5u;
         uint gb = gi & 31u;
         if (gw <= top_word) {
-            uint gword = s_kulisch_acc[gw];
+            uint gword = NEXTGEN_KULISCH_ACC(gw);
             guard_bit = (gword >> gb) & 1u;
             uint low_nz = (gb == 0u) ? 0u : (gword << (32u - gb));
-            [[dont_unroll]] for (uint w = 0u; w < gw; ++w) low_nz |= s_kulisch_acc[w];
+            [[dont_unroll]] for (uint w = 0u; w < gw; ++w) low_nz |= NEXTGEN_KULISCH_ACC(w);
             sticky_bit = uint(low_nz != 0u);
         } else {
             uint low_nz = 0u;
-            [[dont_unroll]] for (uint w = 0u; w <= top_word; ++w) low_nz |= s_kulisch_acc[w];
+            [[dont_unroll]] for (uint w = 0u; w <= top_word; ++w) low_nz |= NEXTGEN_KULISCH_ACC(w);
             sticky_bit = uint(low_nz != 0u);
         }
     } else {
-        sig = s_kulisch_acc[0u] << uint(-target_shift);
+        sig = NEXTGEN_KULISCH_ACC(0u) << uint(-target_shift);
     }
 
     uint round_up = guard_bit & (sticky_bit | (sig & 1u));

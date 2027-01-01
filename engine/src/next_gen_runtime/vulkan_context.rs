@@ -15,8 +15,7 @@
 use crate::backends::vulkan::allocator::{VulkanDeviceBuffer, VulkanSlabAllocator};
 use crate::backends::vulkan::command_graph::VulkanTimelineSemaphore;
 use crate::backends::vulkan::device_caps::{
-    auto_default_compute_units_for_device_type, select_and_create_device, VulkanDeviceCaps,
-    VulkanExecProfile,
+    select_and_create_device, VulkanDeviceCaps, VulkanExecProfile,
 };
 pub use crate::backends::vulkan::device_caps::probe_default_gpu_compute_unit_info;
 use crate::backends::vulkan::loader::*;
@@ -312,13 +311,13 @@ impl NextGenVulkanContext {
         BufferBinding::whole(&self.dummy_ssbo)
     }
 
-    /// Default auto-estimated GPU Compute Unit count (`16` on integrated GPUs, `64` on discrete/other).
+    /// Probed GPU Compute Unit / SM / shader-core count from `VulkanExecProfile` (`H5`).
     ///
     /// Used by: `estimated_compute_units`.
-    /// Calls: `auto_default_compute_units_for_device_type`.
+    /// Calls: None.
     #[inline]
     pub fn auto_default_compute_units(&self) -> u32 {
-        auto_default_compute_units_for_device_type(self.caps.device_type)
+        self.profile.detected_compute_units
     }
 
     /// Effective GPU Compute Unit count for Split-K and workgroup planners, honoring the canonical
@@ -625,6 +624,56 @@ impl NextGenVulkanContext {
         self.wait_timeline(val)
     }
 
+    /// Allocate a `DEVICE_LOCAL` buffer, preferring a persistently mapped coherent buffer on
+    /// unified-memory GPUs (`device_local_is_host_visible == true`, `H4`) so host uploads bypass
+    /// staging allocations, command buffers, and `vkQueueWaitIdle`.
+    pub fn alloc_device_or_uma_buffer(
+        &self,
+        logical_bytes: usize,
+    ) -> Result<VulkanDeviceBuffer, String> {
+        if self.caps.memory_types.device_local_is_host_visible {
+            self.allocator.alloc_host_visible_buffer(logical_bytes)
+        } else {
+            self.allocator.alloc_device_buffer(logical_bytes)
+        }
+    }
+
+    /// Upload host bytes into a mutable `VulkanDeviceBuffer` at `dst_offset`.
+    ///
+    /// Fast path (`H4`): When `dst` is persistently host-mapped (`HOST_VISIBLE | HOST_COHERENT`,
+    /// e.g. Apple Silicon / Strix Halo / Intel iGPU / Android UMA), performs a direct coherent
+    /// `memcpy` with `0` staging allocation, `0` command buffer, and `0` `vkQueueWaitIdle`.
+    /// Falls back to staged `vkCmdCopyBuffer` on discrete non-host-visible VRAM.
+    pub fn upload_into_device_mut(
+        &self,
+        dst: &mut VulkanDeviceBuffer,
+        dst_offset: u64,
+        src_bytes: &[u8],
+    ) -> Result<(), String> {
+        if src_bytes.is_empty() {
+            return Ok(());
+        }
+        if let Some(mapped) = dst.as_mapped_slice_mut() {
+            let start = usize::try_from(dst_offset)
+                .map_err(|_| format!("upload_into_device_mut dst_offset overflow: {dst_offset}"))?;
+            let end = start.checked_add(src_bytes.len()).ok_or_else(|| {
+                format!(
+                    "upload_into_device_mut range overflow: offset={start} len={}",
+                    src_bytes.len()
+                )
+            })?;
+            if end > mapped.len() {
+                return Err(format!(
+                    "upload_into_device_mut out of bounds: end={end} > mapped_len={}",
+                    mapped.len()
+                ));
+            }
+            mapped[start..end].copy_from_slice(src_bytes);
+            return Ok(());
+        }
+        self.upload_into_device(dst, dst_offset, src_bytes)
+    }
+
     /// Upload host bytes into an existing `DEVICE_LOCAL` buffer at `dst_offset`.
     pub fn upload_into_device(
         &self,
@@ -649,9 +698,15 @@ impl NextGenVulkanContext {
         self.submit_and_wait(&graph)
     }
 
-    /// Allocate a new `DEVICE_LOCAL` buffer and upload `src_bytes` into it.
+    /// Allocate a new `DEVICE_LOCAL` buffer and upload `src_bytes` into it (`H4` zero-staging
+    /// direct `memcpy` on unified-memory GPUs where `device_local_is_host_visible == true`).
     pub fn alloc_and_upload_device(&self, src_bytes: &[u8]) -> Result<VulkanDeviceBuffer, String> {
         let alloc_len = src_bytes.len().max(NEXTGEN_TENSOR_ALIGN_BYTES);
+        if self.caps.memory_types.device_local_is_host_visible {
+            let mut dev_buf = self.allocator.alloc_host_visible_buffer(alloc_len)?;
+            self.upload_into_device_mut(&mut dev_buf, 0, src_bytes)?;
+            return Ok(dev_buf);
+        }
         let dev_buf = self.allocator.alloc_device_buffer(alloc_len)?;
         self.upload_into_device(&dev_buf, 0, src_bytes)?;
         Ok(dev_buf)

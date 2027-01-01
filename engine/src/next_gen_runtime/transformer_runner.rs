@@ -38,6 +38,7 @@ use crate::next_gen_runtime::model_families::{detect_model_family, ModelFamilyKi
 use crate::next_gen_runtime::multimodal_audio::{AudioFrontend, AudioMelInput};
 use crate::next_gen_runtime::multimodal_vlm::{VlmFrontend, VlmMediaInput};
 use crate::next_gen_runtime::nvfp4_hybrid_cpu_gpu::runner_integration::Nvfp4HybridRunnerState;
+use crate::next_gen_runtime::prefill_arena::PrefillScratchArena;
 use crate::next_gen_runtime::qwen4_config::Qwen4ExpConfig;
 use crate::next_gen_runtime::qwen4_layer_dispatch::Qwen4RuntimeState;
 use crate::next_gen_runtime::speculative_burst::{
@@ -106,6 +107,9 @@ pub struct NextGenTransformerRunner {
     pub stochastic_scratch: Option<StochasticSamplingScratch>,
     /// Lazily-recorded GPU stochastic decode graphs (`None` on pure-greedy runs -> `0` overhead).
     pub cached_stochastic_graphs: Option<CachedStochasticDecodeGraphs>,
+    /// Lazily-allocated `--max-memory`-bounded parity-pooled prefill scratch arena (`N_prompt >= 16`,
+    /// `Appendix B.3`). Keeps `max_batch_n <= 32` and `ExactFunnelScratch` decoupled and untouched.
+    pub prefill_arena: Option<PrefillScratchArena>,
     pub max_seq_len: u32,
     pub max_batch_n: u32,
 }
@@ -155,10 +159,23 @@ impl NextGenTransformerRunner {
             config.hidden_size,
             config.act_dtype,
         )?;
-        // Drift 5 (§3.1 / §3.3): Self-speculative Mode-A Verify (`N = K + 1`) requires
-        // `VK_KHR_cooperative_matrix` (`NEXTGEN_STORAGE_FLAG_COOP_MAT`) for 1x-weight-read Verify.
-        if (ctx.base_spec.storage_flags & NEXTGEN_STORAGE_FLAG_COOP_MAT) == 0 {
-            resolved.supports_mode_a_speculative = false;
+        // H3: When hardware lacks Tier A CoopMat (`NEXTGEN_STORAGE_FLAG_COOP_MAT == 0`), gate
+        // self-speculative decode via roofline-verified Tier B/C register-tiled Verify support
+        // (`VulkanExecProfile::supports_tier_bc_register_tiled_speculative`), unlocking 1.5x-2.5x
+        // self-speculation on Apple Silicon, RDNA 2, Intel iGPU, and Android while keeping
+        // `DirectOnly` formats (`NVFP4`, `Passthrough`) on `N = 1`.
+        if resolved.supports_mode_a_speculative
+            && (ctx.base_spec.storage_flags & NEXTGEN_STORAGE_FLAG_COOP_MAT) == 0
+        {
+            let tier_bc_spec_ok = !resolved.layers.is_empty()
+                && resolved.layers.iter().all(|layer| {
+                    let fmt = layer.o_proj.format_id;
+                    fmt == FormatId::Passthrough
+                        || ctx.profile.supports_tier_bc_register_tiled_speculative(fmt)
+                });
+            if !tier_bc_spec_ok {
+                resolved.supports_mode_a_speculative = false;
+            }
         }
 
         // Ensure scratch buffers can handle N = 32 Verify for dense FP16 (or explicit N >= 32
@@ -254,7 +271,8 @@ impl NextGenTransformerRunner {
             ExactFunnelScratch::allocate(&ctx, config.vocab_size, effective_max_batch_n)?;
         let can_fuse_qknorm = ctx.pipeline_cache.storage_profile_suffix() == "full"
             && config.act_dtype == NextGenDtype::Bf16
-            && ctx.base_spec.subgroup_size == 32
+            && ctx.base_spec.subgroup_size >= 16
+            && ctx.base_spec.subgroup_size <= 64
             && config.head_dim == 128
             && !resolved.layers.is_empty()
             && resolved.layers.iter().all(|l| match (&l.q_norm, &l.k_norm) {
@@ -388,7 +406,7 @@ impl NextGenTransformerRunner {
 
         let mrope_pos_buf = if config.mrope_section != [0, 0, 0] {
             let bytes = ((1 + (effective_max_batch_n as usize).saturating_mul(3)) * 4).max(256);
-            Some(ctx.allocator.alloc_device_buffer(bytes)?)
+            Some(ctx.alloc_device_or_uma_buffer(bytes)?)
         } else {
             None
         };
@@ -447,6 +465,7 @@ impl NextGenTransformerRunner {
             cached_graphs: None,
             stochastic_scratch: None,
             cached_stochastic_graphs: None,
+            prefill_arena: None,
             max_seq_len,
             max_batch_n: effective_max_batch_n,
         };
@@ -508,6 +527,7 @@ impl NextGenTransformerRunner {
             vram_weight_bytes: qwen4.arena.vram_weight_bytes,
             weights: std::collections::HashMap::new(),
             shared_column_shifts: std::collections::HashMap::new(),
+            contiguous_gate_up_slabs: std::collections::HashMap::new(),
             lm_head_fiber_perm_buf: None,
             lm_head_fiber_perm_host: None,
         };
@@ -575,6 +595,7 @@ impl NextGenTransformerRunner {
             cached_graphs: None,
             stochastic_scratch: None,
             cached_stochastic_graphs: None,
+            prefill_arena: None,
             max_seq_len: eff_seq,
             max_batch_n: eff_batch,
         })
@@ -584,6 +605,43 @@ impl NextGenTransformerRunner {
     #[inline]
     pub fn sampling_defaults(&self) -> &CheckpointSamplingDefaults {
         &self.config.sampling_defaults
+    }
+
+    /// Lazily allocate the `--max-memory`-bounded parity-pooled [`PrefillScratchArena`] on first
+    /// `N_prompt >= 16` call (`Appendix B.3`), leaving `max_batch_n <= 32` and `ExactFunnelScratch`
+    /// completely untouched.
+    pub fn ensure_prefill_arena(
+        &mut self,
+        requested_tokens: u32,
+    ) -> Result<&mut PrefillScratchArena, String> {
+        if self.prefill_arena.is_none() {
+            const SAFETY_MARGIN_BYTES: u64 = 512 * 1024 * 1024;
+            let (free_vram, total_vram) = (
+                self.ctx
+                    .caps
+                    .memory_types
+                    .device_local_heap_bytes
+                    .saturating_sub(self.ctx.allocator.vram_allocated_bytes()),
+                self.ctx.caps.memory_types.device_local_heap_bytes,
+            );
+            let avail_vram = free_vram.saturating_sub(SAFETY_MARGIN_BYTES);
+            let bytes_per_tok = PrefillScratchArena::estimate_bytes_per_token(&self.config);
+            let default_window = if total_vram >= 24u64 * 1024 * 1024 * 1024 {
+                2048u32
+            } else {
+                1024u32
+            };
+            let max_window = default_window.min(self.max_seq_len.max(64));
+            let chunk_tokens = PrefillScratchArena::choose_chunk_tokens(
+                avail_vram,
+                bytes_per_tok,
+                max_window,
+            )
+            .max(requested_tokens.min(64));
+            let arena = PrefillScratchArena::allocate(&self.ctx, &self.config, chunk_tokens)?;
+            self.prefill_arena = Some(arena);
+        }
+        Ok(self.prefill_arena.as_mut().unwrap())
     }
 
     /// Lazily allocate GPU stochastic sampling scratch buffers on the first non-greedy request
@@ -887,6 +945,18 @@ impl NextGenTransformerRunner {
             ));
         }
         let mut chunk_max = (self.max_batch_n as usize).max(1);
+        if !self.ctx.profile.can_use_tier_a_int8() {
+            // Bound Tier B (OpSDot) and Tier C (Core 1.3) single-submission prefill chunks well
+            // under Linux `amdgpu` / Windows `2.0s` compute-ring TDR limits while keeping
+            // `chunk_max >= 16` so universal FlashAttention-2 (`attn_flash_gqa_*`) stays active.
+            let tier_bc_tdr_cap =
+                if self.ctx.profile.decode_tier == crate::backends::vulkan::device_caps::VulkanTier::TierB {
+                    32usize
+                } else {
+                    16usize
+                };
+            chunk_max = chunk_max.min(tier_bc_tdr_cap);
+        }
         if !self.arena.is_nextgen_quantized && self.arena.vram_weight_bytes > 0 {
             // Dynamically bound verbatim Passthrough prefill work per `vkQueueSubmit` based on
             // weight footprint so large unquantized checkpoints (e.g. 16 GiB Qwen3-8B) stay well
@@ -904,7 +974,15 @@ impl NextGenTransformerRunner {
             chunk_max = chunk_max.min(passthrough_chunk);
         }
         let tok_buf_bytes = (prompt_ids.len().min(chunk_max) * 4).max(256);
-        let tok_dev = self.ctx.allocator.alloc_device_buffer(tok_buf_bytes)?;
+        let use_prefill_arena_tok = prompt_ids.len() >= 16 || self.prefill_arena.is_some();
+        if use_prefill_arena_tok {
+            let _ = self.ensure_prefill_arena(prompt_ids.len().min(chunk_max) as u32)?;
+        }
+        let mut temp_tok_dev: Option<VulkanDeviceBuffer> = if !use_prefill_arena_tok {
+            Some(self.ctx.alloc_device_or_uma_buffer(tok_buf_bytes)?)
+        } else {
+            None
+        };
 
         let use_gpu_argmax =
             self.use_exact_funnel() || self.arena.lm_head_fiber_perm_buf.is_some();
@@ -925,9 +1003,17 @@ impl NextGenTransformerRunner {
             let pos = start_kv_pos + (offset as u32);
             let is_last_chunk = chunk_end == prompt_ids.len();
 
-            self.ctx
-                .upload_into_device(&tok_dev, 0, bytemuck::cast_slice(chunk))?;
-            if let Some(mp_buf) = &self.mrope_pos_buf {
+            if let Some(ref mut pf_arena) = self.prefill_arena {
+                self.ctx.upload_into_device_mut(
+                    &mut pf_arena.prefill_tok_dev,
+                    0,
+                    bytemuck::cast_slice(chunk),
+                )?;
+            } else if let Some(ref mut tmp_tok) = temp_tok_dev {
+                self.ctx
+                    .upload_into_device_mut(tmp_tok, 0, bytemuck::cast_slice(chunk))?;
+            }
+            if let Some(ref mut mp_buf) = self.mrope_pos_buf {
                 let mrope_words = build_mrope_chunk_words_with_delta(
                     pos,
                     n,
@@ -936,7 +1022,7 @@ impl NextGenTransformerRunner {
                     self.rope_delta,
                 );
                 self.ctx
-                    .upload_into_device(mp_buf, 0, bytemuck::cast_slice(&mrope_words))?;
+                    .upload_into_device_mut(mp_buf, 0, bytemuck::cast_slice(&mrope_words))?;
             }
             let has_real_media = vlm_media.is_some() || audio_mel.is_some();
             let run_vlm = self.vlm_frontend.is_some()
@@ -959,6 +1045,11 @@ impl NextGenTransformerRunner {
                     }
                 }
             }
+            let tok_binding = if let Some(ref pf_arena) = self.prefill_arena {
+                BufferBinding::whole(&pf_arena.prefill_tok_dev)
+            } else {
+                BufferBinding::whole(temp_tok_dev.as_ref().unwrap())
+            };
             let ctx = Arc::clone(&self.ctx);
             let mut rec = ctx.begin_recording(true)?;
             self.mat_scratch.reset_kulisch_lanes_for_graph(&mut rec, true);
@@ -968,7 +1059,7 @@ impl NextGenTransformerRunner {
                 &self.ctx,
                 &mut rec,
                 &self.resolved.embed_tokens,
-                BufferBinding::whole(&tok_dev),
+                tok_binding,
                 0,
                 BufferBinding::whole(&self.hidden_a_buf),
                 n,

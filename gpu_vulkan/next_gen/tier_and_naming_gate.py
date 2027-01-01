@@ -8,9 +8,11 @@ Used by:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 sys.dont_write_bytecode = True
@@ -49,6 +51,18 @@ BANNED_FILENAME_REGEXES = (
 
 OP_CAP_COOP_RE = re.compile(r"^\s*OpCapability\s+CooperativeMatrixKHR\b", re.MULTILINE)
 OP_CAP_DOT_RE = re.compile(r"^\s*OpCapability\s+DotProduct\b", re.MULTILINE)
+OP_SPEC_ID_RE = re.compile(r"^\s*OpDecorate\s+%\S+\s+SpecId\s+(\d+)\b", re.MULTILINE)
+
+# Universal 5 dynamically probed INT8_PRIORITY cooperative matrix shapes (Core Rule 16).
+INT8_PRIORITY_COOPMAT_SHAPES = (
+    (16, 16, 32),
+    (16, 16, 16),
+    (8, 16, 32),
+    (8, 8, 32),
+    (8, 16, 16),
+)
+TIER_A_SUBGROUP_SIZES = (16, 32, 64)
+TIER_BC_SUBGROUP_SIZES = (8, 16, 32, 64)
 
 BANNED_PREPROC_BRANCH_RE = re.compile(
     r"^\s*#\s*(?:if|ifdef|ifndef|elif)\b.*\b(?:SPEC_LOCAL_SIZE_X|SPEC_SG_SIZE|BITLOCK_VK_LOCAL_SIZE_X)\b",
@@ -195,6 +209,13 @@ def validate_layout_a_path_and_name(dtype: str, rel_path: str, use_coop: bool) -
     allowed_prefixes = [f"{role_dir}_{dtype}_"]
     if dtype == "int8":
         allowed_prefixes.append(f"{role_dir}_u8_")
+    elif dtype == "bf16":
+        # Core Rule 2: canonical cross-dtype prefill Stage A & MoE alignment shaders housed under bf16/
+        # (shared -I bf16/include across all 7 dtypes with 0 edits to locked build_and_audit.py).
+        if role_dir == "stage_a":
+            allowed_prefixes.append("stage_a_prefill_")
+        elif role_dir == "moe":
+            allowed_prefixes.append("moe_align_tiles_")
     assert any(filename.startswith(prefix) for prefix in allowed_prefixes), (
         f"{dtype}/{norm}: filename must start with one of {allowed_prefixes}"
     )
@@ -216,6 +237,86 @@ def validate_layout_a_path_and_name(dtype: str, rel_path: str, use_coop: bool) -
     if inc_dir.is_dir() and inc_dir not in _SCANNED_INCLUDE_DIRS:
         scan_zero_lut_tree(inc_dir)
         _SCANNED_INCLUDE_DIRS.add(inc_dir)
+
+
+def validate_universal_spec_const_matrix(
+    dtype: str,
+    rel_path: str,
+    spv_path: str | os.PathLike[str],
+    use_coop: bool,
+    spirv_asm: str | None = None,
+) -> None:
+    """Statically validate SPIR-V across all 5 INT8_PRIORITY CoopMat shapes x SG{16,32,64} (Tier A)
+    or SG{8,16,32,64} (Tier B/C) via `spirv-opt --freeze-spec-const` + `spirv-val` (Core Rule 16).
+    """
+    spv = Path(spv_path)
+    if not spv.is_file():
+        return
+    spec_ids: set[int] | None = None
+    if spirv_asm is not None:
+        spec_ids = {int(s) for s in OP_SPEC_ID_RE.findall(spirv_asm)}
+        if use_coop:
+            missing_ids = sorted({0, 1, 2, 5} - spec_ids)
+            assert not missing_ids, (
+                f"{dtype}/{rel_path}: Tier A CoopMat shader missing dynamic SpecId(s) {missing_ids} "
+                f"(Core Rule 16 requires SpecId 0..2 & 5 across all 5 INT8_PRIORITY shapes)"
+            )
+        else:
+            assert 5 in spec_ids, (
+                f"{dtype}/{rel_path}: shader missing LocalSizeId SpecId 5 (Core Rule 16)"
+            )
+
+    spv_bytes = spv.read_bytes()
+    norm = rel_path.replace("\\", "/")
+    tier_dir = norm.split("/")[0]
+    if use_coop:
+        configs = [
+            (cm_m, cm_n, cm_k, sg, 3)
+            for (cm_m, cm_n, cm_k) in INT8_PRIORITY_COOPMAT_SHAPES
+            for sg in TIER_A_SUBGROUP_SIZES
+        ]
+    else:
+        storage_flags = 2 if tier_dir == "tier_b_sdot" else 0
+        configs = [(16, 16, 16, sg, storage_flags) for sg in TIER_BC_SUBGROUP_SIZES]
+
+    def _check_one(cfg: tuple[int, int, int, int, int]) -> None:
+        cm_m, cm_n, cm_k, sg, sflags = cfg
+        id_vals = ((0, cm_m), (1, cm_n), (2, cm_k), (3, sg), (4, sflags))
+        if spec_ids is not None:
+            id_vals = tuple((k, v) for k, v in id_vals if k in spec_ids)
+        spec_arg = " ".join(f"{k}:{v}" for k, v in id_vals)
+        opt_cmd = ["spirv-opt"]
+        if spec_arg:
+            opt_cmd.append(f"--set-spec-const-default-value={spec_arg}")
+        opt_cmd.extend(["--freeze-spec-const", "-", "-o", "-"])
+        opt = subprocess.run(
+            opt_cmd,
+            input=spv_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert opt.returncode == 0, (
+            f"{dtype}/{rel_path}: spirv-opt --freeze-spec-const failed for "
+            f"shape=({cm_m},{cm_n},{cm_k}) SG={sg}:\n{opt.stderr.decode('utf-8', errors='replace')}"
+        )
+        val = subprocess.run(
+            ["spirv-val", "--target-env", "vulkan1.3", "-"],
+            input=opt.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert val.returncode == 0, (
+            f"{dtype}/{rel_path}: spirv-val failed for frozen shape=({cm_m},{cm_n},{cm_k}) SG={sg}:\n"
+            f"{val.stderr.decode('utf-8', errors='replace')}"
+        )
+
+    workers = min(len(configs), 8)
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_check_one, configs))
+    else:
+        for cfg in configs:
+            _check_one(cfg)
 
 
 def validate_spirv_tier_capabilities(
@@ -246,6 +347,9 @@ def validate_spirv_tier_capabilities(
         raise AssertionError(f"{dtype}/{norm}: invalid tier_dir {tier_dir!r}")
 
     validate_zero_lut_spirv(dtype, norm, spirv_asm)
+    if os.environ.get("BITLOCK_SKIP_SPEC_MATRIX_GATE") != "1":
+        spv_path = Path(__file__).resolve().parent / dtype / "bin" / (Path(norm).stem + ".spv")
+        validate_universal_spec_const_matrix(dtype, norm, spv_path, use_coop, spirv_asm=spirv_asm)
 
 
 def check_no_stale_spv_in_bin(bin_dir: str | os.PathLike[str], expected_stems: list[str] | set[str]) -> None:

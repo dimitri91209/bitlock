@@ -101,7 +101,7 @@ fn select_rmsnorm_workgroup_size(ctx: &NextGenVulkanContext, hidden_dim: u32) ->
         Some(subgroup_size)
     } else if hidden_dim >= 4096 && max_workgroup_size >= 1024 && subgroup_size >= 32 {
         Some(1024)
-    } else if hidden_dim >= 2048 && max_workgroup_size >= 512 && subgroup_size >= 32 {
+    } else if hidden_dim >= 2048 && max_workgroup_size >= 512 && subgroup_size >= 16 {
         Some(512)
     } else {
         None

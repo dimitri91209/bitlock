@@ -232,11 +232,11 @@
   {
     "shader": "lmhead_bf16_funnel_pass1_draft_coop",
     "layout": "B",
-    "spv_bytes": 183268,
+    "spv_bytes": 188820,
     "vgprs": 96,
-    "pre_sched_vgprs": 58,
+    "pre_sched_vgprs": 62,
     "lds_bytes": 16384,
-    "isa_bytes": 21448,
+    "isa_bytes": 21512,
     "audit_sg_sizes": [
       16,
       32,
@@ -251,9 +251,9 @@
       },
       "32": {
         "vgprs": 96,
-        "pre_sched_vgprs": 58,
+        "pre_sched_vgprs": 62,
         "lds_bytes": 16384,
-        "isa_bytes": 21448
+        "isa_bytes": 21512
       },
       "64": {
         "vgprs": 36,
@@ -579,11 +579,11 @@
   {
     "shader": "gemm_bf16_passthrough_coop",
     "layout": "B",
-    "spv_bytes": 64360,
+    "spv_bytes": 65008,
     "vgprs": 72,
     "pre_sched_vgprs": 50,
     "lds_bytes": 9216,
-    "isa_bytes": 21492,
+    "isa_bytes": 21556,
     "audit_sg_sizes": [
       16,
       32,
@@ -594,19 +594,19 @@
         "vgprs": 48,
         "pre_sched_vgprs": 38,
         "lds_bytes": 9216,
-        "isa_bytes": 21492
+        "isa_bytes": 21556
       },
       "32": {
         "vgprs": 72,
         "pre_sched_vgprs": 50,
         "lds_bytes": 9216,
-        "isa_bytes": 21332
+        "isa_bytes": 21400
       },
       "64": {
         "vgprs": 48,
         "pre_sched_vgprs": 38,
         "lds_bytes": 9216,
-        "isa_bytes": 21492
+        "isa_bytes": 21556
       }
     },
     "spills": 0,
@@ -1110,11 +1110,11 @@
   {
     "shader": "stage_a_bf16_activation_preslice_subtractive_seven_octave_core13",
     "layout": "A",
-    "spv_bytes": 81688,
+    "spv_bytes": 82536,
     "vgprs": 96,
     "pre_sched_vgprs": 41,
     "lds_bytes": 2048,
-    "isa_bytes": 14932,
+    "isa_bytes": 15100,
     "audit_sg_sizes": [
       8,
       16,
@@ -1126,25 +1126,25 @@
         "vgprs": 48,
         "pre_sched_vgprs": 24,
         "lds_bytes": 1024,
-        "isa_bytes": 14800
+        "isa_bytes": 14896
       },
       "16": {
         "vgprs": 48,
         "pre_sched_vgprs": 24,
         "lds_bytes": 1024,
-        "isa_bytes": 14800
+        "isa_bytes": 14896
       },
       "32": {
         "vgprs": 96,
         "pre_sched_vgprs": 41,
         "lds_bytes": 2048,
-        "isa_bytes": 14932
+        "isa_bytes": 15100
       },
       "64": {
         "vgprs": 48,
         "pre_sched_vgprs": 24,
         "lds_bytes": 1024,
-        "isa_bytes": 14480
+        "isa_bytes": 14576
       }
     },
     "spills": 0,
@@ -2603,6 +2603,144 @@
         "pre_sched_vgprs": 38,
         "lds_bytes": 5120,
         "isa_bytes": 17876
+      }
+    },
+    "spills": 0,
+    "floats": 0,
+    "divs": 0,
+    "int64": 0,
+    "local_size_id": 1
+  },
+  {
+    "shader": "stage_a_prefill_three_slice_superblock_core13",
+    "layout": "A",
+    "spv_bytes": 11724,
+    "vgprs": 96,
+    "pre_sched_vgprs": 10,
+    "lds_bytes": 1024,
+    "isa_bytes": 2508,
+    "audit_sg_sizes": [
+      8,
+      16,
+      32,
+      64
+    ],
+    "per_sg": {
+      "8": {
+        "vgprs": 48,
+        "pre_sched_vgprs": 10,
+        "lds_bytes": 1024,
+        "isa_bytes": 2508
+      },
+      "16": {
+        "vgprs": 48,
+        "pre_sched_vgprs": 10,
+        "lds_bytes": 1024,
+        "isa_bytes": 2508
+      },
+      "32": {
+        "vgprs": 96,
+        "pre_sched_vgprs": 10,
+        "lds_bytes": 1024,
+        "isa_bytes": 2400
+      },
+      "64": {
+        "vgprs": 48,
+        "pre_sched_vgprs": 10,
+        "lds_bytes": 1024,
+        "isa_bytes": 2508
+      }
+    },
+    "spills": 0,
+    "floats": 0,
+    "divs": 0,
+    "int64": 0,
+    "local_size_id": 1
+  },
+  {
+    "shader": "stage_a_bf16_moe_gather_preslice_core13",
+    "layout": "B",
+    "spv_bytes": 22844,
+    "vgprs": 96,
+    "pre_sched_vgprs": 16,
+    "lds_bytes": 1024,
+    "isa_bytes": 5296,
+    "audit_sg_sizes": [
+      8,
+      16,
+      32,
+      64
+    ],
+    "per_sg": {
+      "8": {
+        "vgprs": 48,
+        "pre_sched_vgprs": 16,
+        "lds_bytes": 1024,
+        "isa_bytes": 5296
+      },
+      "16": {
+        "vgprs": 48,
+        "pre_sched_vgprs": 16,
+        "lds_bytes": 1024,
+        "isa_bytes": 5296
+      },
+      "32": {
+        "vgprs": 96,
+        "pre_sched_vgprs": 16,
+        "lds_bytes": 1024,
+        "isa_bytes": 5168
+      },
+      "64": {
+        "vgprs": 48,
+        "pre_sched_vgprs": 16,
+        "lds_bytes": 1024,
+        "isa_bytes": 5296
+      }
+    },
+    "spills": 0,
+    "floats": 0,
+    "divs": 0,
+    "int64": 0,
+    "local_size_id": 1
+  },
+  {
+    "shader": "moe_align_tiles_core13",
+    "layout": "B",
+    "spv_bytes": 6580,
+    "vgprs": 24,
+    "pre_sched_vgprs": 8,
+    "lds_bytes": 4096,
+    "isa_bytes": 1316,
+    "audit_sg_sizes": [
+      8,
+      16,
+      32,
+      64
+    ],
+    "per_sg": {
+      "8": {
+        "vgprs": 12,
+        "pre_sched_vgprs": 8,
+        "lds_bytes": 4096,
+        "isa_bytes": 1316
+      },
+      "16": {
+        "vgprs": 12,
+        "pre_sched_vgprs": 8,
+        "lds_bytes": 4096,
+        "isa_bytes": 1316
+      },
+      "32": {
+        "vgprs": 24,
+        "pre_sched_vgprs": 8,
+        "lds_bytes": 4096,
+        "isa_bytes": 1304
+      },
+      "64": {
+        "vgprs": 12,
+        "pre_sched_vgprs": 8,
+        "lds_bytes": 4096,
+        "isa_bytes": 1316
       }
     },
     "spills": 0,

@@ -474,9 +474,16 @@ pub fn probe_default_vram_bytes() -> Result<(u64, u64), String> {
 /// Used by: `crate::cli::serve`, `crate::serve`, and `crate::next_gen_runtime::vulkan_context`.
 /// Calls: `probe_default_physical_device_caps`, `auto_default_compute_units_for_device_type`.
 pub fn probe_default_gpu_compute_unit_info() -> (String, u32) {
+    let env_override = parse_env_compute_units_override().ok().flatten();
     match probe_default_physical_device_caps() {
         Ok((_, _, caps)) => {
-            let auto_cus = auto_default_compute_units_for_device_type(caps.device_type);
+            let auto_cus = env_override.unwrap_or_else(|| {
+                if caps.detected_compute_units > 0 {
+                    caps.detected_compute_units
+                } else {
+                    auto_default_compute_units_for_device_type(caps.device_type)
+                }
+            });
             let name = if caps.device_name.trim().is_empty() {
                 "Vulkan GPU".to_string()
             } else {
@@ -486,7 +493,7 @@ pub fn probe_default_gpu_compute_unit_info() -> (String, u32) {
         }
         Err(_) => (
             "Vulkan GPU".to_string(),
-            crate::common::hardware_specs::DEFAULT_DISCRETE_COMPUTE_UNITS,
+            env_override.unwrap_or(crate::common::hardware_specs::DEFAULT_DISCRETE_COMPUTE_UNITS),
         ),
     }
 }

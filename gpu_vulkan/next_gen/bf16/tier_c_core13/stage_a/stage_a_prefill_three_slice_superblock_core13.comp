@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 BitLock Maintainers & Contributors
+//
+// Canonical Shared Superblock 3-Slice / 4-Plane Prefill Stage A (`stage_a_prefill_three_slice_superblock_core13.comp`)
+//   Used by: engine/src/next_gen_runtime/dispatch_matrix/stage_a.rs (shared across BF16, FP8, INT8, GPTQ, NVFP4)
+//   Calls:   nextgen_spec_and_abi_common.glsl, nextgen_core13_u24_dot_common.glsl, nextgen_subgroup_reduce_common.glsl
+//   Proofs:  proofs/BitLock/PrefillMathProofs.lean (`bf16_5wmma_2x3_a0a1_exact_and_sint8_safe`,
+//            `oneplane_3wmma_a0a1_collapse_exact`)
+//   Architecture (Core Rules 1, 2, 4, 14, 16):
+//     - Grid = (num_superblocks, N, 1), universal `SG in {8, 16, 32, 64}`, `local_x in {64, 128, 256}`.
+//     - Parameterized by `pc.superblock_g in {1, 2, 8, 16}` (`G=1` GPTQ/NVFP4, `G=2` BF16, `G=8` FP8, `G=16` INT8).
+//     - Emits 3 collapsed SINT8 planes `[A2, A1, A0]` (`PF_ACT_TILE_3PLANE_STRIDE_U32 = 768u`) when
+//       `STAGE_A_FLAG_EMIT_AM_PLANE == 0`, OR 4 planes `[A2, A1, A0, A_m = A2 - A1 + A0]`
+//       (`PF_ACT_TILE_4PLANE_STRIDE_U32 = 1024u`) when `STAGE_A_FLAG_EMIT_AM_PLANE != 0`.
+//     - Records sparse `x_deep (dx >= 14)` list with `PF_XDEEP_STRIDE_U32 = 64u` (`63` entries + count word),
+//       handling real G=16 conditional mean (24.0) with 0 cold failover on normal finite inputs.
+//     - 100% Pure-Integer Core Vulkan 1.3 (`0 OpTypeFloat`, `0 Int64`, `0 OpUDiv`, `0` LUTs, `LDS <= 1,024 B`).
+#version 460
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+
+#define NEXTGEN_CUSTOM_PUSH_CONSTANT_BLOCK
+#include "nextgen_spec_and_abi_common.glsl"
+#include "nextgen_core13_u24_dot_common.glsl"
+#include "nextgen_subgroup_reduce_common.glsl"
+
+NEXTGEN_DECLARE_LOCAL_SIZE_1D();
+
+// Dedicated 48 B (<= 128 B) Push Constants for Shared Superblock Prefill Stage A.
+layout(push_constant) uniform StageAPrefillSuperblockPushConstants {
+    uint M;
+    uint N;
+    uint K;
+    uint num_blk64;
+
+    uint flags;                    // PC_FLAG_HAS_COL_SHIFT | STAGE_A_FLAG_EMIT_AM_PLANE
+    uint superblock_g;             // G in {1, 2, 8, 16}
+    uint token_offset;             // base token offset into raw BF16 input buffer
+    uint raw_act_token_stride_u32; // u32 stride per token in raw BF16 input buffer
+
+    uint act_raw_bf16_base_u32;    // base u32 offset in binding 0 (in_act)
+    uint act_sliced_base_u32;      // base u32 offset in binding 2 (out_sliced)
+    uint meta_base_u32;            // base u32 offset in binding 3 (out_meta: 2 u32 per (sb, tok))
+    uint xdeep_base_u32;           // base u32 offset in binding 2 (out_sliced: PF_XDEEP_STRIDE_U32 = 64u per (sb, tok))
+} pc;
+
+// Layout A (4 SSBOs)
+layout(std430, binding = 0) readonly  buffer InputActBuffer    { uint data[]; } in_act;
+layout(std430, binding = 1) readonly  buffer ColShiftBuffer    { uint data[]; } col_shift_buf;
+layout(std430, binding = 2) writeonly buffer PrefillSlicedBuf  { uint data[]; } out_sliced;
+layout(std430, binding = 3) writeonly buffer PrefillMetaBuf    { uint data[]; } out_meta;
+
+shared int  smem_sg_max[32];
+shared uint smem_sg_or[32];
+shared uint smem_xdeep_count;
+
+const int PF_NEG_INF_EXP = -1000000;
+
+int unpack_col_shift_i8(uint col_idx) {
+    uint word = col_shift_buf.data[col_idx >> 2u];
+    uint sh   = (3u - (col_idx & 3u)) << 3u;
+    return int(word << sh) >> 24;
+}
+
+void main() {
+    uint superblock_idx = gl_WorkGroupID.x;
+    uint tok            = gl_WorkGroupID.y;
+    uint group_k_blocks = max(pc.superblock_g, 1u); // G in {1, 2, 8, 16}
+    uint group_shift    = uint(findLSB(group_k_blocks));
+    uint num_sbs        = (pc.num_blk64 + group_k_blocks - 1u) >> group_shift;
+    if (superblock_idx >= num_sbs || tok >= pc.N) return;
+
+    uint tid           = gl_LocalInvocationID.x;
+    uint sg_id         = gl_SubgroupID;
+    uint sg_lid        = gl_SubgroupInvocationID;
+    uint num_sgs       = nextgen_spec_num_subgroups();
+    bool has_col_shift = (pc.flags & PC_FLAG_HAS_COL_SHIFT) != 0u;
+    bool emit_am_plane = (pc.flags & STAGE_A_FLAG_EMIT_AM_PLANE) != 0u;
+
+    uint blk_start = superblock_idx << group_shift;
+    uint blk_end   = min(blk_start + group_k_blocks, pc.num_blk64);
+    uint col_start = blk_start << 6u;
+    uint col_end   = min(blk_end << 6u, pc.K);
+    uint in_base   = pc.act_raw_bf16_base_u32 + (pc.token_offset + tok) * pc.raw_act_token_stride_u32;
+
+    // Pass 1: find superblock max effective BF16 exponent and non-finite flag across all G * 64 columns.
+    int  my_max = PF_NEG_INF_EXP;
+    uint my_nf  = 0u;
+    [[dont_unroll]] for (uint col = col_start + tid; col < col_end; col += SPEC_LOCAL_SIZE_X) {
+        uint rw   = in_act.data[in_base + (col >> 1u)];
+        uint r16  = (rw >> ((col & 1u) << 4u)) & 0xFFFFu;
+        uint rexp = (r16 >> 7u) & 0xFFu;
+        uint rman = r16 & 0x7Fu;
+        if (rexp == 0xFFu) {
+            my_nf = 1u;
+        } else if ((rexp | rman) != 0u) {
+            int eff_e  = (rexp == 0u) ? (findMSB(rman) - 6) : int(rexp);
+            int cshift = has_col_shift ? unpack_col_shift_i8(col) : 0;
+            my_max     = max(my_max, eff_e + cshift);
+        }
+    }
+    int  sg_max = subgroupMax(my_max);
+    uint sg_nf  = subgroupOr(my_nf);
+    if (sg_lid == 0u) {
+        smem_sg_max[sg_id] = sg_max;
+        smem_sg_or[sg_id]  = sg_nf;
+    }
+    barrier();
+
+    int  sb_max = PF_NEG_INF_EXP;
+    uint has_nf = 0u;
+    [[dont_unroll]] for (uint s = 0u; s < num_sgs; ++s) {
+        sb_max  = max(sb_max, smem_sg_max[s]);
+        has_nf |= smem_sg_or[s];
+    }
+    bool all_zero = (sb_max == PF_NEG_INF_EXP);
+
+    // Pass 2: emit collapsed 3-plane or 4-plane B-tiles + sparse x_deep list (`PF_XDEEP_STRIDE_U32 = 64u`).
+    uint num_tt16    = (pc.N + 15u) >> 4u;
+    uint tt16        = tok >> 4u;
+    uint t_in16      = tok & 15u;
+    uint my_flags    = 0u;
+    uint xdeep_off   = pc.xdeep_base_u32 + (superblock_idx * pc.N + tok) * PF_XDEEP_STRIDE_U32;
+    uint tile_stride = emit_am_plane ? PF_ACT_TILE_4PLANE_STRIDE_U32 : PF_ACT_TILE_3PLANE_STRIDE_U32;
+    if (tid == 0u) {
+        smem_xdeep_count = 0u;
+    }
+    barrier();
+
+    [[dont_unroll]] for (uint blk = blk_start; blk < blk_end; ++blk) {
+        uint tile_base = emit_am_plane
+            ? (pc.act_sliced_base_u32 + (tt16 * pc.num_blk64 + blk) * tile_stride)
+            : (pc.act_sliced_base_u32 + (blk * num_tt16 + tt16) * tile_stride);
+        if (tid < 64u) {
+            uint col    = (blk << 6u) + tid;
+            uint x_hi_b = 0u;
+            uint x_lo_b = 0u;
+            uint x_l2_b = 0u;
+            if (col < pc.K && !all_zero) {
+                uint rw   = in_act.data[in_base + (col >> 1u)];
+                uint r16  = (rw >> ((col & 1u) << 4u)) & 0xFFFFu;
+                uint rexp = (r16 >> 7u) & 0xFFu;
+                uint rman = r16 & 0x7Fu;
+                uint sgn  = (r16 >> 15u) & 1u;
+                if (rexp != 0xFFu && (rexp | rman) != 0u) {
+                    int  le     = (rexp == 0u) ? (findMSB(rman) - 6) : int(rexp);
+                    uint sig8   = (rexp == 0u) ? (rman << uint(7 - findMSB(rman))) : (0x80u | rman);
+                    int  cshift = has_col_shift ? unpack_col_shift_i8(col) : 0;
+                    int  dx     = sb_max - (le + cshift);
+                    int  sm     = -int(sgn);
+                    if (dx <= 6) {
+                        uint mag14 = sig8 << uint(6 - dx);
+                        x_hi_b     = uint((int(mag14 >> 7u) ^ sm) - sm) & 0xFFu;
+                        x_lo_b     = uint((int(mag14 & 0x7Fu) ^ sm) - sm) & 0xFFu;
+                        if (x_lo_b != 0u) {
+                            my_flags |= PF_ACT_FLAG_HAS_X_LO;
+                        }
+                    } else if (dx <= 13) {
+                        uint mag14 = sig8 << uint(13 - dx);
+                        x_lo_b     = uint((int(mag14 >> 7u) ^ sm) - sm) & 0xFFu;
+                        x_l2_b     = uint((int(mag14 & 0x7Fu) ^ sm) - sm) & 0xFFu;
+                        my_flags  |= PF_ACT_FLAG_HAS_X_LO2;
+                    } else {
+                        my_flags |= PF_ACT_FLAG_HAS_DEEP;
+                        uint slot = atomicAdd(smem_xdeep_count, 1u);
+                        if (slot < PF_XDEEP_MAX_ENTRIES) {
+                            uint col_in_sb = ((blk - blk_start) << 6u) + tid;
+                            out_sliced.data[xdeep_off + 1u + slot] = (col_in_sb << 16u) | r16;
+                        }
+                    }
+                }
+            }
+            uint w_hi  = pack_four_lanes_u8_to_u32(x_hi_b);
+            uint w_lo  = pack_four_lanes_u8_to_u32(x_lo_b);
+            uint w_lo2 = pack_four_lanes_u8_to_u32(x_l2_b);
+            if ((tid & 3u) == 0u) {
+                if (emit_am_plane) {
+                    // 4-plane BF16 5-WMMA column-major layout: [plane 0..3][tok16][q16] (1024 u32/blk64)
+                    uint w_am = swar_add_s8x4_carry_free(swar_sub_s8x4_carry_free_general(w_hi, w_lo), w_lo2);
+                    uint q16  = tid >> 2u;
+                    uint dst  = tile_base + (t_in16 << 4u) + q16;
+                    out_sliced.data[dst + 0u]   = w_hi;
+                    out_sliced.data[dst + 256u] = w_lo;
+                    out_sliced.data[dst + 512u] = w_lo2;
+                    out_sliced.data[dst + 768u] = w_am;
+                } else {
+                    // 3-plane INT8/FP8/GPTQ/NVFP4 kh-major layout: [kh 0..1][plane 0..2][tok16][q8] (768 u32/blk64)
+                    uint kh  = tid >> 5u;
+                    uint q8  = (tid >> 2u) & 7u;
+                    uint dst = tile_base + (kh * 3u) * PF_ACT_SLICE_KH_STRIDE_U32 + (t_in16 << 3u) + q8;
+                    out_sliced.data[dst + 0u]   = w_hi;
+                    out_sliced.data[dst + 128u] = w_lo;
+                    out_sliced.data[dst + 256u] = w_lo2;
+                }
+            }
+        }
+    }
+
+    uint sg_flg = subgroupOr(my_flags);
+    if (sg_lid == 0u) {
+        smem_sg_or[sg_id] = sg_flg;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint flg = (all_zero ? PF_ACT_FLAG_ALL_ZERO : 0u) | ((has_nf != 0u) ? PF_ACT_FLAG_HAS_NONFIN : 0u);
+        [[dont_unroll]] for (uint s = 0u; s < num_sgs; ++s) {
+            flg |= smem_sg_or[s];
+        }
+        uint meta_off = pc.meta_base_u32 + (superblock_idx * pc.N + tok) * 2u;
+        out_meta.data[meta_off + 0u] = uint(all_zero ? 0 : sb_max);
+        out_meta.data[meta_off + 1u] = flg;
+        out_sliced.data[xdeep_off]   = smem_xdeep_count;
+    }
+}

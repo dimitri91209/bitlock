@@ -16,6 +16,7 @@
 #define NEXTGEN_CUSTOM_PUSH_CONSTANT_BLOCK
 #include "common_abi.glsl"
 
+#ifndef SUBTRACTIVE_CUSTOM_PUSH_CONSTANT_BLOCK
 // Dedicated 112 B (28 x u32) Push Constants for FormatId::Bf16SubtractiveSevenOctave (10).
 layout(push_constant) uniform SubtractiveSevenOctavePushConstants {
     // +0..+12
@@ -59,6 +60,7 @@ uint pc_out_dtype()       { return flags_out_dtype(pc.flags); }
 uint pc_act_dtype()       { return flags_act_dtype(pc.flags); }
 uint pc_format_id()       { return flags_format_id(pc.flags); }
 uint pc_act_layout_mode() { return flags_act_layout_mode(pc.flags); }
+#endif
 
 // SubtractiveSevenOctaveBuffer1Header (16 x u32 = 64 B) word offsets inside primary_weight_buf
 const uint SUBTRACTIVE_BUF1_WORD_NONFINITE_TABLE_OFF     = 9u;
@@ -132,5 +134,8 @@ const uint SUBTRACTIVE_ACT_META_OFF_KH01_DEEP_TOK_MASK16_U32 = 28u;
 const uint SUBTRACTIVE_ACT_META_OFF_KH23_DEEP_TOK_MASK16_U32 = 29u;
 const uint SUBTRACTIVE_ACT_META_OFF_GROUP_DEEP_A0_MASK_U32   = 30u;
 const uint SUBTRACTIVE_ACT_META_OFF_GROUP_DEEP_A1_MASK_U32   = 31u;
+// Read-only per-(group_idx, token_tile_idx) non-finite flag packed into unused bit 31 of word +31
+// (GROUP_DEEP_A1_MASK uses only bits 0..17; eliminates sibling Pass-1.5 reset races).
+const uint SUBTRACTIVE_ACT_META_FLAG_HAS_NONFINITE           = 1u << 31u;
 
 #endif // NEXTGEN_SUBTRACTIVE_SEVEN_OCTAVE_ABI_GLSL

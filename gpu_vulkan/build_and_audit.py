@@ -260,7 +260,7 @@ SHADER_VARIANTS: Dict[
     "rope_gptneox_interleaved_qkv_cache_fp16.comp": (
         ("rope_gptneox_interleaved_qkv_cache_fp16", (), False, False, None),
     ),
-    # - `backbone/gqa/` + `backbone/bidirectional_attn/` (4 files -> 8 `.spv`)
+    # - `backbone/gqa/` + `backbone/bidirectional_attn/` (15 files -> 27 `.spv`)
     "attn_decode_n1_gqa.comp": (
         ("attn_decode_n1_gqa", (), False, False, None),
     ),
@@ -278,6 +278,34 @@ SHADER_VARIANTS: Dict[
     ),
     "attn_batched_gqa_or_bi.comp": (
         ("attn_batched_gqa_or_bi", (), False, False, None),
+    ),
+    # Universal Vulkan 1.3+ Pure-Integer Tiled FlashAttention-2 Causal GQA Prefill (9 files -> 15 `.spv`)
+    "attn_flash_gqa_bf16_coop.comp": (
+        ("attn_flash_gqa_bf16_coop", (), False, False, ("desktop",)),
+    ),
+    "attn_flash_gqa_bf16_sdot.comp": (
+        ("attn_flash_gqa_bf16_sdot", (), False, False, None),
+    ),
+    "attn_flash_gqa_bf16_core13.comp": (
+        ("attn_flash_gqa_bf16_core13", (), False, False, None),
+    ),
+    "attn_flash_gqa_fp16_coop.comp": (
+        ("attn_flash_gqa_fp16_coop", (), False, False, ("desktop",)),
+    ),
+    "attn_flash_gqa_fp16_sdot.comp": (
+        ("attn_flash_gqa_fp16_sdot", (), False, False, None),
+    ),
+    "attn_flash_gqa_fp16_core13.comp": (
+        ("attn_flash_gqa_fp16_core13", (), False, False, None),
+    ),
+    "attn_flash_gqa_fp32_coop.comp": (
+        ("attn_flash_gqa_fp32_coop", (), False, False, ("desktop",)),
+    ),
+    "attn_flash_gqa_fp32_sdot.comp": (
+        ("attn_flash_gqa_fp32_sdot", (), False, False, None),
+    ),
+    "attn_flash_gqa_fp32_core13.comp": (
+        ("attn_flash_gqa_fp32_core13", (), False, False, None),
     ),
     # - `backbone/elementwise_and_router.comp` + `backbone/elem_residual_add_fp16.comp` (2 files -> 10 `.spv`)
     "elementwise_and_router.comp": (
@@ -553,13 +581,14 @@ def infer_shader_policy(rel_path: str, included_headers: Set[str], profile: str 
     base = os.path.basename(norm_rel)
     is_conv = norm_rel.startswith("conv/") or "/conv/" in norm_rel
     is_backbone = norm_rel.startswith("backbone/") or "/backbone/" in norm_rel
+    is_flash_attn = base.startswith("attn_flash_gqa_")
     forbid_all_floats = is_conv or (base in ZERO_FLOAT_SHADERS)
-    forbid_runtime_int_div = is_conv or (base in ZERO_FLOAT_SHADERS)
+    forbid_runtime_int_div = is_conv or (base in ZERO_FLOAT_SHADERS) or is_flash_attn
     return ShaderAuditPolicy(
         shader_name=base,
         rel_path=norm_rel,
         profile=profile,
-        require_no_contraction=False,
+        require_no_contraction=is_flash_attn,
         allow_sqrt=False,
         forbid_all_floats=forbid_all_floats,
         allow_u128=False,
@@ -1265,6 +1294,21 @@ def audit_spirv_disassembly(
                 f"Core13 forbidden SPIR-V capability detected: {', '.join(core13_cap_leaks)}."
             )
 
+    # 8c. Universal FlashAttention-2 pure-integer matrix & tier capability invariants
+    if policy.shader_name.startswith("attn_flash_gqa_"):
+        if "OpCapability Int64" in disasm:
+            violations.append("FlashAttention-2 violation: forbidden `OpCapability Int64` emitted.")
+        if re.search(r"OpTypeCooperativeMatrixKHR\s+%float\b", disasm):
+            violations.append("FlashAttention-2 violation: forbidden float `OpTypeCooperativeMatrixKHR` emitted.")
+        has_cm = "OpCapability CooperativeMatrixKHR" in disasm
+        has_dot = "OpCapability DotProduct" in disasm
+        if policy.shader_name.endswith("_coop") and not has_cm:
+            violations.append("FlashAttention-2 Tier A (`_coop`) missing `OpCapability CooperativeMatrixKHR`.")
+        elif policy.shader_name.endswith("_sdot") and (has_cm or not has_dot):
+            violations.append("FlashAttention-2 Tier B (`_sdot`) must emit `OpCapability DotProduct` and 0 `CooperativeMatrixKHR`.")
+        elif policy.shader_name.endswith("_core13") and (has_cm or has_dot):
+            violations.append("FlashAttention-2 Tier C (`_core13`) must emit 0 `CooperativeMatrixKHR` and 0 `DotProduct`.")
+
     # 9. Zero local filesystem paths in OpString / OpSource / raw .spv bytes
     path_leaks: List[str] = []
     for s in (*analyzer.op_strings, *analyzer.op_sources):
@@ -1348,6 +1392,11 @@ def build_and_audit_tree(
     """Compile and audit all `.comp` shaders under `root_dir`, writing manifest and audit JSON."""
     include_dir = os.path.join(root_dir, "include")
     common_dir = os.path.join(root_dir, "common")
+    nextgen_bf16_inc = os.path.join(root_dir, "next_gen", "bf16", "include")
+    nextgen_fp16_inc = os.path.join(root_dir, "next_gen", "fp16", "include")
+    search_include_dirs = tuple(
+        d for d in (include_dir, common_dir, nextgen_bf16_inc, nextgen_fp16_inc) if os.path.isdir(d)
+    )
     bin_dir = os.path.join(root_dir, "bin")
     manifest_path = os.path.join(bin_dir, "manifest.json")
     audit_path = os.path.join(root_dir, "VULKAN_SPIRV_AUDIT.json")
@@ -1383,7 +1432,7 @@ def build_and_audit_tree(
         stem = os.path.splitext(base_name)[0]
         variants = SHADER_VARIANTS.get(base_name, ((stem, (), None, None, None),))
         pp_local_size_hits = tuple(
-            find_preprocessor_local_size_branches(abs_p, (include_dir, common_dir))
+            find_preprocessor_local_size_branches(abs_p, search_include_dirs)
         )
 
         for entry_name, variant_defs, forbid_floats_ov, allow_u128_ov, profs_ov in variants:
@@ -1428,7 +1477,7 @@ def build_and_audit_tree(
             prof,
         ) = job
         inc_hdrs, cleaned_src = preprocess_shader_active_closure(
-            abs_p, (include_dir, common_dir), defines=defines, cwd=root_dir
+            abs_p, search_include_dirs, defines=defines, cwd=root_dir
         )
         policy = infer_shader_policy(rel_p, inc_hdrs, profile=prof)
         policy = dataclasses.replace(
@@ -1448,7 +1497,7 @@ def build_and_audit_tree(
         spv_bytes, disasm = compile_and_disassemble_shader(
             src_path=abs_p,
             spv_out_path=spv_path,
-            include_dirs=(include_dir, common_dir),
+            include_dirs=search_include_dirs,
             defines=defines,
             cwd=root_dir,
         )

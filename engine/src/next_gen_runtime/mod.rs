@@ -27,6 +27,7 @@ pub mod nvfp4_e2m1_delta4_scales;
 pub mod nvfp4_hybrid_cpu_gpu;
 pub mod oracle_tests;
 pub mod ple_reader;
+pub mod prefill_arena;
 pub mod qwen4_config;
 pub mod qwen4_gdn_hc_ple_ops;
 pub mod qwen4_hybrid_moe;
