@@ -316,4 +316,215 @@ theorem fp8_bf16_fourteen_octave_three_band_exact
     Nat.le_trans (Nat.mul_le_mul (by omega : sig8 ≤ 255) hPow) (by decide)
   refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
 
+/-! ## Part 7: 70%+ Bandwidth Fused 64-Col Horner, Buf-1-Only Draft, `row_deep_mask16` & Tier C `u24` -/
+
+private theorem int_mul_bounds (lhs rhs maxLhs maxRhs : Int)
+    (hl1 : -maxLhs ≤ lhs) (hl2 : lhs ≤ maxLhs) (hr1 : -maxRhs ≤ rhs) (hr2 : rhs ≤ maxRhs) :
+    -(maxLhs * maxRhs) ≤ lhs * rhs ∧ lhs * rhs ≤ maxLhs * maxRhs := by
+  have h1 : 0 ≤ (maxLhs + lhs) * (maxRhs + rhs) := Int.mul_nonneg (by omega) (by omega)
+  have h2 : 0 ≤ (maxLhs - lhs) * (maxRhs - rhs) := Int.mul_nonneg (by omega) (by omega)
+  have h3 : 0 ≤ (maxLhs + lhs) * (maxRhs - rhs) := Int.mul_nonneg (by omega) (by omega)
+  have h4 : 0 ≤ (maxLhs - lhs) * (maxRhs + rhs) := Int.mul_nonneg (by omega) (by omega)
+  have e1 : (maxLhs + lhs) * (maxRhs + rhs) + (maxLhs - lhs) * (maxRhs - rhs) = 2 * (maxLhs * maxRhs + lhs * rhs) := by
+    simp only [Int.add_mul, Int.sub_mul, Int.mul_add, Int.mul_sub]; omega
+  have e2 : (maxLhs + lhs) * (maxRhs - rhs) + (maxLhs - lhs) * (maxRhs + rhs) = 2 * (maxLhs * maxRhs - lhs * rhs) := by
+    simp only [Int.add_mul, Int.sub_mul, Int.mul_add, Int.mul_sub]; omega
+  omega
+
+private theorem int_offset_u8_prod_le (lhs rhs : Int)
+    (hl1 : -128 ≤ lhs) (hl2 : lhs ≤ 127) (hr1 : -128 ≤ rhs) (hr2 : rhs ≤ 127) :
+    0 ≤ (lhs + 128) * (rhs + 128) ∧ (lhs + 128) * (rhs + 128) ≤ 65025 := by
+  have hge : 0 ≤ (lhs + 128) * (rhs + 128) := Int.mul_nonneg (by omega) (by omega)
+  have h1 : 0 ≤ (255 - (lhs + 128)) * (rhs + 128) := Int.mul_nonneg (by omega) (by omega)
+  have h2 : 0 ≤ 255 * (255 - (rhs + 128)) := Int.mul_nonneg (by omega) (by omega)
+  have e : (255 - (lhs + 128)) * (rhs + 128) + 255 * (255 - (rhs + 128)) = 65025 - (lhs + 128) * (rhs + 128) := by
+    simp only [Int.sub_mul, Int.mul_sub, Int.add_mul, Int.mul_add]; omega
+  omega
+
+private theorem int_offset_u8_identity (lhs rhs : Int) :
+    (lhs + 128) * (rhs + 128) - 128 * ((lhs + 128) + (rhs + 128)) + 16384 = lhs * rhs := by
+  simp only [Int.add_mul, Int.mul_add]
+  omega
+
+/-- Reference branched Band-0 / Band-1 weight unpack for Format 14 (`expCode < 8`). -/
+def fp8BranchedBand01 (expCode mant3 : Nat) (sgn : Bool) : Int × Int :=
+  if expCode < 4 then
+    let mag : Int := ((8 + mant3) * 2 ^ (3 - expCode) : Nat)
+    (if sgn then -mag else mag, 0)
+  else
+    let mag : Int := ((8 + mant3) * 2 ^ (7 - expCode) : Nat)
+    (0, if sgn then -mag else mag)
+
+/-- Unified branchless Band-0 / Band-1 weight unpack (`3 - (expCode & 3)`). -/
+def fp8UnifiedBand01 (expCode mant3 : Nat) (sgn : Bool) : Int × Int :=
+  let mag : Int := ((8 + mant3) * 2 ^ (3 - (expCode &&& 3)) : Nat)
+  let signedVal : Int := if sgn then -mag else mag
+  if (expCode &&& 4) == 0 then (signedVal, 0) else (0, signedVal)
+
+private theorem fp8_band01_fin (expCode : Fin 8) (mant3 : Fin 8) (sgn : Bool) :
+    fp8UnifiedBand01 expCode.val mant3.val sgn = fp8BranchedBand01 expCode.val mant3.val sgn := by
+  revert expCode mant3 sgn; decide
+
+private theorem fp8_esc_fin (nibble4 : Fin 16) :
+    (((nibble4.val >>> 3) &&& (nibble4.val >>> 2) &&& (nibble4.val >>> 1) &&& 1) == 1) = (nibble4.val / 2 == 7) := by
+  revert nibble4; decide
+
+/-- Theorem 7: Branchless FP8 Format-14 Band-0/1 unification and quad escape mask exactness. -/
+theorem fp8_format14_unified_branchless_band01_and_esc_mask_exact :
+    (∀ expCode mant3 : Nat, expCode < 8 → mant3 < 8 → ∀ sgn : Bool,
+      fp8UnifiedBand01 expCode mant3 sgn = fp8BranchedBand01 expCode mant3 sgn) ∧
+    (∀ nib : Nat, nib < 16 →
+      (((nib >>> 3) &&& (nib >>> 2) &&& (nib >>> 1) &&& 1) == 1) = (nib / 2 == 7)) :=
+  ⟨fun expCode mant3 he hm sgn => fp8_band01_fin ⟨expCode, he⟩ ⟨mant3, hm⟩ sgn,
+   fun nib hn => fp8_esc_fin ⟨nib, hn⟩⟩
+
+/-- Theorem 8: Fused 64-column FP8 Main + Lo2 exact signed 64-bit bound (`< 2^38 < 2^48`). -/
+theorem fp8_fused_64col_s64_bounds_lt_2pow38
+    (c_main_64 c_lo2_64 : Int)
+    (h_main : -2013143040 ≤ c_main_64 ∧ c_main_64 ≤ 2013143040)
+    (h_lo2  : -15605760   ≤ c_lo2_64  ∧ c_lo2_64  ≤ 15605760) :
+    (-2147483648 ≤ c_main_64 ∧ c_main_64 ≤ 2147483647) ∧
+    (-2147483648 ≤ c_lo2_64  ∧ c_lo2_64  ≤ 2147483647) ∧
+    (-(2 ^ 38 : Int) < c_main_64 * 128 + c_lo2_64 ∧
+     c_main_64 * 128 + c_lo2_64 < (2 ^ 38 : Int)) ∧
+    (-(2 ^ 48 : Int) < c_main_64 * 128 + c_lo2_64 ∧
+     c_main_64 * 128 + c_lo2_64 < (2 ^ 48 : Int)) := by
+  omega
+
+/-- Theorem 9: Per-column Band-0/Band-1 mutual-exclusion bounds (`col_main`, `col_lo2`). -/
+theorem fp8_per_col_mutual_exclusion_bounds
+    (w_hi w_lo x_hi x_lo x_lo2 : Int)
+    (h_whi : -120 ≤ w_hi ∧ w_hi ≤ 120)
+    (h_wlo : -120 ≤ w_lo ∧ w_lo ≤ 120)
+    (h_ex  : w_hi = 0 ∨ w_lo = 0)
+    (h_xhi : -127 ≤ x_hi ∧ x_hi ≤ 127)
+    (h_xlo : -127 ≤ x_lo ∧ x_lo ≤ 127)
+    (h_xl2 : -127 ≤ x_lo2 ∧ x_lo2 ≤ 127) :
+    let col_main := (((w_hi * x_hi) * 16 + w_lo * x_hi) * 8 + w_hi * x_lo) * 16 + w_lo * x_lo
+    let col_lo2  := w_hi * x_lo2 * 16 + w_lo * x_lo2
+    (-31455360 ≤ col_main ∧ col_main ≤ 31455360) ∧
+    (-243840   ≤ col_lo2  ∧ col_lo2  ≤ 243840) := by
+  rcases h_ex with rfl | rfl
+  · have h1 := int_mul_bounds w_lo x_hi 120 127 h_wlo.1 h_wlo.2 h_xhi.1 h_xhi.2
+    have h2 := int_mul_bounds w_lo x_lo 120 127 h_wlo.1 h_wlo.2 h_xlo.1 h_xlo.2
+    have h3 := int_mul_bounds w_lo x_lo2 120 127 h_wlo.1 h_wlo.2 h_xl2.1 h_xl2.2
+    dsimp only
+    omega
+  · have h1 := int_mul_bounds w_hi x_hi 120 127 h_whi.1 h_whi.2 h_xhi.1 h_xhi.2
+    have h2 := int_mul_bounds w_hi x_lo 120 127 h_whi.1 h_whi.2 h_xlo.1 h_xlo.2
+    have h3 := int_mul_bounds w_hi x_lo2 120 127 h_whi.1 h_whi.2 h_xl2.1 h_xl2.2
+    dsimp only
+    omega
+
+/-- Reference Buffer-1-only FP8 Draft mid-mantissa magnitude (`0` Buffer 2 reads). -/
+def fp8DraftRefMag (nib : Nat) : Nat :=
+  if nib < 14 then
+    let expDelta := nib / 2
+    let mantTopBit := nib % 2
+    (76 + (mantTopBit <<< 5)) >>> expDelta
+  else
+    0
+
+/-- Branchless Buffer-1-only FP8 Draft mid-mantissa magnitude (`<= 108`). -/
+def fp8DraftBranchlessMag (nib : Nat) : Nat :=
+  let mask : Nat := if (Int.ofNat nib - 14) < 0 then 0xFFFFFFFF else 0
+  ((76 + ((nib &&& 1) <<< 5)) >>> (nib >>> 1)) &&& mask
+
+private theorem fp8_draft_fin16 (nib : Fin 16) :
+    fp8DraftBranchlessMag nib.val = fp8DraftRefMag nib.val ∧
+    fp8DraftBranchlessMag nib.val ≤ 108 := by
+  revert nib; decide
+
+/-- Theorem 10: Branchless Buffer-1-only FP8 Draft decoder exactness (`0` Buffer 2 reads). -/
+theorem fp8_buf1_only_draft_branchless_mask_exact (nib : Nat) (h : nib < 16) :
+    fp8DraftBranchlessMag nib = fp8DraftRefMag nib ∧
+    fp8DraftBranchlessMag nib ≤ 108 :=
+  fp8_draft_fin16 ⟨nib, h⟩
+
+private theorem row_mask_bit_fin16 (rowA rowR : Fin 16) :
+    (((1 <<< rowA.val) >>> rowR.val) &&& 1) = (if rowR == rowA then 1 else 0) := by
+  revert rowA rowR; decide
+
+private theorem fold_mask_bit (rows : List (Fin 16)) (rowR : Fin 16) (initMask : Nat) :
+    (((rows.foldl (fun acc x => acc ||| (1 <<< x.val)) initMask) >>> rowR.val) &&& 1) =
+    (((initMask >>> rowR.val) &&& 1) ||| (if rows.contains rowR then 1 else 0)) := by
+  induction rows generalizing initMask with
+  | nil =>
+    simp
+  | cons rowA rest ih =>
+    simp only [List.foldl_cons, List.contains_cons]
+    rw [ih]
+    have h_or : (((initMask ||| (1 <<< rowA.val)) >>> rowR.val) &&& 1) =
+        (((initMask >>> rowR.val) &&& 1) ||| (((1 <<< rowA.val) >>> rowR.val) &&& 1)) := by
+      apply Nat.eq_of_testBit_eq
+      intro i
+      simp only [Nat.testBit_and, Nat.testBit_or, Nat.testBit_shiftRight]
+      cases i with
+      | zero => simp
+      | succ n =>
+        have hlt : 1 < 2 ^ (n + 1) := by
+          have : 1 ≤ 2 ^ n := Nat.one_le_two_pow
+          rw [Nat.pow_succ]; omega
+        have hz : Nat.testBit 1 (n + 1) = false := by
+          simp [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt hlt]
+        simp [hz]
+    rw [h_or, row_mask_bit_fin16 rowA rowR]
+    cases (rowR == rowA) <;> cases (rest.contains rowR) <;> simp [Nat.or_assoc]
+
+/-- Theorem 11: `row_deep_mask16` soundness (skip row iff zero deep entries in that row). -/
+theorem fp8_row_deep_mask16_soundness
+    (rows : List (Fin 16)) (r : Fin 16) :
+    let mask : Nat := rows.foldl (fun acc x => acc ||| (1 <<< x.val)) 0
+    (((mask >>> r.val) &&& 1) == 1) = rows.contains r := by
+  have h := fold_mask_bit rows r 0
+  simp only [Nat.zero_shiftRight, Nat.zero_and, Nat.zero_or] at h
+  dsimp only
+  rw [h]
+  cases rows.contains r <;> rfl
+
+/-- Theorem 12: Exact rational Amdahl self-speculative bandwidth crossover (`908/924` vs `648/924`). -/
+theorem fp8_amdahl_self_spec_bandwidth_crossover :
+    (394 * 924 ≤ 100 * (3 * 908 + 924)) ∧
+    (787 * 924 ≤ 100 * (7 * 908 + 924)) ∧
+    (1573 * 924 ≤ 100 * (15 * 908 + 924)) ∧
+    (311 * 924 > 100 * (3 * 648 + 924)) ∧
+    (591 * 924 > 100 * (7 * 648 + 924)) ∧
+    (1152 * 924 > 100 * (15 * 648 + 924)) := by
+  omega
+
+private theorem offset_binary_list_exact (pairs : List (Int × Int))
+    (hbnd : ∀ p ∈ pairs, (-128 ≤ p.1 ∧ p.1 ≤ 127) ∧ (-128 ≤ p.2 ∧ p.2 ≤ 127)) :
+    (0 ≤ (pairs.map (fun p => (p.1 + 128) * (p.2 + 128))).sum ∧
+     (pairs.map (fun p => (p.1 + 128) * (p.2 + 128))).sum ≤ (pairs.length : Int) * 65025) ∧
+    ((pairs.map (fun p => (p.1 + 128) * (p.2 + 128))).sum -
+      128 * ((pairs.map (fun p => p.1 + 128)).sum + (pairs.map (fun p => p.2 + 128)).sum) +
+      (pairs.length : Int) * 16384 =
+     (pairs.map (fun p => p.1 * p.2)).sum) := by
+  induction pairs with
+  | nil =>
+    simp
+  | cons hd tl ih =>
+    have h_hd := hbnd hd (by simp)
+    have h_tl := ih (fun p hp => hbnd p (by simp [hp]))
+    have h_pb := int_offset_u8_prod_le hd.1 hd.2 h_hd.1.1 h_hd.1.2 h_hd.2.1 h_hd.2.2
+    have h_id := int_offset_u8_identity hd.1 hd.2
+    simp only [List.map_cons, List.sum_cons, List.length_cons, Int.natCast_succ]
+    omega
+
+/-- Theorem 13: Tier C Core-1.3 `blk64` offset-binary `u24` exactness and zero-overflow bound. -/
+theorem fp8_tier_c_offset_binary_blk64_exact
+    (pairs : List (Int × Int))
+    (hlen : pairs.length = 64)
+    (hbnd : ∀ p ∈ pairs, (-128 ≤ p.1 ∧ p.1 ≤ 127) ∧ (-128 ≤ p.2 ∧ p.2 ≤ 127)) :
+    let w_dot := (pairs.map (fun p => p.1 * p.2)).sum
+    let u_dot := (pairs.map (fun p => (p.1 + 128) * (p.2 + 128))).sum
+    let w_sum := (pairs.map (fun p => p.1 + 128)).sum
+    let x_sum := (pairs.map (fun p => p.2 + 128)).sum
+    (0 ≤ u_dot ∧ u_dot ≤ 4161600) ∧
+    (u_dot - 128 * (w_sum + x_sum) + 1048576 = w_dot) := by
+  have h64 := offset_binary_list_exact pairs hbnd
+  rw [hlen] at h64
+  dsimp only
+  omega
+
 end BitLock.NextGenFp8SevenOctaveSpec

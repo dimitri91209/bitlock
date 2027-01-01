@@ -640,7 +640,7 @@ private theorem nat_or_shift_add_sub (a b s : Nat) (ha : a < 2 ^ s) :
   rw [Nat.shiftLeft_eq]
   exact (nat_add_mul_or a b s ha).symm
 
-private theorem nat_xor_128 (u : Nat) (hu : u < 256) :
+theorem nat_xor_128 (u : Nat) (hu : u < 256) :
     (u ^^^ 128) = if u < 128 then u + 128 else u - 128 := by
   apply Nat.eq_of_testBit_eq; intro k
   rw [Nat.testBit_xor]
@@ -1411,5 +1411,247 @@ theorem universal_finite_bf16_subnormal_multiband_3pass_exact :
 theorem universal_finite_bf16_shifted_39band_and_modal_band0_3pass_exact :
     Shifted39BandAndModalBand0Contract :=
   universal_finite_bf16_subnormal_multiband_3pass_exact.2.2.2
+
+/-! ## Part 11: 6-Op Carry-Free `swar_add_s8x4` Exact Bitwise Identity (`Core Rule 13`) -/
+
+/-- Six-operation carry-free 4-byte SWAR addition `((a & 0x7F7F7F7F) + (b & 0x7F7F7F7F)) ^ ((a ^ b) & 0x80808080)`. -/
+def swarAdd6OpNat (a b : Nat) : Nat :=
+  (((a &&& 0x7F7F7F7F) + (b &&& 0x7F7F7F7F)) % 2 ^ 32) ^^^ ((a ^^^ b) &&& 0x80808080)
+
+/-- Pack 4 unsigned bytes into a 32-bit little-endian natural word. -/
+def pack4Bytes (b0 b1 b2 b3 : Nat) : Nat :=
+  b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+private theorem byte_add_7f_80_exact (x y : Nat) (hx : x < 256) (hy : y < 256) :
+    let lo := (x % 128) + (y % 128)
+    let hi := ((x / 128) ^^^ (y / 128)) * 128
+    lo < 256 ∧ (lo ^^^ hi) = (x + y) % 256 := by
+  have hlo : x % 128 + y % 128 < 256 := by omega
+  refine ⟨hlo, ?_⟩
+  rcases (show x / 128 = 0 ∨ x / 128 = 1 by omega) with h0 | h1 <;>
+  rcases (show y / 128 = 0 ∨ y / 128 = 1 by omega) with k0 | k1
+  · rw [h0, k0]; simp only [Nat.xor_self, Nat.zero_mul, Nat.xor_zero]; omega
+  · rw [h0, k1]; simp only [Nat.zero_xor, Nat.one_mul, nat_xor_128 _ hlo]; split <;> omega
+  · rw [h1, k0]; simp only [Nat.xor_zero, Nat.one_mul, nat_xor_128 _ hlo]; split <;> omega
+  · rw [h1, k1]; simp only [Nat.xor_self, Nat.zero_mul, Nat.xor_zero]; omega
+
+private theorem two_dvd_two_pow_swar {n : Nat} (hn : 0 < n) : 2 ∣ 2 ^ n := by
+  cases n with
+  | zero => omega
+  | succ k => exact ⟨2 ^ k, by rw [Nat.pow_succ, Nat.mul_comm]⟩
+
+private theorem testBit_add_mul_two_pow (u v k i : Nat) (hu : u < 2 ^ k) :
+    (u + v * 2 ^ k).testBit i = if i < k then u.testBit i else v.testBit (i - k) := by
+  rw [Nat.testBit, Nat.testBit, Nat.testBit]
+  simp only [Nat.shiftRight_eq_div_pow]
+  by_cases hik : i < k
+  · simp only [hik, ↓reduceIte]
+    have hp : 2 ^ k = 2 ^ i * 2 ^ (k - i) := by rw [← Nat.pow_add]; congr 1; omega
+    have hpos : 0 < 2 ^ i := Nat.two_pow_pos i
+    have hdiv : (u + v * 2 ^ k) / 2 ^ i = u / 2 ^ i + v * 2 ^ (k - i) := by
+      rw [hp, ← Nat.mul_assoc, Nat.mul_comm v (2 ^ i), Nat.mul_assoc]
+      exact Nat.add_mul_div_left u (v * 2 ^ (k - i)) hpos
+    rw [hdiv]
+    rcases two_dvd_two_pow_swar (by omega : 0 < k - i) with ⟨m, hm⟩
+    rw [hm, ← Nat.mul_assoc, Nat.mul_comm v 2, Nat.mul_assoc, Nat.and_comm 1, Nat.and_comm 1]
+    simp only [Nat.and_one_is_mod]
+    have : (u / 2 ^ i + 2 * (v * m)) % 2 = (u / 2 ^ i) % 2 := by omega
+    rw [this]
+  · simp only [hik, ↓reduceIte]
+    have hp : 2 ^ i = 2 ^ k * 2 ^ (i - k) := by rw [← Nat.pow_add]; congr 1; omega
+    have hpos : 0 < 2 ^ k := Nat.two_pow_pos k
+    rw [hp, ← Nat.div_div_eq_div_mul]
+    have hdiv : (u + v * 2 ^ k) / 2 ^ k = v := by
+      rw [Nat.add_mul_div_right _ _ hpos, Nat.div_eq_of_lt hu, Nat.zero_add]
+    rw [hdiv]
+
+private theorem pack4_testBit (x0 x1 x2 x3 i : Nat)
+    (h0 : x0 < 256) (h1 : x1 < 256) (h2 : x2 < 256) (h3 : x3 < 256) :
+    (pack4Bytes x0 x1 x2 x3).testBit i =
+      if i < 8 then x0.testBit i
+      else if i < 16 then x1.testBit (i - 8)
+      else if i < 24 then x2.testBit (i - 16)
+      else if i < 32 then x3.testBit (i - 24)
+      else false := by
+  unfold pack4Bytes
+  have h01 : x0 + x1 * 256 < 2 ^ 16 := by omega
+  have h012 : x0 + x1 * 256 + x2 * 65536 < 2 ^ 24 := by omega
+  have step1 := testBit_add_mul_two_pow (x0 + x1 * 256 + x2 * 65536) x3 24 i h012
+  rw [show (2 ^ 24 : Nat) = 16777216 by decide] at step1
+  rw [step1]
+  by_cases h24 : i < 24
+  · simp only [h24, ↓reduceIte]
+    have step2 := testBit_add_mul_two_pow (x0 + x1 * 256) x2 16 i h01
+    rw [show (2 ^ 16 : Nat) = 65536 by decide] at step2
+    rw [step2]
+    by_cases h16 : i < 16
+    · simp only [h16, ↓reduceIte]
+      have step3 := testBit_add_mul_two_pow x0 x1 8 i (by omega)
+      rw [show (2 ^ 8 : Nat) = 256 by decide] at step3
+      exact step3
+    · simp only [h16, ↓reduceIte]
+      have h8 : ¬(i < 8) := by omega
+      simp [h8]
+  · simp only [h24, ↓reduceIte]
+    have h8 : ¬(i < 8) := by omega
+    have h16 : ¬(i < 16) := by omega
+    simp only [h8, h16, ↓reduceIte]
+    by_cases h32 : i < 32
+    · simp [h32]
+    · simp only [h32, ↓reduceIte]
+      have hle : (2 ^ 8 : Nat) ≤ 2 ^ (i - 24) := Nat.pow_le_pow_right (by decide : 0 < 2) (by omega)
+      exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by omega : x3 < 2 ^ 8) hle)
+
+private theorem mask7f_testBit (k : Nat) (hk : k < 32) :
+    (0x7F7F7F7F : Nat).testBit k = decide (k % 8 < 7) := by
+  have hEq : (0x7F7F7F7F : Nat) = pack4Bytes 127 127 127 127 := by unfold pack4Bytes; omega
+  rw [hEq, pack4_testBit 127 127 127 127 k (by omega) (by omega) (by omega) (by omega)]
+  have h127 : ∀ j : Fin 8, (127 : Nat).testBit j.val = decide (j.val < 7) := by decide
+  by_cases h8 : k < 8
+  · simp only [h8, ↓reduceIte, h127 ⟨k, h8⟩, show k % 8 = k by omega]
+  · by_cases h16 : k < 16
+    · simp only [h8, h16, ↓reduceIte, h127 ⟨k - 8, by omega⟩, show k % 8 = k - 8 by omega]
+    · by_cases h24 : k < 24
+      · simp only [h8, h16, h24, ↓reduceIte, h127 ⟨k - 16, by omega⟩, show k % 8 = k - 16 by omega]
+      · simp only [h8, h16, h24, hk, ↓reduceIte, h127 ⟨k - 24, by omega⟩, show k % 8 = k - 24 by omega]
+
+private theorem mask80_testBit (k : Nat) (hk : k < 32) :
+    (0x80808080 : Nat).testBit k = decide (k % 8 = 7) := by
+  have hEq : (0x80808080 : Nat) = pack4Bytes 128 128 128 128 := by unfold pack4Bytes; omega
+  rw [hEq, pack4_testBit 128 128 128 128 k (by omega) (by omega) (by omega) (by omega)]
+  have h128 : ∀ j : Fin 8, (128 : Nat).testBit j.val = decide (j.val = 7) := by decide
+  by_cases h8 : k < 8
+  · simp only [h8, ↓reduceIte, h128 ⟨k, h8⟩, show k % 8 = k by omega]
+  · by_cases h16 : k < 16
+    · simp only [h8, h16, ↓reduceIte, h128 ⟨k - 8, by omega⟩, show k % 8 = k - 8 by omega]
+    · by_cases h24 : k < 24
+      · simp only [h8, h16, h24, ↓reduceIte, h128 ⟨k - 16, by omega⟩, show k % 8 = k - 16 by omega]
+      · simp only [h8, h16, h24, hk, ↓reduceIte, h128 ⟨k - 24, by omega⟩, show k % 8 = k - 24 by omega]
+
+private theorem pack4_and_7f (x0 x1 x2 x3 : Nat)
+    (hx0 : x0 < 256) (hx1 : x1 < 256) (hx2 : x2 < 256) (hx3 : x3 < 256) :
+    pack4Bytes x0 x1 x2 x3 &&& 0x7F7F7F7F =
+    pack4Bytes (x0 % 128) (x1 % 128) (x2 % 128) (x3 % 128) := by
+  have hMod7 : ∀ (u j : Nat), j < 8 → (u % 128).testBit j = (u.testBit j && decide (j < 7)) := by
+    intro u j hj
+    rw [show (128 : Nat) = 2 ^ 7 by decide, Nat.testBit_mod_two_pow]
+    by_cases h7 : j < 7 <;> simp [h7]
+  apply Nat.eq_of_testBit_eq; intro i
+  rw [Nat.testBit_and, pack4_testBit x0 x1 x2 x3 i hx0 hx1 hx2 hx3,
+      pack4_testBit (x0 % 128) (x1 % 128) (x2 % 128) (x3 % 128) i (by omega) (by omega) (by omega) (by omega)]
+  by_cases h8 : i < 8
+  · simp only [h8, ↓reduceIte]; rw [mask7f_testBit i (by omega), hMod7 x0 i h8, show i % 8 = i by omega]
+  · by_cases h16 : i < 16
+    · simp only [h8, h16, ↓reduceIte]; rw [mask7f_testBit i (by omega), hMod7 x1 (i - 8) (by omega), show i % 8 = i - 8 by omega]
+    · by_cases h24 : i < 24
+      · simp only [h8, h16, h24, ↓reduceIte]; rw [mask7f_testBit i (by omega), hMod7 x2 (i - 16) (by omega), show i % 8 = i - 16 by omega]
+      · by_cases h32 : i < 32
+        · simp only [h8, h16, h24, h32, ↓reduceIte]; rw [mask7f_testBit i (by omega), hMod7 x3 (i - 24) (by omega), show i % 8 = i - 24 by omega]
+        · simp only [h8, h16, h24, h32, ↓reduceIte, Bool.false_and]
+
+private theorem xor_hi_lt_256 (x y : Nat) (hx : x < 256) (hy : y < 256) :
+    ((x / 128) ^^^ (y / 128)) * 128 < 256 := by
+  rcases (show x / 128 = 0 ∨ x / 128 = 1 by omega) with hx0 | hx1 <;>
+  rcases (show y / 128 = 0 ∨ y / 128 = 1 by omega) with hy0 | hy1
+  · rw [hx0, hy0]; decide
+  · rw [hx0, hy1]; decide
+  · rw [hx1, hy0]; decide
+  · rw [hx1, hy1]; decide
+
+private theorem xor_hi_testBit (x y j : Nat) (hx : x < 256) (hy : y < 256) (hj : j < 8) :
+    ((((x / 128) ^^^ (y / 128)) * 128).testBit j) = (xor (x.testBit j) (y.testBit j) && decide (j = 7)) := by
+  by_cases h7 : j = 7
+  · subst h7
+    simp only [decide_true, Bool.and_true]
+    rw [Nat.testBit, Nat.testBit, Nat.testBit]
+    simp only [Nat.shiftRight_eq_div_pow, show (2 ^ 7 : Nat) = 128 by decide, Nat.mul_div_cancel _ (by decide : 0 < 128)]
+    rcases (show x / 128 = 0 ∨ x / 128 = 1 by omega) with hx0 | hx1 <;>
+    rcases (show y / 128 = 0 ∨ y / 128 = 1 by omega) with hy0 | hy1
+    · rw [hx0, hy0]; decide
+    · rw [hx0, hy1]; decide
+    · rw [hx1, hy0]; decide
+    · rw [hx1, hy1]; decide
+  · simp only [decide_eq_false h7, Bool.and_false]
+    rw [Nat.testBit, Nat.shiftRight_eq_div_pow]
+    have hp : 128 = 2 ^ j * 2 ^ (7 - j) := by rw [← Nat.pow_add, show j + (7 - j) = 7 by omega]
+    rw [hp, ← Nat.mul_assoc, Nat.mul_comm _ (2 ^ j), Nat.mul_assoc, Nat.mul_div_cancel_left _ (Nat.two_pow_pos j)]
+    rcases two_dvd_two_pow_swar (by omega : 0 < 7 - j) with ⟨m, hm⟩
+    rw [hm, ← Nat.mul_assoc, Nat.mul_comm _ 2, Nat.mul_assoc, Nat.and_comm 1]
+    simp only [Nat.and_one_is_mod, Nat.mul_mod_right]; rfl
+
+private theorem pack4_xor_80 (a0 a1 a2 a3 b0 b1 b2 b3 : Nat)
+    (ha0 : a0 < 256) (ha1 : a1 < 256) (ha2 : a2 < 256) (ha3 : a3 < 256)
+    (hb0 : b0 < 256) (hb1 : b1 < 256) (hb2 : b2 < 256) (hb3 : b3 < 256) :
+    ((pack4Bytes a0 a1 a2 a3 ^^^ pack4Bytes b0 b1 b2 b3) &&& 0x80808080) =
+    pack4Bytes (((a0 / 128) ^^^ (b0 / 128)) * 128)
+               (((a1 / 128) ^^^ (b1 / 128)) * 128)
+               (((a2 / 128) ^^^ (b2 / 128)) * 128)
+               (((a3 / 128) ^^^ (b3 / 128)) * 128) := by
+  apply Nat.eq_of_testBit_eq; intro i
+  rw [Nat.testBit_and, Nat.testBit_xor,
+      pack4_testBit a0 a1 a2 a3 i ha0 ha1 ha2 ha3,
+      pack4_testBit b0 b1 b2 b3 i hb0 hb1 hb2 hb3,
+      pack4_testBit _ _ _ _ i (xor_hi_lt_256 _ _ ha0 hb0) (xor_hi_lt_256 _ _ ha1 hb1)
+        (xor_hi_lt_256 _ _ ha2 hb2) (xor_hi_lt_256 _ _ ha3 hb3)]
+  by_cases h8 : i < 8
+  · simp only [h8, ↓reduceIte]; rw [mask80_testBit i (by omega), xor_hi_testBit a0 b0 i ha0 hb0 h8, show i % 8 = i by omega]
+  · by_cases h16 : i < 16
+    · simp only [h8, h16, ↓reduceIte]; rw [mask80_testBit i (by omega), xor_hi_testBit a1 b1 (i - 8) ha1 hb1 (by omega), show i % 8 = i - 8 by omega]
+    · by_cases h24 : i < 24
+      · simp only [h8, h16, h24, ↓reduceIte]; rw [mask80_testBit i (by omega), xor_hi_testBit a2 b2 (i - 16) ha2 hb2 (by omega), show i % 8 = i - 16 by omega]
+      · by_cases h32 : i < 32
+        · simp only [h8, h16, h24, h32, ↓reduceIte]; rw [mask80_testBit i (by omega), xor_hi_testBit a3 b3 (i - 24) ha3 hb3 (by omega), show i % 8 = i - 24 by omega]
+        · simp only [h8, h16, h24, h32, ↓reduceIte, Bool.xor_self, Bool.false_and]
+
+private theorem pack4_add_no_carry (r0 r1 r2 r3 s0 s1 s2 s3 : Nat)
+    (hr0 : r0 < 128) (hr1 : r1 < 128) (hr2 : r2 < 128) (hr3 : r3 < 128)
+    (hs0 : s0 < 128) (hs1 : s1 < 128) (hs2 : s2 < 128) (hs3 : s3 < 128) :
+    (pack4Bytes r0 r1 r2 r3 + pack4Bytes s0 s1 s2 s3) % 2 ^ 32 =
+    pack4Bytes (r0 + s0) (r1 + s1) (r2 + s2) (r3 + s3) := by
+  unfold pack4Bytes
+  have hEq : (r0 + r1 * 256 + r2 * 65536 + r3 * 16777216) +
+             (s0 + s1 * 256 + s2 * 65536 + s3 * 16777216) =
+             (r0 + s0) + (r1 + s1) * 256 + (r2 + s2) * 65536 + (r3 + s3) * 16777216 := by omega
+  rw [hEq]
+  exact Nat.mod_eq_of_lt (by omega)
+
+/-- **Theorem 11 (`swar_add_s8x4_6op_exact_bitwise`):**
+    Across all 4 byte lanes `a0..a3, b0..b3 < 256`, the 6-op carry-free SWAR addition
+    `((a & 0x7F7F7F7F) + (b & 0x7F7F7F7F)) ^ ((a ^ b) & 0x80808080)` equals
+    `pack4Bytes ((a0+b0)%256) ((a1+b1)%256) ((a2+b2)%256) ((a3+b3)%256)` identically. -/
+theorem swar_add_s8x4_6op_exact_bitwise
+    (a0 a1 a2 a3 b0 b1 b2 b3 : Nat)
+    (ha0 : a0 < 256) (ha1 : a1 < 256) (ha2 : a2 < 256) (ha3 : a3 < 256)
+    (hb0 : b0 < 256) (hb1 : b1 < 256) (hb2 : b2 < 256) (hb3 : b3 < 256) :
+    swarAdd6OpNat (pack4Bytes a0 a1 a2 a3) (pack4Bytes b0 b1 b2 b3) =
+    pack4Bytes ((a0 + b0) % 256) ((a1 + b1) % 256) ((a2 + b2) % 256) ((a3 + b3) % 256) := by
+  have hB0 := byte_add_7f_80_exact a0 b0 ha0 hb0
+  have hB1 := byte_add_7f_80_exact a1 b1 ha1 hb1
+  have hB2 := byte_add_7f_80_exact a2 b2 ha2 hb2
+  have hB3 := byte_add_7f_80_exact a3 b3 ha3 hb3
+  unfold swarAdd6OpNat
+  rw [pack4_and_7f a0 a1 a2 a3 ha0 ha1 ha2 ha3,
+      pack4_and_7f b0 b1 b2 b3 hb0 hb1 hb2 hb3,
+      pack4_xor_80 a0 a1 a2 a3 b0 b1 b2 b3 ha0 ha1 ha2 ha3 hb0 hb1 hb2 hb3,
+      pack4_add_no_carry (a0 % 128) (a1 % 128) (a2 % 128) (a3 % 128)
+        (b0 % 128) (b1 % 128) (b2 % 128) (b3 % 128)
+        (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide))
+        (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide))]
+  apply Nat.eq_of_testBit_eq; intro i
+  rw [Nat.testBit_xor,
+      pack4_testBit _ _ _ _ i hB0.1 hB1.1 hB2.1 hB3.1,
+      pack4_testBit _ _ _ _ i (xor_hi_lt_256 _ _ ha0 hb0) (xor_hi_lt_256 _ _ ha1 hb1)
+        (xor_hi_lt_256 _ _ ha2 hb2) (xor_hi_lt_256 _ _ ha3 hb3),
+      pack4_testBit _ _ _ _ i (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide))
+        (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide))]
+  by_cases h8 : i < 8
+  · simp only [h8, ↓reduceIte, ← Nat.testBit_xor, hB0.2]
+  · by_cases h16 : i < 16
+    · simp only [h8, h16, ↓reduceIte, ← Nat.testBit_xor, hB1.2]
+    · by_cases h24 : i < 24
+      · simp only [h8, h16, h24, ↓reduceIte, ← Nat.testBit_xor, hB2.2]
+      · by_cases h32 : i < 32
+        · simp only [h8, h16, h24, h32, ↓reduceIte, ← Nat.testBit_xor, hB3.2]
+        · simp only [h8, h16, h24, h32, ↓reduceIte, Bool.xor_self]
 
 end BitLock.NextGenSubtractiveRadix128

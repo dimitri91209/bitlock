@@ -169,6 +169,7 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 -/
 
 import BitLock.Rdna4RuntimeAndSubformats
+import BitLock.NextGenSubtractiveRadix128
 
 namespace BitLock.VulkanPortableRuntime
 
@@ -6304,6 +6305,98 @@ theorem vulkan_spec_const_dynamic_sizing_and_soa_exact :
    xSliceSoA_bijection_exact,
    bf16_two_half_limb_assembly_exact⟩
 
+/-! ## Part 15: Universal Core-1.3 SWAR `sdot2` Counterexample & Offset-Binary `u24` MAD `sdot4` -/
+
+/-- Sign-extend the low 8 bits of a natural byte into `[-128, 127]`. -/
+def signExtendByteU8 (byteVal : Nat) : Int :=
+  let masked := byteVal % 256
+  if masked < 128 then (masked : Int) else (masked : Int) - 256
+
+private theorem prod_abs_le_16256 (lhs rhs : Int)
+    (hLhs : -127 ≤ lhs ∧ lhs ≤ 127) (hRhs : -128 ≤ rhs ∧ rhs ≤ 127) :
+    -16256 ≤ lhs * rhs ∧ lhs * rhs ≤ 16256 := by
+  have h1 : lhs.natAbs ≤ 127 := by omega
+  have h2 : rhs.natAbs ≤ 128 := by omega
+  have hm : (lhs * rhs).natAbs ≤ 127 * 128 := by
+    rw [Int.natAbs_mul]; exact Nat.mul_le_mul h1 h2
+  rcases Int.natAbs_eq (lhs * rhs) with hp | hn <;> omega
+
+/-- Exactness of Core-1.3 2-mul SWAR `sdot2` for `|a| <= 127`, plus the `(-128)^4` overflow
+    counterexample proving why offset-binary `u24` MAD is required for full `[-128, 127]` `SINT8`. -/
+theorem core13_two_mul_swar_sdot2_exact_and_int8_counterexample :
+    (∀ a0 a1 b0 b1 : Int,
+      -127 ≤ a0 → a0 ≤ 127 →
+      -127 ≤ a1 → a1 ≤ 127 →
+      -128 ≤ b0 → b0 ≤ 127 →
+      -128 ≤ b1 → b1 ≤ 127 →
+      let exactP := a0 * b1 + 65536 * (a0 * b0 + a1 * b1);
+      -(2 ^ 31 : Int) ≤ exactP ∧ exactP < (2 ^ 31 : Int) ∧
+      -(2 ^ 31 : Int) ≤ exactP + 32768 ∧ exactP + 32768 < (2 ^ 31 : Int) ∧
+      (exactP + 32768) / 65536 = a0 * b0 + a1 * b1 ∧
+      ((a0 + 65536 * a1) * (b1 + 65536 * b0) - exactP) % (2 ^ 32 : Int) = 0) ∧
+    (let pOverflow : Int := (-128) * (-128) + 65536 * ((-128) * (-128) + (-128) * (-128));
+     pOverflow = 2147500032 ∧ ¬(pOverflow < (2 ^ 31 : Int))) := by
+  constructor
+  · intro a0 a1 b0 b1 ha0l ha0h ha1l ha1h hb0l hb0h hb1l hb1h
+    have hc := prod_abs_le_16256 a0 b1 ⟨ha0l, ha0h⟩ ⟨hb1l, hb1h⟩
+    have hd0 := prod_abs_le_16256 a0 b0 ⟨ha0l, ha0h⟩ ⟨hb0l, hb0h⟩
+    have hd1 := prod_abs_le_16256 a1 b1 ⟨ha1l, ha1h⟩ ⟨hb1l, hb1h⟩
+    have hDiff : (a0 + 65536 * a1) * (b1 + 65536 * b0) - (a0 * b1 + 65536 * (a0 * b0 + a1 * b1)) =
+        (2 ^ 32 : Int) * (a1 * b0) := by
+      grind
+    refine ⟨by omega, by omega, by omega, by omega, ?_, ?_⟩
+    · have hDiv : (a0 * b1 + 65536 * (a0 * b0 + a1 * b1) + 32768) =
+          (a0 * b0 + a1 * b1) * 65536 + (a0 * b1 + 32768) := by omega
+      rw [hDiv, Int.mul_add_ediv_right _ _ (by decide : (65536 : Int) ≠ 0)]
+      have hZero : (a0 * b1 + 32768) / 65536 = 0 := by omega
+      omega
+    · rw [hDiff]; exact Int.mul_emod_right (2 ^ 32) (a1 * b0)
+  · omega
+
+private theorem xor128_byte_props (byteVal : Nat) (hByte : byteVal < 256) :
+    byteVal ^^^ 128 < 256 ∧
+    ((byteVal ^^^ 128 : Nat) : Int) = signExtendByteU8 byteVal + 128 := by
+  rw [BitLock.NextGenSubtractiveRadix128.nat_xor_128 byteVal hByte]
+  unfold signExtendByteU8
+  rw [Nat.mod_eq_of_lt hByte]
+  dsimp only
+  split <;> omega
+
+/-- Universal Tier-C Core-1.3 offset-binary `u24` MAD signed 4×8-bit dot product exactness
+    across all `2^64` packed `SINT8x4` pairs (including `-128`). -/
+theorem core13_u24_bias_fold_sdot4_exact
+    (a0 a1 a2 a3 b0 b1 b2 b3 : Nat)
+    (ha0 : a0 < 256) (ha1 : a1 < 256) (ha2 : a2 < 256) (ha3 : a3 < 256)
+    (hb0 : b0 < 256) (hb1 : b1 < 256) (hb2 : b2 < 256) (hb3 : b3 < 256) :
+    let u0 := a0 ^^^ 128; let u1 := a1 ^^^ 128; let u2 := a2 ^^^ 128; let u3 := a3 ^^^ 128
+    let v0 := b0 ^^^ 128; let v1 := b1 ^^^ 128; let v2 := b2 ^^^ 128; let v3 := b3 ^^^ 128
+    let dotU : Nat := u0 * v0 + u1 * v1 + u2 * v2 + u3 * v3
+    let sumUV : Nat := u0 + u1 + u2 + u3 + v0 + v1 + v2 + v3
+    u0 < 256 ∧ u1 < 256 ∧ u2 < 256 ∧ u3 < 256 ∧
+    v0 < 256 ∧ v1 < 256 ∧ v2 < 256 ∧ v3 < 256 ∧
+    dotU ≤ 260100 ∧
+    (dotU : Int) - (sumUV : Int) * 128 + 65536 =
+      signExtendByteU8 a0 * signExtendByteU8 b0 +
+      signExtendByteU8 a1 * signExtendByteU8 b1 +
+      signExtendByteU8 a2 * signExtendByteU8 b2 +
+      signExtendByteU8 a3 * signExtendByteU8 b3 := by
+  have hu0 := xor128_byte_props a0 ha0
+  have hu1 := xor128_byte_props a1 ha1
+  have hu2 := xor128_byte_props a2 ha2
+  have hu3 := xor128_byte_props a3 ha3
+  have hv0 := xor128_byte_props b0 hb0
+  have hv1 := xor128_byte_props b1 hb1
+  have hv2 := xor128_byte_props b2 hb2
+  have hv3 := xor128_byte_props b3 hb3
+  have hp0 : (a0 ^^^ 128) * (b0 ^^^ 128) ≤ 255 * 255 := Nat.mul_le_mul (by omega) (by omega)
+  have hp1 : (a1 ^^^ 128) * (b1 ^^^ 128) ≤ 255 * 255 := Nat.mul_le_mul (by omega) (by omega)
+  have hp2 : (a2 ^^^ 128) * (b2 ^^^ 128) ≤ 255 * 255 := Nat.mul_le_mul (by omega) (by omega)
+  have hp3 : (a3 ^^^ 128) * (b3 ^^^ 128) ≤ 255 * 255 := Nat.mul_le_mul (by omega) (by omega)
+  refine ⟨hu0.1, hu1.1, hu2.1, hu3.1, hv0.1, hv1.1, hv2.1, hv3.1, by omega, ?_⟩
+  push_cast
+  rw [hu0.2, hu1.2, hu2.2, hu3.2, hv0.2, hv1.2, hv2.2, hv3.2]
+  grind
+
 end BitLock.VulkanPortableRuntime
 
 namespace BitLock
@@ -6324,6 +6417,8 @@ export VulkanPortableRuntime (
   vulkan_gddr6_multislice_vs_packed_float_roofline_law
   vulkan_perm_k_dense_int4_unscaled_gidx_bounded_span_and_scale_exact
   vulkan_spec_const_dynamic_sizing_and_soa_exact
+  core13_two_mul_swar_sdot2_exact_and_int8_counterexample
+  core13_u24_bias_fold_sdot4_exact
   vulkan_subgroup_divides_workgroup
   twoLevelFinSum_eq_flat
   stickyTreeOfFin_spec

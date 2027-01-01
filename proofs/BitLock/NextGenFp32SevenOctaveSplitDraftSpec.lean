@@ -257,4 +257,229 @@ theorem fp32_seven_diagonal_product_and_u128_headroom_exact
   refine ⟨?_, by decide, by decide⟩
   grind
 
+/-! ## Part 5: 70%+ Bandwidth Unified 5-Limb Band-0/1 Split, 9-Diagonal `s96`, Branchless Draft & Karatsuba Refutation -/
+
+/-- Pure 32-bit `fp32_split_s37_to_5_sint8_limbs`:
+    `isBand0 = true` encodes `w_s30 * 128`, `isBand0 = false` encodes `w_s30`,
+    reusing canonical `splitS30ToFourSint8Limbs`. -/
+def splitS37ToFiveSint8Limbs (w : Int) (isBand0 : Bool) : Int × Int × Int × Int × Int :=
+  if isBand0 then
+    let isOdd : Int := w % 2
+    let limb0 : Int := -128 * isOdd
+    let rem1  : Int := (w + isOdd) / 2
+    let (limb1, limb2, limb3, limb4) := splitS30ToFourSint8Limbs rem1
+    (limb0, limb1, limb2, limb3, limb4)
+  else
+    let (limb0, limb1, limb2, limb3) := splitS30ToFourSint8Limbs w
+    (limb0, limb1, limb2, limb3, 0)
+
+private theorem splitS30ToFourSint8Limbs_inclusive (w : Int)
+    (hLo : -(2 ^ 30 : Int) ≤ w) (hHi : w ≤ (2 ^ 30 : Int)) :
+    let limbs := splitS30ToFourSint8Limbs w
+    (-128 ≤ limbs.1 ∧ limbs.1 ≤ 127) ∧
+    (-128 ≤ limbs.2.1 ∧ limbs.2.1 ≤ 127) ∧
+    (-128 ≤ limbs.2.2.1 ∧ limbs.2.2.1 ≤ 127) ∧
+    (-64 ≤ limbs.2.2.2 ∧ limbs.2.2.2 ≤ 64) ∧
+    limbs.2.2.2 * 2 ^ 24 + limbs.2.2.1 * 2 ^ 16 + limbs.2.1 * 2 ^ 8 + limbs.1 = w := by
+  unfold splitS30ToFourSint8Limbs
+  dsimp only
+  have h0 := signExtLowByte_props w
+  have h1 := signExtLowByte_props ((w - signExtLowByte w) / 256)
+  have h2 := signExtLowByte_props (((w - signExtLowByte w) / 256 - signExtLowByte ((w - signExtLowByte w) / 256)) / 256)
+  refine ⟨⟨h0.1, h0.2.1⟩, ⟨h1.1, h1.2.1⟩, ⟨h2.1, h2.2.1⟩, ?_, ?_⟩
+  · omega
+  · omega
+
+/-- Theorem 5: Pure 32-bit unified 14-octave 5-limb signed-balanced Radix-256 decomposition exactness. -/
+theorem fp32_unified_14oct_5limb_pure32_exact (w : Int) (isBand0 : Bool)
+    (hLo : -(2 ^ 30 : Int) ≤ w) (hHi : w < (2 ^ 30 : Int)) :
+    let res := splitS37ToFiveSint8Limbs w isBand0
+    (-128 ≤ res.1 ∧ res.1 ≤ 127) ∧
+    (-128 ≤ res.2.1 ∧ res.2.1 ≤ 127) ∧
+    (-128 ≤ res.2.2.1 ∧ res.2.2.1 ≤ 127) ∧
+    (-128 ≤ res.2.2.2.1 ∧ res.2.2.2.1 ≤ 127) ∧
+    (-32 ≤ res.2.2.2.2 ∧ res.2.2.2.2 ≤ 32) ∧
+    res.2.2.2.2 * 2 ^ 32 + res.2.2.2.1 * 2 ^ 24 + res.2.2.1 * 2 ^ 16 + res.2.1 * 2 ^ 8 + res.1 =
+      if isBand0 then w * 128 else w := by
+  cases isBand0
+  · unfold splitS37ToFiveSint8Limbs
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    have hs := splitS30ToFourSint8Limbs_inclusive w hLo (by omega)
+    rcases hsp : splitS30ToFourSint8Limbs w with ⟨w0, w1, w2, w3⟩
+    rw [hsp] at hs
+    dsimp only at hs ⊢
+    omega
+  · unfold splitS37ToFiveSint8Limbs
+    simp only [↓reduceIte]
+    have hMod0 : 0 ≤ w % 2 := Int.emod_nonneg w (by decide)
+    have hMod1 : w % 2 < 2 := Int.emod_lt_of_pos w (by decide)
+    have hs := splitS30ToFourSint8Limbs_inclusive ((w + w % 2) / 2) (by omega) (by omega)
+    rcases hsp : splitS30ToFourSint8Limbs ((w + w % 2) / 2) with ⟨w1, w2, w3, w4⟩
+    rw [hsp] at hs
+    dsimp only at hs ⊢
+    omega
+
+/-- Theorem 6: Exact 9-diagonal 5×5 convolution identity, `G = 2` `i32` safety, `s96` & `StickySuperAccI128` headroom. -/
+theorem fp32_5x5_nine_diagonal_convolution_and_s96_headroom_exact
+    (w0 w1 w2 w3 w4 a0 a1 a2 a3 a4 : Int) :
+    let d0 := w0 * a0
+    let d1 := w0 * a1 + w1 * a0
+    let d2 := w0 * a2 + w1 * a1 + w2 * a0
+    let d3 := w0 * a3 + w1 * a2 + w2 * a1 + w3 * a0
+    let d4 := w0 * a4 + w1 * a3 + w2 * a2 + w3 * a1 + w4 * a0
+    let d5 := w1 * a4 + w2 * a3 + w3 * a2 + w4 * a1
+    let d6 := w2 * a4 + w3 * a3 + w4 * a2
+    let d7 := w3 * a4 + w4 * a3
+    let d8 := w4 * a4
+    (w4 * 2 ^ 32 + w3 * 2 ^ 24 + w2 * 2 ^ 16 + w1 * 2 ^ 8 + w0) *
+      (a4 * 2 ^ 32 + a3 * 2 ^ 24 + a2 * 2 ^ 16 + a1 * 2 ^ 8 + a0) =
+      d8 * 2 ^ 64 + d7 * 2 ^ 56 + d6 * 2 ^ 48 + d5 * 2 ^ 40 + d4 * 2 ^ 32 +
+      d3 * 2 ^ 24 + d2 * 2 ^ 16 + d1 * 2 ^ 8 + d0 ∧
+    (128 * (128 * 32 + 128 * 128 + 128 * 128 + 128 * 128 + 32 * 128) < 2 ^ 31) ∧
+    (128 * (2 ^ 37 : Nat) * (2 ^ 37 : Nat) < 2 ^ 95) ∧
+    (128 * (2 ^ 37 : Nat) * (2 ^ 37 : Nat) < 2 ^ 126) := by
+  refine ⟨?_, by decide, by decide, by decide⟩
+  grind
+
+/-- Theorem 7: Combined unified Band-0/1 5-limb split, 9-diagonal convolution, and `s96` bounds. -/
+theorem fp32_five_limb_unified_band01_and_s96_9diag_exact :
+    (∀ (w : Int) (isBand0 : Bool), -(2 ^ 30 : Int) ≤ w → w < (2 ^ 30 : Int) →
+      let (w0, w1, w2, w3, w4) := splitS37ToFiveSint8Limbs w isBand0
+      (-128 ≤ w0 ∧ w0 ≤ 127) ∧ (-128 ≤ w1 ∧ w1 ≤ 127) ∧
+      (-128 ≤ w2 ∧ w2 ≤ 127) ∧ (-128 ≤ w3 ∧ w3 ≤ 127) ∧ (-32 ≤ w4 ∧ w4 ≤ 32) ∧
+      w4 * 2 ^ 32 + w3 * 2 ^ 24 + w2 * 2 ^ 16 + w1 * 2 ^ 8 + w0 = (if isBand0 then w * 128 else w)) ∧
+    (∀ w0 w1 w2 w3 w4 a0 a1 a2 a3 a4 : Int,
+      let d0 := w0 * a0
+      let d1 := w0 * a1 + w1 * a0
+      let d2 := w0 * a2 + w1 * a1 + w2 * a0
+      let d3 := w0 * a3 + w1 * a2 + w2 * a1 + w3 * a0
+      let d4 := w0 * a4 + w1 * a3 + w2 * a2 + w3 * a1 + w4 * a0
+      let d5 := w1 * a4 + w2 * a3 + w3 * a2 + w4 * a1
+      let d6 := w2 * a4 + w3 * a3 + w4 * a2
+      let d7 := w3 * a4 + w4 * a3
+      let d8 := w4 * a4
+      (w4 * 2 ^ 32 + w3 * 2 ^ 24 + w2 * 2 ^ 16 + w1 * 2 ^ 8 + w0) *
+      (a4 * 2 ^ 32 + a3 * 2 ^ 24 + a2 * 2 ^ 16 + a1 * 2 ^ 8 + a0) =
+      d8 * 2 ^ 64 + d7 * 2 ^ 56 + d6 * 2 ^ 48 + d5 * 2 ^ 40 +
+      d4 * 2 ^ 32 + d3 * 2 ^ 24 + d2 * 2 ^ 16 + d1 * 2 ^ 8 + d0) ∧
+    (5 * 32 * 128 * 128 < 2 ^ 31 ∧
+     (2 ^ 7 : Nat) * 2 ^ 37 * 2 ^ 37 < 2 ^ 95) := by
+  refine ⟨?_, ?_, by omega, ?_⟩
+  · intro w isBand0 hLo hHi
+    exact fp32_unified_14oct_5limb_pure32_exact w isBand0 hLo hHi
+  · intro w0 w1 w2 w3 w4 a0 a1 a2 a3 a4
+    exact (fp32_5x5_nine_diagonal_convolution_and_s96_headroom_exact w0 w1 w2 w3 w4 a0 a1 a2 a3 a4).1
+  · rw [← Nat.pow_add, ← Nat.pow_add]
+    exact Nat.pow_lt_pow_right (by decide) (by decide)
+
+/-- Theorem 8: Counterexamples refuting additive/subtractive `SINT8` Karatsuba on 4-limb Radix-256 `FP32`
+    weights, plus `7`-diagonal `i32` (`K_chunk <= 128`) and `StickySuperAccI128` (`< 2^126`) bounds. -/
+theorem fp32_radix256_karatsuba_sint8_refutation_and_7diag_bounds :
+    (let wPos : Int := 63 * 2 ^ 24 + 127 * 2 ^ 16;
+     let (_, _, w2, w3) := splitS30ToFourSint8Limbs wPos;
+     -(2 ^ 30 : Int) ≤ wPos ∧ wPos < (2 ^ 30 : Int) ∧ w3 + w2 = 190 ∧ ¬(w3 + w2 ≤ 127)) ∧
+    (let wNeg : Int := -64 * 2 ^ 24 + 127 * 2 ^ 16;
+     let (_, _, w2, w3) := splitS30ToFourSint8Limbs wNeg;
+     -(2 ^ 30 : Int) ≤ wNeg ∧ wNeg < (2 ^ 30 : Int) ∧ w3 - w2 = -191 ∧ ¬(-128 ≤ w3 - w2)) ∧
+    (4 * 128 * 128 * 128 < 2 ^ 31 ∧
+     (2 ^ 7 : Nat) * 2 ^ 30 * 2 ^ 30 < 2 ^ 126) := by
+  refine ⟨?_, ?_, by omega, ?_⟩
+  · decide
+  · decide
+  · rw [← Nat.pow_add, ← Nat.pow_add]
+    exact Nat.pow_lt_pow_right (by decide) (by decide)
+
+/-- Reference branched `fp32_draft_byte_to_sint8` decode. -/
+def fp32DraftByteRef (draftByte : Nat) : Int :=
+  let delta3 := (draftByte / 16) % 8
+  if delta3 ≥ 7 then 0
+  else
+    let sig5Mid := ((16 + (draftByte % 16)) * 2) + 1
+    let mag := if delta3 = 0 then sig5Mid * 2 else sig5Mid / (2 ^ (delta3 - 1))
+    if draftByte ≥ 128 then -(mag : Int) else (mag : Int)
+
+/-- Branchless single-shift `fp32_draft_byte_to_sint8` (`sig6 = 66 | ((db & 15) << 2); mag = sig6 >> d3`). -/
+def fp32DraftByteBranchless (draftByte : Nat) : Int :=
+  let delta3 := (draftByte / 16) % 8
+  let sig6 := 66 + (draftByte % 16) * 4
+  let mag := if delta3 < 7 then sig6 / (2 ^ delta3) else 0
+  if draftByte ≥ 128 then -(mag : Int) else (mag : Int)
+
+/-- Reference 4-lane Band-0 keep-mask expansion. -/
+def fp32Band0KeepMaskRef (sel4 : Nat) : Nat :=
+  (if sel4 % 2 = 0 then 0x000000FF else 0) +
+  (if (sel4 / 2) % 2 = 0 then 0x0000FF00 else 0) +
+  (if (sel4 / 4) % 2 = 0 then 0x00FF0000 else 0) +
+  (if (sel4 / 8) % 2 = 0 then 0xFF000000 else 0)
+
+/-- Zero-multiply `(e << 8) - e` Band-0 keep-mask expansion. -/
+def fp32Band0KeepMaskZeroMul (sel4 : Nat) : Nat :=
+  let keepBits := 15 - (sel4 % 16)
+  let scattered :=
+    (keepBits % 2) + ((keepBits / 2) % 2) * 256 +
+    ((keepBits / 4) % 2) * 65536 + ((keepBits / 8) % 2) * 16777216
+  scattered * 256 - scattered
+
+private theorem div_pow2_shift (mant shift : Nat) (hShift : shift ≠ 0) :
+    (mant * 2) / (2 ^ shift) = mant / (2 ^ (shift - 1)) := by
+  cases shift with
+  | zero => exact absurd rfl hShift
+  | succ k =>
+    simp only [Nat.add_sub_cancel, Nat.pow_succ]
+    rw [Nat.mul_comm mant 2, Nat.mul_comm (2 ^ k) 2]
+    exact Nat.mul_div_mul_left mant (2 ^ k) (by decide : 0 < 2)
+
+/-- Theorem 9: Single-shift branchless `sig6 >> d3` matches `fp32DraftByteRef` across all `256` bytes. -/
+theorem fp32_branchless_draft_byte_sig6_exact (db : Nat) (_hdb : db < 256) :
+    fp32DraftByteBranchless db = fp32DraftByteRef db := by
+  unfold fp32DraftByteBranchless fp32DraftByteRef
+  dsimp only
+  have hd3 : (db / 16) % 8 < 8 := Nat.mod_lt _ (by decide)
+  by_cases h7 : (db / 16) % 8 = 7
+  · simp [h7]
+  · have hlt : (db / 16) % 8 < 7 := by omega
+    have hnotge : ¬((db / 16) % 8 ≥ 7) := by omega
+    simp only [hlt, hnotge, ↓reduceIte]
+    have hsig : 66 + db % 16 * 4 = ((16 + db % 16) * 2 + 1) * 2 := by omega
+    rw [hsig]
+    by_cases hz : (db / 16) % 8 = 0
+    · simp [hz]
+    · simp only [hz, ↓reduceIte]
+      rw [div_pow2_shift _ _ hz]
+
+/-- Theorem 10: Universal equality of branchless `fp32_draft_byte_to_sint8` and 0-multiply `(e << 8) - e` keep-mask. -/
+theorem fp32_branchless_draft_and_0mul_keep_mask_exact :
+    (∀ db : Nat, db < 256 → fp32DraftByteBranchless db = fp32DraftByteRef db) ∧
+    (∀ sel4 : Fin 16, fp32Band0KeepMaskZeroMul sel4.val = fp32Band0KeepMaskRef sel4.val) :=
+  ⟨fp32_branchless_draft_byte_sig6_exact, by decide⟩
+
+/-- Theorem 11: Offset-binary `+128` `u24` MAD Draft dot identity and `64`-element `u32` non-overflow. -/
+theorem fp32_offset_binary_u24_draft_dot_exact
+    (w x : Int) (hw : -128 ≤ w ∧ w ≤ 127) (hx : -128 ≤ x ∧ x ≤ 127) :
+    let uw := w + 128
+    let ux := x + 128
+    (0 ≤ uw ∧ uw ≤ 255) ∧ (0 ≤ ux ∧ ux ≤ 255) ∧
+    uw * ux - 128 * (uw + ux) + 16384 = w * x ∧
+    (64 * 255 * 255 < 2 ^ 32) := by
+  refine ⟨by omega, by omega, ?_, by decide⟩
+  grind
+
+/-- Theorem 12: Exact signed 96-bit two's-complement 3-word decomposition for `s96_add_shifted_byte`
+    across all signed `32`-bit values `v` and all diagonals `diag ∈ 0..8`. -/
+theorem fp32_s96_add_shifted_byte_int_exact (v : Int) (diag : Nat)
+    (hvLo : -(2 ^ 31 : Int) ≤ v) (hvHi : v < (2 ^ 31 : Int)) (hd : diag ≤ 8) :
+    let bitSh : Nat := (diag % 4) * 8
+    let sgnW  : Int := (if v < 0 then (2 ^ 32 : Int) - 1 else 0)
+    let loW   : Int := (v * (2 ^ bitSh : Int)) % (2 ^ 32 : Int)
+    let hiW   : Int := if bitSh = 0 then sgnW else (v / (2 ^ (32 - bitSh) : Int)) % (2 ^ 32 : Int)
+    let w0    : Int := if diag < 4 then loW else 0
+    let w1    : Int := if diag < 4 then hiW else if diag < 8 then loW else 0
+    let w2    : Int := if diag < 4 then sgnW else if diag < 8 then hiW else loW
+    (w0 + w1 * (2 ^ 32 : Int) + w2 * (2 ^ 64 : Int)) % (2 ^ 96 : Int) =
+      (v * (2 ^ (8 * diag) : Int)) % (2 ^ 96 : Int) := by
+  have hd_cases : diag = 0 ∨ diag = 1 ∨ diag = 2 ∨ diag = 3 ∨ diag = 4 ∨ diag = 5 ∨ diag = 6 ∨ diag = 7 ∨ diag = 8 := by omega
+  rcases hd_cases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    (simp only [Nat.reduceMod, Nat.reduceMul, Nat.reduceSub, Nat.reduceLT, Nat.reduceEqDiff,
+                Int.reducePow, ↓reduceIte]; (try split) <;> omega)
+
 end BitLock.NextGenFp32SevenOctaveSplitDraftSpec

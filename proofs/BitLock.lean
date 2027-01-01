@@ -6,10 +6,10 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
   BitLock
   ==================
   Root module for the Lean 4.35.0 (`Init`-only, zero external dependencies)
-  formal verification suite accompanying BitLock (`846` unique `#print axioms`
-  audited theorems across `37` directly imported proof modules, plus `4` `Rdna4*`
+  formal verification suite accompanying BitLock (`950` unique `#print axioms`
+  audited theorems across `39` directly imported proof modules, plus `4` `Rdna4*`
   submodules imported transitively by `Rdna4RuntimeAndSubformats` and `AxiomAudit`,
-  totaling `42` `.lean` files in `proofs/BitLock/`).
+  totaling `44` `.lean` files in `proofs/BitLock/`).
 
   Used by:
     - `lake build` default library target `BitLock`
@@ -53,6 +53,8 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
     - `BitLock.UniversalStochasticSamplingSpec`
     - `BitLock.Qwen4VisionPosEmbedQ30`
     - `BitLock.NextGenExactKulischFallback`
+    - `BitLock.PrefillMathProofs`
+    - `BitLock.DecodeFusionProofs`
     - `BitLock.AxiomAudit`
 -/
 
@@ -93,4 +95,6 @@ import BitLock.Qwen4Nvfp4KvAndYarnSpec
 import BitLock.UniversalStochasticSamplingSpec
 import BitLock.Qwen4VisionPosEmbedQ30
 import BitLock.NextGenExactKulischFallback
+import BitLock.PrefillMathProofs
+import BitLock.DecodeFusionProofs
 import BitLock.AxiomAudit

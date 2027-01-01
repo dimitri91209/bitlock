@@ -671,4 +671,208 @@ theorem gptq_fp16_verify_8oct_fold_exact_and_i32_no_overflow
     exact Nat.le_trans (Nat.mul_le_mul hAll hScale) (by decide)
   exact ⟨by omega, h01, h23, hAll, by omega, hScaled, by omega⟩
 
+/-! ## Part 9: 70%+ Bandwidth Bit-Parallel SWAR Escape, `u24` MAD, In-Reg Fold & Split-K Cap -/
+
+/-- Theorem 14: Bit-parallel SWAR escape predicate exactness for a single 3-bit code
+    (`~(b0 ^ b1) & ~(b0 ^ msb) == 1 <-> q3 == 0 || q3 == 7`). -/
+theorem gptq_swar_esc_single_bit_exact (b0 b1 msb : Bool) :
+    ((!(xor b0 b1)) && (!(xor b0 msb))) =
+      ((!b0 && !b1 && !msb) || (b0 && b1 && msb)) := by
+  cases b0 <;> cases b1 <;> cases msb <;> rfl
+
+/-- Theorem 15: Exact 4-bit-to-8-bit even-position bit spread in `gptq_compute_lane32_escape_mask_all32`. -/
+theorem gptq_swar_msb_nibble_spread_exact :
+    ∀ (m : BitVec 4),
+      let m8 : BitVec 8 := m.zeroExtend 8
+      let s1 : BitVec 8 := (m8 ||| (m8 <<< 2)) &&& 0x33#8
+      let s2 : BitVec 8 := (s1 ||| (s1 <<< 1)) &&& 0x55#8
+      (s2.getLsbD 0 = m.getLsbD 0) ∧ (s2.getLsbD 1 = false) ∧
+      (s2.getLsbD 2 = m.getLsbD 1) ∧ (s2.getLsbD 3 = false) ∧
+      (s2.getLsbD 4 = m.getLsbD 2) ∧ (s2.getLsbD 5 = false) ∧
+      (s2.getLsbD 6 = m.getLsbD 3) ∧ (s2.getLsbD 7 = false) := by
+  decide
+
+/-- Theorem 16: Exact byte-level 4-weight SWAR escape mask equivalence. -/
+theorem gptq_swar_esc_byte_quad_exact :
+    ∀ (w : BitVec 8) (m : BitVec 4),
+      let m8 : BitVec 8 := m.zeroExtend 8
+      let s1 : BitVec 8 := (m8 ||| (m8 <<< 2)) &&& 0x33#8
+      let s2 : BitVec 8 := (s1 ||| (s1 <<< 1)) &&& 0x55#8
+      let esc : BitVec 8 := (~~~(w ^^^ (w >>> 1))) &&& (~~~(w ^^^ s2)) &&& 0x55#8
+      (esc.getLsbD 0 = ((w.getLsbD 0 == w.getLsbD 1) && (w.getLsbD 0 == m.getLsbD 0))) ∧
+      (esc.getLsbD 2 = ((w.getLsbD 2 == w.getLsbD 3) && (w.getLsbD 2 == m.getLsbD 1))) ∧
+      (esc.getLsbD 4 = ((w.getLsbD 4 == w.getLsbD 5) && (w.getLsbD 4 == m.getLsbD 2))) ∧
+      (esc.getLsbD 6 = ((w.getLsbD 6 == w.getLsbD 7) && (w.getLsbD 6 == m.getLsbD 3))) ∧
+      ((esc &&& 0xAA#8) == 0#8) := by
+  decide
+
+/-- Theorem 17: Biased-byte-add escape patch for Tier A/B signed `int8` weights (`bias_base = 132`),
+    bound directly to canonical `reconstructGptqNibble`. -/
+theorem gptq_biased_byte_add_s8_escape_patch_exact
+    (q3 esc3 zp : Nat)
+    (hq3 : q3 < 8)
+    (hzp : zp ≤ 16)
+    (hesc0 : q3 = 0 → esc3 ≤ 4)
+    (hesc7 : q3 = 7 → esc3 ≤ 4)
+    (hescMid : 1 ≤ q3 → q3 ≤ 6 → esc3 = 0) :
+    let base := q3 + 132 - zp
+    let biased := if q3 = 7 then base + esc3 else if q3 = 0 then base - esc3 else base
+    112 ≤ biased ∧ biased ≤ 143 ∧
+      (biased : Int) - 128 = (reconstructGptqNibble q3 esc3 : Int) - (zp : Int) := by
+  dsimp only
+  unfold reconstructGptqNibble
+  by_cases h7 : q3 = 7
+  · have h := hesc7 h7; subst h7; simp; omega
+  · by_cases h0 : q3 = 0
+    · have h := hesc0 h0; subst h0; simp; omega
+    · have h := hescMid (by omega) (by omega)
+      have hne0 : (q3 == 0) = false := by simp only [beq_eq_false_iff_ne]; omega
+      have hne7 : (q3 == 7) = false := by simp only [beq_eq_false_iff_ne]; omega
+      simp only [h7, h0, hne0, hne7, ↓reduceIte, Bool.false_eq_true]
+      omega
+
+/-- Theorem 18: Biased-byte-add escape patch for Tier C Core-1.3 `u24` MAD weights (`bias_base = 20`),
+    bound directly to canonical `reconstructGptqNibble`. -/
+theorem gptq_biased_byte_add_u5_escape_patch_exact
+    (q3 esc3 zp : Nat)
+    (hq3 : q3 < 8)
+    (hzp : zp ≤ 16)
+    (hesc0 : q3 = 0 → esc3 ≤ 4)
+    (hesc7 : q3 = 7 → esc3 ≤ 4)
+    (hescMid : 1 ≤ q3 → q3 ≤ 6 → esc3 = 0) :
+    let base := q3 + 20 - zp
+    let w_u5 := if q3 = 7 then base + esc3 else if q3 = 0 then base - esc3 else base
+    w_u5 ≤ 31 ∧ 8 * w_u5 ≤ 248 ∧
+      (w_u5 : Int) = (reconstructGptqNibble q3 esc3 : Int) - (zp : Int) + 16 := by
+  dsimp only
+  unfold reconstructGptqNibble
+  by_cases h7 : q3 = 7
+  · have h := hesc7 h7; subst h7; simp; omega
+  · by_cases h0 : q3 = 0
+    · have h := hesc0 h0; subst h0; simp; omega
+    · have h := hescMid (by omega) (by omega)
+      have hne0 : (q3 == 0) = false := by simp only [beq_eq_false_iff_ne]; omega
+      have hne7 : (q3 == 7) = false := by simp only [beq_eq_false_iff_ne]; omega
+      simp only [h7, h0, hne0, hne7, ↓reduceIte, Bool.false_eq_true]
+      omega
+
+/-- Theorem 19: Exact 6-op SWAR Draft `q3_adj` formula (`q3_adj ∈ [0..9]`, `8 * q3_adj ≤ 72`). -/
+theorem gptq_draft_6op_swar_adjust_exact :
+    ∀ (q3 : BitVec 8), q3.toNat < 8 →
+      let adj : BitVec 8 := (((q3 + 7#8) &&& 8#8) + ((q3 + 1#8) &&& 8#8)) >>> 3
+      let q3_adj : BitVec 8 := q3 + adj
+      let ref : Nat := q3.toNat + (if q3.toNat = 7 then 2 else if q3.toNat = 0 then 0 else 1)
+      q3_adj.toNat = ref ∧ q3_adj.toNat ≤ 9 ∧ 8 * q3_adj.toNat ≤ 72 := by
+  decide
+
+/-- Exact signed lane dot product `∑ w * x`. -/
+def sumLaneDot : List (Int × Int) → Int
+  | [] => 0
+  | (w, x) :: rest => w * x + sumLaneDot rest
+
+/-- Biased lane dot product `∑ (w + wb) * (x + xb)`. -/
+def sumBiasedLaneDot (weightBias actBias : Int) : List (Int × Int) → Int
+  | [] => 0
+  | (w, x) :: rest => (w + weightBias) * (x + actBias) + sumBiasedLaneDot weightBias actBias rest
+
+/-- Sum of biased weights `∑ (w + wb)`. -/
+def sumBiasedWeightLane (weightBias : Int) : List (Int × Int) → Int
+  | [] => 0
+  | (w, _) :: rest => (w + weightBias) + sumBiasedWeightLane weightBias rest
+
+/-- Sum of biased activations `∑ (x + xb)`. -/
+def sumBiasedActLane (actBias : Int) : List (Int × Int) → Int
+  | [] => 0
+  | (_, x) :: rest => (x + actBias) + sumBiasedActLane actBias rest
+
+/-- Sum of signed activations `∑ x`. -/
+def sumActLane : List (Int × Int) → Int
+  | [] => 0
+  | (_, x) :: rest => x + sumActLane rest
+
+/-- Exact centered Draft dot product `∑ (q + c) * x`. -/
+def sumDraftLaneDot (centerOffset : Int) : List (Int × Int) → Int
+  | [] => 0
+  | (q, x) :: rest => (q + centerOffset) * x + sumDraftLaneDot centerOffset rest
+
+/-- Theorem 20: Exact Tier C Verify/Exact-N1 `w_u5 = w + 16`, `x_u8 = x + 128` `u24` MAD identity. -/
+theorem gptq_u5_u24_mad_exact_identity (lanes : List (Int × Int)) :
+    sumBiasedLaneDot 16 128 lanes - 128 * sumBiasedWeightLane 16 lanes - 16 * sumBiasedActLane 128 lanes
+      + 2048 * (lanes.length : Int) = sumLaneDot lanes := by
+  induction lanes with
+  | nil => simp [sumBiasedLaneDot, sumBiasedWeightLane, sumBiasedActLane, sumLaneDot]
+  | cons hd tl ih =>
+    rcases hd with ⟨w, x⟩
+    simp only [sumBiasedLaneDot, sumBiasedWeightLane, sumBiasedActLane, sumLaneDot, List.length_cons]
+    have hmul : (w + 16) * (x + 128) = w * x + 128 * w + 16 * x + 2048 := by
+      have h1 : (w + 16) * (x + 128) = (w + 16) * x + (w + 16) * 128 := Int.mul_add (w + 16) x 128
+      have h2 : (w + 16) * x = w * x + 16 * x := Int.add_mul w 16 x
+      have h3 : (w + 16) * 128 = w * 128 + 16 * 128 := Int.add_mul w 16 128
+      omega
+    omega
+
+/-- Theorem 21: Tier C `u24` MAD identity with hoisted signed `∑ x`. -/
+theorem gptq_u5_u24_mad_hoisted_signed_x_exact (lanes : List (Int × Int)) :
+    sumBiasedLaneDot 16 128 lanes - 128 * sumBiasedWeightLane 16 lanes - 16 * sumActLane lanes = sumLaneDot lanes := by
+  induction lanes with
+  | nil => simp [sumBiasedLaneDot, sumBiasedWeightLane, sumActLane, sumLaneDot]
+  | cons hd tl ih =>
+    rcases hd with ⟨w, x⟩
+    simp only [sumBiasedLaneDot, sumBiasedWeightLane, sumActLane, sumLaneDot]
+    have hmul : (w + 16) * (x + 128) = w * x + 128 * w + 16 * x + 2048 := by
+      have h1 : (w + 16) * (x + 128) = (w + 16) * x + (w + 16) * 128 := Int.mul_add (w + 16) x 128
+      have h2 : (w + 16) * x = w * x + 16 * x := Int.add_mul w 16 x
+      have h3 : (w + 16) * 128 = w * 128 + 16 * 128 := Int.add_mul w 16 128
+      omega
+    omega
+
+/-- Theorem 22: Tier C Draft `u24` MAD + Tier B centered Draft hoisted-sum identity. -/
+theorem gptq_draft_u24_mad_hoisted_sum_exact (c : Int) (lanes : List (Int × Int)) :
+    sumBiasedLaneDot 0 128 lanes - 128 * sumBiasedWeightLane 0 lanes + c * sumActLane lanes = sumDraftLaneDot c lanes := by
+  induction lanes with
+  | nil => simp [sumBiasedLaneDot, sumBiasedWeightLane, sumActLane, sumDraftLaneDot]
+  | cons hd tl ih =>
+    rcases hd with ⟨q, x⟩
+    simp only [sumBiasedLaneDot, sumBiasedWeightLane, sumActLane, sumDraftLaneDot]
+    have h1 : (q + 0) * (x + 128) = q * x + 128 * q := by
+      have ha : (q + 0) * (x + 128) = q * (x + 128) := by simp
+      have hb : q * (x + 128) = q * x + q * 128 := Int.mul_add q x 128
+      omega
+    have h2 : (q + c) * x = q * x + c * x := Int.add_mul q c x
+    have h3 : c * (x + sumActLane tl) = c * x + c * sumActLane tl := Int.mul_add c x (sumActLane tl)
+    omega
+
+/-- Theorem 23: 32-column unsigned `u32` non-overflow bounds for `u24` MAD accumulators. -/
+theorem gptq_u24_mad_32col_u32_no_overflow :
+    32 * 31 * 255 < 2 ^ 32 ∧ 32 * 9 * 255 < 2 ^ 32 := by
+  decide
+
+/-- Theorem 24: Signed `i32` non-overflow bound for Tier A CoopMat Verify in-register `(mat_a0 << 7) + mat_a1` fold. -/
+theorem gptq_verify_coopmat_inreg_fold_i32_safe
+    (n0 n1 : Nat) (dot_w0 dot_w1 : Int)
+    (hcols : n0 + n1 ≤ 64)
+    (hw0 : -((16 * n0 * 16320 : Nat) : Int) ≤ dot_w0 ∧ dot_w0 ≤ ((16 * n0 * 16320 : Nat) : Int))
+    (hw1 : -((16 * n1 * 16320 : Nat) : Int) ≤ dot_w1 ∧ dot_w1 ≤ ((16 * n1 * 16320 : Nat) : Int)) :
+    -(2147483648 : Int) ≤ dot_w0 * 128 + dot_w1 ∧
+      dot_w0 * 128 + dot_w1 ≤ (2147483647 : Int) := by
+  omega
+
+/-- Theorem 25: Split-K VRAM bandwidth cap law (`256 * S * N ≤ K → 4 * (32 * S * N) ≤ K / 2`). -/
+theorem gptq_splitk_bandwidth_cap_exact (K N S : Nat) (h : 256 * S * N ≤ K) :
+    4 * (32 * S * N) ≤ K / 2 := by
+  have h1 : 256 * S * N = 2 * (4 * (32 * S * N)) := by
+    have ha : 256 * S = 2 * (4 * (32 * S)) := by omega
+    rw [ha, Nat.mul_assoc, Nat.mul_assoc]
+  omega
+
+/-- Theorem 26: Sliding 2-word 3-bit window advancement exactness (`relBit + 3`). -/
+theorem gptq_int4_sliding_bitwindow_extract3_exact
+    (relBit : Nat) :
+    let wi := relBit / 32
+    let bi := relBit % 32
+    let nextRel := relBit + 3
+    (bi + 3 < 32 → nextRel / 32 = wi ∧ nextRel % 32 = bi + 3) ∧
+    (32 ≤ bi + 3 → nextRel / 32 = wi + 1 ∧ nextRel % 32 = bi + 3 - 32) := by
+  omega
+
 end BitLock.NextGenGptqInt4SplitThreeBitCore

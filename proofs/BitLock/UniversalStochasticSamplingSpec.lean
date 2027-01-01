@@ -1075,4 +1075,54 @@ theorem universal_rng_counter_injective
   unfold encodeRngCounterLo encodeRngCounterHi at hEq
   omega
 
+/-! ## Part 5: Two-Stage Multi-WG Stochastic Sampler Zero-Tail Pruning (`#26`) -/
+
+/-- Sum of `q30` probabilities over a `(tokenId, q30Mass)` survivor list. -/
+def sumQ30Pairs (xs : List (Nat × Nat)) : Nat :=
+  match xs with
+  | [] => 0
+  | (_, q) :: rest => q + sumQ30Pairs rest
+
+/-- Sequential CDF draw over `(tokenId, q30Mass)` pairs returning the first token crossing `thresh`. -/
+def cdfWinnerOfPairs : List (Nat × Nat) → Nat → Nat → Option Nat
+  | [], _, _ => none
+  | (tok, q) :: rest, cum, thresh =>
+    let nextCum := cum + q
+    if thresh < nextCum then some tok else cdfWinnerOfPairs rest nextCum thresh
+
+/-- **Theorem 26 (`stochastic_two_stage_q30_zero_tail_pruning_exact`):**
+    Dropping any token `(tok, 0)` whose `q30` weight is identically `0` (guaranteed whenever
+    post-temperature `exp((val - max) * inv_temp) < 2^-31`, i.e., `exp_p < 96`) leaves total
+    `q30` mass and CDF winner 100% bit-identical for every threshold `thresh >= cum`. -/
+theorem stochastic_two_stage_q30_zero_tail_pruning_exact
+    (xs : List (Nat × Nat)) :
+    sumQ30Pairs (xs.filter (fun p => p.2 != 0)) = sumQ30Pairs xs ∧
+    (∀ cum thresh : Nat, cum ≤ thresh →
+      cdfWinnerOfPairs (xs.filter (fun p => p.2 != 0)) cum thresh = cdfWinnerOfPairs xs cum thresh) := by
+  constructor
+  · induction xs with
+    | nil => rfl
+    | cons hd tl ih =>
+      rcases hd with ⟨tok, q⟩
+      by_cases hq : q = 0
+      · subst hq; simp [sumQ30Pairs, ih]
+      · have hne : (q != 0) = true := by simp [hq]
+        simp [List.filter, hne, sumQ30Pairs, ih]
+  · intro cum thresh hle
+    induction xs generalizing cum with
+    | nil => rfl
+    | cons hd tl ih =>
+      rcases hd with ⟨tok, q⟩
+      by_cases hq : q = 0
+      · subst hq
+        have hNotLt : ¬(thresh < cum) := by omega
+        simp only [List.filter, bne_self_eq_false, cdfWinnerOfPairs, Nat.add_zero, hNotLt, ↓reduceIte]
+        exact ih cum hle
+      · have hne : (q != 0) = true := by simp [hq]
+        simp only [List.filter, hne, cdfWinnerOfPairs]
+        by_cases hlt : thresh < cum + q
+        · simp [hlt]
+        · simp only [hlt, ↓reduceIte]
+          exact ih (cum + q) (by omega)
+
 end BitLock.UniversalStochasticSamplingSpec

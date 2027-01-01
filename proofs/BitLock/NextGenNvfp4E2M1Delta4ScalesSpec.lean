@@ -247,4 +247,159 @@ theorem nvfp4_scaled_weight_radix128_karatsuba_and_i32_bounds_exact
   · omega
   · omega
 
+/-! ## Part 4: 70%+ Bandwidth Bit-Parallel `E2M1`, Delta-4 `i32` Combine, `u24` MAD & `DirectOnly` Law -/
+
+/-- Pure bit-parallel ALU decode of `2 * E2M1(nib)` without LUTs or branches. -/
+def bitParallelE2m1Twice (nib : Nat) : Int :=
+  let signBit  := (nib / 8) % 2
+  let expBit1  := (nib / 4) % 2
+  let expBit0  := (nib / 2) % 2
+  let mantBit0 := nib % 2
+  let e1AndE0 := if expBit1 == 1 && expBit0 == 1 then 1 else 0
+  let e1AndM0 := if expBit1 == 1 && mantBit0 == 1 then 1 else 0
+  let e1E0M0  := if e1AndE0 == 1 && mantBit0 == 1 then 1 else 0
+  let raw3 := expBit1 * 4 + expBit0 * 2 + mantBit0
+  let mag2 := raw3 + e1AndM0 + (e1AndE0 + e1E0M0) * 2
+  let isNonZero := if expBit1 == 1 || expBit0 == 1 || mantBit0 == 1 then 1 else 0
+  let effectiveSign := if signBit == 1 && isNonZero == 1 then 1 else 0
+  if effectiveSign == 1 then -(Int.ofNat mag2) else Int.ofNat mag2
+
+/-- Pure bit-parallel ALU decode of `4 * E2M1_draft(code3)` across all `8` 3-bit codes. -/
+def bitParallelE2m1DraftQuad (code3 : Nat) : Int :=
+  let signBit := (code3 / 4) % 2
+  let expBit1 := (code3 / 2) % 2
+  let expBit0 := code3 % 2
+  let e1AndE0 := if expBit1 == 1 && expBit0 == 1 then 1 else 0
+  let mag4 := 1 + expBit0 * 4 + expBit1 * 8 + expBit1 + e1AndE0 * 4 + e1AndE0 * 2
+  if signBit == 1 then -(Int.ofNat mag4) else Int.ofNat mag4
+
+/-- Theorem 4: Bit-parallel `E2M1` exact decode matches canonical `decodeE2m1Twice` across all `16` nibbles. -/
+theorem nvfp4_bitparallel_e2m1_twice_exact :
+    ∀ nib : Fin 16, bitParallelE2m1Twice nib.val = decodeE2m1Twice nib.val := by
+  decide
+
+/-- Theorem 5: Bit-parallel 3-bit Draft decode matches canonical `decodeE2m1DraftQuad` across all `8` codes. -/
+theorem nvfp4_bitparallel_e2m1_draft_quad_exact :
+    ∀ code3 : Fin 8,
+      bitParallelE2m1DraftQuad code3.val = decodeE2m1DraftQuad (code3.val / 2) (code3.val % 2) := by
+  decide
+
+/-- Theorem 6: Two-group Delta-4 `i32` combine (`sh <= 4`) stays strictly inside signed `32`-bit range. -/
+theorem nvfp4_two_group_delta4_i32_combine_no_overflow
+    (s0 s1 : Int) (sh : Nat)
+    (hs0 : -94003200 ≤ s0 ∧ s0 ≤ 94003200)
+    (hs1 : -94003200 ≤ s1 ∧ s1 ≤ 94003200)
+    (hsh : sh ≤ 4) :
+    -2147483648 ≤ s0 * (Int.ofNat (2 ^ sh)) + s1 ∧
+    s0 * (Int.ofNat (2 ^ sh)) + s1 ≤ 2147483647 := by
+  match sh, hsh with
+  | 0, _ => change -2147483648 ≤ s0 * 1 + s1 ∧ s0 * 1 + s1 ≤ 2147483647; omega
+  | 1, _ => change -2147483648 ≤ s0 * 2 + s1 ∧ s0 * 2 + s1 ≤ 2147483647; omega
+  | 2, _ => change -2147483648 ≤ s0 * 4 + s1 ∧ s0 * 4 + s1 ≤ 2147483647; omega
+  | 3, _ => change -2147483648 ≤ s0 * 8 + s1 ∧ s0 * 8 + s1 ≤ 2147483647; omega
+  | 4, _ => change -2147483648 ≤ s0 * 16 + s1 ∧ s0 * 16 + s1 ≤ 2147483647; omega
+
+private theorem nvfp4_core13_offset_binary_term_exact (weightVal actVal biasVal : Int) :
+    weightVal * actVal =
+      (weightVal + biasVal) * (actVal + 128) - 128 * (weightVal + biasVal)
+      - biasVal * (actVal + 128) + 128 * biasVal := by
+  have h1 : (weightVal + biasVal) * (actVal + 128) =
+      weightVal * actVal + weightVal * 128 + biasVal * actVal + biasVal * 128 := by
+    rw [Int.add_mul, Int.mul_add, Int.mul_add]
+    omega
+  have h2 : 128 * (weightVal + biasVal) = 128 * weightVal + 128 * biasVal := Int.mul_add 128 weightVal biasVal
+  have h3 : biasVal * (actVal + 128) = biasVal * actVal + biasVal * 128 := Int.mul_add biasVal actVal 128
+  have h4 : weightVal * 128 = 128 * weightVal := Int.mul_comm weightVal 128
+  have h5 : biasVal * 128 = 128 * biasVal := Int.mul_comm biasVal 128
+  omega
+
+/-- Exact zipped dot product of two integer vectors. -/
+def dotZip : List Int → List Int → Int
+  | [], _ => 0
+  | _, [] => 0
+  | w :: ws, a :: as => w * a + dotZip ws as
+
+/-- Offset-binary zipped dot product `(w + B) * (a + 128)`. -/
+def dotOffsetZip (biasVal : Int) : List Int → List Int → Int
+  | [], _ => 0
+  | _, [] => 0
+  | w :: ws, a :: as => (w + biasVal) * (a + 128) + dotOffsetZip biasVal ws as
+
+/-- Sum of offset entries `x + C`. -/
+def sumOffset (offsetVal : Int) : List Int → Int
+  | [] => 0
+  | x :: xs => (x + offsetVal) + sumOffset offsetVal xs
+
+/-- Theorem 7: Core-1.3 offset-binary `u24` MAD list dot identity for arbitrary weight bias `B`. -/
+theorem nvfp4_core13_offset_binary_list_exact (B : Int) :
+    ∀ (ws as : List Int), ws.length = as.length →
+      dotZip ws as =
+        dotOffsetZip B ws as
+        - 128 * sumOffset B ws
+        - B * sumOffset 128 as
+        + 128 * B * (ws.length : Int)
+  | [], [], _ => by simp [dotZip, dotOffsetZip, sumOffset]
+  | w :: ws, a :: as, hlen => by
+      simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen
+      have ih := nvfp4_core13_offset_binary_list_exact B ws as hlen
+      have hterm := nvfp4_core13_offset_binary_term_exact w a B
+      simp only [dotZip, dotOffsetZip, sumOffset, List.length_cons]
+      have hmul1 : 128 * ((w + B) + sumOffset B ws) = 128 * (w + B) + 128 * sumOffset B ws :=
+        Int.mul_add 128 (w + B) (sumOffset B ws)
+      have hmul2 : B * ((a + 128) + sumOffset 128 as) = B * (a + 128) + B * sumOffset 128 as :=
+        Int.mul_add B (a + 128) (sumOffset 128 as)
+      have hmul3 : 128 * B * (((ws.length + 1 : Nat) : Int)) = 128 * B * (ws.length : Int) + 128 * B := by
+        have hcast : ((ws.length + 1 : Nat) : Int) = (ws.length : Int) + 1 := by omega
+        rw [hcast, Int.mul_add, Int.mul_one]
+      omega
+
+/-- Theorem 8: Branchless inline `BF16` slicing shift equivalence across `exp_delta ∈ [0..15]`. -/
+theorem nvfp4_branchless_bf16_shift_exact :
+    ∀ d : Fin 16,
+      (7 - (d.val % 8)) % 8 = if d.val < 8 then 7 - d.val else 15 - d.val := by
+  decide
+
+private theorem nvfp4_shift_fin (d : Fin 16) :
+    (7 - (d.val % 8)) = (if d.val < 8 then 7 - d.val else 15 - d.val) ∧
+    ((d.val / 8 == 1) = decide (8 ≤ d.val)) := by
+  revert d; decide
+
+/-- Theorem 9: Unified `B0`/`B1` shift & band selection exactness for `expDelta < 16`. -/
+theorem nvfp4_unified_b0_b1_shift_exact (expDelta : Nat) (h : expDelta < 16) :
+    (7 - (expDelta % 8)) = (if expDelta < 8 then 7 - expDelta else 15 - expDelta) ∧
+    ((expDelta / 8 == 1) = decide (8 ≤ expDelta)) :=
+  nvfp4_shift_fin ⟨expDelta, h⟩
+
+/-- Theorem 10: In-register CoopMat Karatsuba recombination algebraic identity. -/
+theorem nvfp4_coopmat_inreg_karatsuba_exact
+    (p_hh p_ll p_hl p_lh : Int) :
+    let p_dd := p_hh + p_ll - p_hl - p_lh
+    p_hh * 16384 + (p_hh + p_ll - p_dd) * 128 + p_ll =
+      16384 * p_hh + 128 * (p_hl + p_lh) + p_ll := by
+  intro p_dd
+  have hdiff : p_hh + p_ll - p_dd = p_hl + p_lh := by omega
+  rw [hdiff]
+  omega
+
+/-- Theorem 11: In-register CoopMat Karatsuba recombination signed `i32` non-overflow bounds. -/
+theorem nvfp4_coopmat_inreg_karatsuba_i32_safe
+    (p_hh p_ll p_hl p_lh : Int)
+    (hhh : -89408 ≤ p_hh ∧ p_hh ≤ 89408)
+    (hll : -1032256 ≤ p_ll ∧ p_ll ≤ 1032256)
+    (hcross : -1121664 ≤ p_hl + p_lh ∧ p_hl + p_lh ≤ 1121664) :
+    let p_dd := p_hh + p_ll - p_hl - p_lh
+    let mid  := p_hh + p_ll - p_dd
+    let tot  := p_hh * 16384 + mid * 128 + p_ll
+    (-2147483648 ≤ p_hh * 16384 ∧ p_hh * 16384 ≤ 2147483647) ∧
+    (-2147483648 ≤ mid * 128    ∧ mid * 128 ≤ 2147483647) ∧
+    (-2147483648 ≤ tot          ∧ tot ≤ 2147483647) := by
+  omega
+
+/-- Theorem 12: Formal `DirectOnly` physical wire-byte regression inequality for `NVFP4` `k ∈ {2, 3}`
+    (`Buf1 = 432 B`, `Buf1+2 = 560 B`, `α = 0.83`). -/
+theorem nvfp4_self_spec_byte_regression_k2_k3 :
+    (2 * 432 + 560) * 10000 > 560 * 25189 ∧
+    (3 * 432 + 560) * 1000000 > 560 * 3090687 := by
+  decide
+
 end BitLock.NextGenNvfp4E2M1Delta4ScalesSpec

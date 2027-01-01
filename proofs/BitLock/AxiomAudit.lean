@@ -5,10 +5,10 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
 /-
   BitLock.AxiomAudit
   =============================
-  Comprehensive `#print axioms` audit over all `846` unique audited theorems
-  (`826` strictly subset of `{propext, Classical.choice, Quot.sound}` + `20` zero-axiom)
-  across all `37` directly imported `BitLock` proof modules (plus `4` `Rdna4*` submodules
-  imported transitively by `Rdna4RuntimeAndSubformats`, totaling `42` `.lean` files in
+  Comprehensive `#print axioms` audit over all `950` unique audited theorems
+  (`910` strictly subset of `{propext, Classical.choice, Quot.sound}` + `40` zero-axiom)
+  across all `39` directly imported `BitLock` proof modules (plus `4` `Rdna4*` submodules
+  imported transitively by `Rdna4RuntimeAndSubformats`, totaling `44` `.lean` files in
   `proofs/BitLock/` including `AxiomAudit`), certifying `0` `sorryAx`, `0` custom `axiom`
   declarations, `0` compiler-trusted tactics, and `0` kernel-bypass options.
 
@@ -56,6 +56,8 @@ Copyright (c) 2026 BitLock Maintainers & Contributors
     - `BitLock.Qwen4Nvfp4KvAndYarnSpec`
     - `BitLock.UniversalStochasticSamplingSpec`
     - `BitLock.Qwen4VisionPosEmbedQ30`
+    - `BitLock.PrefillMathProofs`
+    - `BitLock.DecodeFusionProofs`
 -/
 
 import BitLock.DyadicOctaveBijection
@@ -95,6 +97,8 @@ import BitLock.Qwen4QsaSpec
 import BitLock.Qwen4Nvfp4KvAndYarnSpec
 import BitLock.UniversalStochasticSamplingSpec
 import BitLock.Qwen4VisionPosEmbedQ30
+import BitLock.PrefillMathProofs
+import BitLock.DecodeFusionProofs
 
 /-! ## 1. Primary Deliverable Theorems (`SPEC.md` & BitLock Contracts) -/
 
@@ -1003,3 +1007,116 @@ import BitLock.Qwen4VisionPosEmbedQ30
 #print axioms BitLock.NextGenExactKulischFallback.meta16_13_dirty_and_nvfp4_meta16_dirty_sound
 #print axioms BitLock.NextGenExactKulischFallback.err_enc_upper_bound_interval_rne_sound
 #print axioms BitLock.NextGenExactKulischFallback.tracked_meta16_err_enc_upper_bound_sound
+-- Wave 0 (>= 70% Bandwidth Decode + Pure-Integer Prefill + Decode-Fusion/Kulisch, 104 theorems)
+-- Decode: W8A8 INT8 (8)
+#print axioms BitLock.NextGenInt8SplitDraftSpec.scatter4Bits_u24_exact
+#print axioms BitLock.NextGenInt8SplitDraftSpec.int8_split_draft_swar_inrange_u24_scatter_exact
+#print axioms BitLock.NextGenInt8SplitDraftSpec.int8_format7_octal_scatter_and_swar_unpack_exact
+#print axioms BitLock.NextGenInt8SplitDraftSpec.int8_split_draft_esc_3word_cover_exact
+#print axioms BitLock.NextGenInt8SplitDraftSpec.int8_draft_u8_bias18_exact
+#print axioms BitLock.NextGenInt8SplitDraftSpec.int8_offset_binary_bias_fold_identity
+#print axioms BitLock.NextGenInt8SplitDraftSpec.int8_core13_and_draft_u24_no_overflow
+#print axioms BitLock.NextGenInt8SplitDraftSpec.int8_subgroup_broadcast_total_exact
+-- Decode: FP8 E4M3 (7)
+#print axioms BitLock.NextGenFp8SevenOctaveSpec.fp8_format14_unified_branchless_band01_and_esc_mask_exact
+#print axioms BitLock.NextGenFp8SevenOctaveSpec.fp8_fused_64col_s64_bounds_lt_2pow38
+#print axioms BitLock.NextGenFp8SevenOctaveSpec.fp8_per_col_mutual_exclusion_bounds
+#print axioms BitLock.NextGenFp8SevenOctaveSpec.fp8_buf1_only_draft_branchless_mask_exact
+#print axioms BitLock.NextGenFp8SevenOctaveSpec.fp8_row_deep_mask16_soundness
+#print axioms BitLock.NextGenFp8SevenOctaveSpec.fp8_amdahl_self_spec_bandwidth_crossover
+#print axioms BitLock.NextGenFp8SevenOctaveSpec.fp8_tier_c_offset_binary_blk64_exact
+-- Decode: NVFP4 (9)
+#print axioms BitLock.NextGenNvfp4E2M1Delta4ScalesSpec.nvfp4_bitparallel_e2m1_twice_exact
+#print axioms BitLock.NextGenNvfp4E2M1Delta4ScalesSpec.nvfp4_bitparallel_e2m1_draft_quad_exact
+#print axioms BitLock.NextGenNvfp4E2M1Delta4ScalesSpec.nvfp4_two_group_delta4_i32_combine_no_overflow
+#print axioms BitLock.NextGenNvfp4E2M1Delta4ScalesSpec.nvfp4_core13_offset_binary_list_exact
+#print axioms BitLock.NextGenNvfp4E2M1Delta4ScalesSpec.nvfp4_branchless_bf16_shift_exact
+#print axioms BitLock.NextGenNvfp4E2M1Delta4ScalesSpec.nvfp4_unified_b0_b1_shift_exact
+#print axioms BitLock.NextGenNvfp4E2M1Delta4ScalesSpec.nvfp4_coopmat_inreg_karatsuba_exact
+#print axioms BitLock.NextGenNvfp4E2M1Delta4ScalesSpec.nvfp4_coopmat_inreg_karatsuba_i32_safe
+#print axioms BitLock.NextGenNvfp4E2M1Delta4ScalesSpec.nvfp4_self_spec_byte_regression_k2_k3
+-- Decode: GPTQ INT4 (13)
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_swar_esc_single_bit_exact
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_swar_msb_nibble_spread_exact
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_swar_esc_byte_quad_exact
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_biased_byte_add_s8_escape_patch_exact
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_biased_byte_add_u5_escape_patch_exact
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_draft_6op_swar_adjust_exact
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_u5_u24_mad_exact_identity
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_u5_u24_mad_hoisted_signed_x_exact
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_draft_u24_mad_hoisted_sum_exact
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_u24_mad_32col_u32_no_overflow
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_verify_coopmat_inreg_fold_i32_safe
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_splitk_bandwidth_cap_exact
+#print axioms BitLock.NextGenGptqInt4SplitThreeBitCore.gptq_int4_sliding_bitwindow_extract3_exact
+-- Decode: FP32 5-Limb & Branchless Draft (8)
+#print axioms BitLock.NextGenFp32SevenOctaveSplitDraftSpec.fp32_unified_14oct_5limb_pure32_exact
+#print axioms BitLock.NextGenFp32SevenOctaveSplitDraftSpec.fp32_5x5_nine_diagonal_convolution_and_s96_headroom_exact
+#print axioms BitLock.NextGenFp32SevenOctaveSplitDraftSpec.fp32_five_limb_unified_band01_and_s96_9diag_exact
+#print axioms BitLock.NextGenFp32SevenOctaveSplitDraftSpec.fp32_radix256_karatsuba_sint8_refutation_and_7diag_bounds
+#print axioms BitLock.NextGenFp32SevenOctaveSplitDraftSpec.fp32_branchless_draft_byte_sig6_exact
+#print axioms BitLock.NextGenFp32SevenOctaveSplitDraftSpec.fp32_branchless_draft_and_0mul_keep_mask_exact
+#print axioms BitLock.NextGenFp32SevenOctaveSplitDraftSpec.fp32_offset_binary_u24_draft_dot_exact
+#print axioms BitLock.NextGenFp32SevenOctaveSplitDraftSpec.fp32_s96_add_shifted_byte_int_exact
+-- Decode: SWAR Add, Stochastic Zero-Tail Pruning & Universal Core-1.3 u24 MAD (4)
+#print axioms BitLock.NextGenSubtractiveRadix128.swar_add_s8x4_6op_exact_bitwise
+#print axioms BitLock.UniversalStochasticSamplingSpec.stochastic_two_stage_q30_zero_tail_pruning_exact
+#print axioms BitLock.VulkanPortableRuntime.core13_two_mul_swar_sdot2_exact_and_int8_counterexample
+#print axioms BitLock.VulkanPortableRuntime.core13_u24_bias_fold_sdot4_exact
+-- Prefill Architecture (`BitLock.PrefillMathProofs`, 34)
+#print axioms BitLock.PrefillMathProofs.div3_magic_43691_exact
+#print axioms BitLock.PrefillMathProofs.group_m_swizzle_in_bounds_and_left_inverse
+#print axioms BitLock.PrefillMathProofs.group_m_swizzle_right_inverse
+#print axioms BitLock.PrefillMathProofs.moe_align_tiles_upper_bound_exact
+#print axioms BitLock.PrefillMathProofs.moe_align_sentinel_zero_pad_exact
+#print axioms BitLock.PrefillMathProofs.moe_align_tiles_padded_slots_bound_exact
+#print axioms BitLock.PrefillMathProofs.bf16_5wmma_2x3_a0a1_exact_and_sint8_safe
+#print axioms BitLock.PrefillMathProofs.bf16_3acc_5wmma_stage_collapse_exact_and_i32_safe
+#print axioms BitLock.PrefillMathProofs.bf16_5wmma_and_fp16_scale16_k128_bounds
+#print axioms BitLock.PrefillMathProofs.oneplane_3wmma_a0a1_collapse_exact
+#print axioms BitLock.PrefillMathProofs.bf16_karatsuba_3dot_folded_exact
+#print axioms BitLock.PrefillMathProofs.bf16_direct_4dot_folded_scalar_exact
+#print axioms BitLock.PrefillMathProofs.u24_offset_binary_list_exact
+#print axioms BitLock.PrefillMathProofs.bf16_blk64_folded_u24_debias_constants_exact
+#print axioms BitLock.PrefillMathProofs.tier_bc_k_quarter_and_half_split_exact
+#print axioms BitLock.PrefillMathProofs.tier_bc_2d_tile_coverage_exact
+#print axioms BitLock.PrefillMathProofs.bf16_wide_prefill_i32_and_u24_bounds_exact
+#print axioms BitLock.PrefillMathProofs.oneplane_wide_prefill_folded_bounds_exact
+#print axioms BitLock.PrefillMathProofs.gptq_and_nvfp4_wide_prefill_i32_bounds_exact
+#print axioms BitLock.PrefillMathProofs.gptq_a0a1_3wmma_asymmetric_i32_safe
+#print axioms BitLock.PrefillMathProofs.fp8_radix128_split_and_wdiff_exact
+#print axioms BitLock.PrefillMathProofs.int8_g16_and_fp8_radix128_g8_bounds_exact
+#print axioms BitLock.PrefillMathProofs.fp8_folded_4acc_5wmma_karatsuba_exact_and_bounds
+#print axioms BitLock.PrefillMathProofs.pairwise_karatsuba_cross_and_sint8_safe
+#print axioms BitLock.PrefillMathProofs.fp32_pairwise_karatsuba_15_and_21_wmma_bounds
+#print axioms BitLock.PrefillMathProofs.pass1b_multi_token_register_reuse_exact
+#print axioms BitLock.PrefillMathProofs.flash_attn2_causal_block_skip_exact
+#print axioms BitLock.PrefillMathProofs.flash_attn2_online_softmax_merge_assoc
+#print axioms BitLock.PrefillMathProofs.flash_attn2_gqa_head_group_kv_index_exact
+#print axioms BitLock.PrefillMathProofs.fp16_and_fp32_wide_prefill_headroom_exact
+#print axioms BitLock.PrefillMathProofs.flash_attn_centered_r128_karatsuba_exact
+#print axioms BitLock.PrefillMathProofs.flash_attn_fp16_fp32_4oct_bounds_exact
+#print axioms BitLock.PrefillMathProofs.flash_attn_tail_patch_disjoint_exact
+#print axioms BitLock.PrefillMathProofs.flash_attn_bf16_6oct_and_pint28_k32_exact
+-- Decode Fusion, Parity & Inline Kulisch (`BitLock.DecodeFusionProofs`, 21)
+#print axioms BitLock.DecodeFusionProofs.decode_70pct_overhead_budget_iff
+#print axioms BitLock.DecodeFusionProofs.decode_70pct_concrete_model_overhead_caps
+#print axioms BitLock.DecodeFusionProofs.decode_barrier_reduction_latency_savings
+#print axioms BitLock.DecodeFusionProofs.int8_direct_n1_beats_k3_at_75pct_acceptance
+#print axioms BitLock.DecodeFusionProofs.gateup_swiglu_vs_inline_kulisch_mutual_exclusion_cost
+#print axioms BitLock.DecodeFusionProofs.matrix_epilogue_pre_rne_residual_add_counterexample
+#print axioms BitLock.DecodeFusionProofs.matrix_epilogue_post_rne_add2_exact
+#print axioms BitLock.DecodeFusionProofs.fused_rope_kv_gqa_unique_writer
+#print axioms BitLock.DecodeFusionProofs.fused_rope_kv_gqa_sequence_bit_exact
+#print axioms BitLock.DecodeFusionProofs.fused_rope_fma2_u16_exact_bounds
+#print axioms BitLock.DecodeFusionProofs.fused_backbone_inline_stage_a_bit_exact
+#print axioms BitLock.DecodeFusionProofs.rmsnorm_contiguous_blk64_sumsq_assoc
+#print axioms BitLock.DecodeFusionProofs.fp16_add3_i64_no_overflow_exact
+#print axioms BitLock.DecodeFusionProofs.fp16_layernorm_mean_i64_no_overflow_exact
+#print axioms BitLock.DecodeFusionProofs.slim_fp16_ln_prod59_bias_exact
+#print axioms BitLock.DecodeFusionProofs.nextgen_silu_bf16_exact_int_bounds_and_no_shift_ub
+#print axioms BitLock.DecodeFusionProofs.nextgen_bf16_mul_canonical_zero_exact_int_bounds
+#print axioms BitLock.DecodeFusionProofs.contiguous_gate_up_slab_indexing_exact
+#print axioms BitLock.DecodeFusionProofs.inline_kulisch_subgroup_guard_barrier_deadlock_counterexample
+#print axioms BitLock.DecodeFusionProofs.inline_kulisch_wg_uniform_barrier_and_lds_exact
+#print axioms BitLock.DecodeFusionProofs.kulisch_zero_indirect_skip_fp16_fp32_bounds
